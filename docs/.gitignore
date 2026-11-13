@@ -1,0 +1,7 @@
+# Obsidian: Konfiguration wird versioniert, fluechtiger Zustand nicht.
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.obsidian/cache
+.trash/
+_attachments/.DS_Store
+_hooks/__pycache__/

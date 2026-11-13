@@ -1,0 +1,29 @@
+filters:
+  and:
+    - topic != null
+    - file.ext == "md"
+views:
+  - type: table
+    name: Alles nach Subsystem
+    order:
+      - topic
+      - type
+      - file.name
+      - status
+    sort:
+      - property: topic
+        direction: ASC
+      - property: type
+        direction: ASC
+  - type: table
+    name: Nur Aktuelles
+    filters:
+      and:
+        - status != "eingefroren"
+    order:
+      - topic
+      - type
+      - file.name
+    sort:
+      - property: topic
+        direction: ASC

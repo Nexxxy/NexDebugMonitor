@@ -1,0 +1,15 @@
+filters:
+  and:
+    - file.inFolder("research")
+    - file.ext == "md"
+    - file.name != "research"
+views:
+  - type: table
+    name: Befunde
+    order:
+      - file.name
+      - topic
+      - status
+    sort:
+      - property: topic
+        direction: ASC

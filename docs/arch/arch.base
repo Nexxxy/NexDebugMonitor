@@ -1,0 +1,17 @@
+filters:
+  and:
+    - file.inFolder("arch")
+    - file.ext == "md"
+    - file.name != "arch"
+views:
+  - type: table
+    name: Architektur-Notes
+    order:
+      - file.name
+      - topic
+      - status
+    sort:
+      - property: topic
+        direction: ASC
+      - property: file.name
+        direction: ASC

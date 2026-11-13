@@ -1,0 +1,12 @@
+filters:
+  and:
+    - file.inFolder("howto")
+    - file.ext == "md"
+    - file.name != "howto"
+views:
+  - type: table
+    name: Anleitungen
+    order:
+      - file.name
+      - topic
+      - status

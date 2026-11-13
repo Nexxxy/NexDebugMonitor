@@ -1,0 +1,23 @@
+filters:
+  and:
+    - file.inFolder("plan")
+    - file.ext == "md"
+    - file.name != "plan"
+views:
+  - type: table
+    name: Aktive Vorhaben
+    filters:
+      and:
+        - status != "abgeschlossen"
+    order:
+      - file.name
+      - topic
+      - status
+  - type: table
+    name: Abgeschlossen, noch nicht archiviert
+    filters:
+      and:
+        - status == "abgeschlossen"
+    order:
+      - file.name
+      - topic

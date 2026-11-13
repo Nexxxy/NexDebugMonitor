@@ -1,0 +1,26 @@
+filters:
+  and:
+    - file.inFolder("archive")
+    - file.ext == "md"
+views:
+  - type: table
+    name: Erledigte Pläne
+    filters:
+      and:
+        - type == "plan"
+    order:
+      - file.name
+      - topic
+    sort:
+      - property: file.name
+        direction: DESC
+  - type: table
+    name: Reviews
+    filters:
+      and:
+        - type == "review"
+    order:
+      - file.name
+    sort:
+      - property: file.name
+        direction: DESC

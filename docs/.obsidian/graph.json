@@ -1,0 +1,22 @@
+{
+  "collapse-filter": false,
+  "search": "-path:archive",
+  "showTags": true,
+  "showAttachments": false,
+  "hideUnresolved": false,
+  "showOrphans": false,
+  "collapse-color-groups": false,
+  "colorGroups": [],
+  "collapse-display": false,
+  "showArrow": false,
+  "textFadeMultiplier": -0.1,
+  "nodeSizeMultiplier": 0.9,
+  "lineSizeMultiplier": 1.2,
+  "collapse-forces": false,
+  "centerStrength": 0.52,
+  "repelStrength": 10.7,
+  "linkStrength": 1,
+  "linkDistance": 250,
+  "scale": 0.71,
+  "close": true
+}

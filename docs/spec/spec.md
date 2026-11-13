@@ -1,0 +1,67 @@
+---
+type: spec
+status: aktuell
+hub: true
+---
+
+# Spec: Produkt-Scope und verbindliche Verträge
+
+Was verbindlich gilt: Produkt-Scope, Grundannahmen und die
+Schnittstellen-/Format-Verträge des Systems. Specs beschreiben das WAS im
+Präsens und datumsfrei — das WIE steht in [[arch]], das WARUM in
+[[decisions]]. Pflege-Regeln: [[doc-guide]].
+
+## Bestand
+
+![[spec.base]]
+
+## Produkt-Scope (verbindlich)
+
+debugMonitor ist die **PC-Gegenseite zum Debuggen von Arduino- und
+ESP32-Programmen**. Ein Hintergrunddienst (Daemon) hält als einziger
+Prozess die Verbindung zum Board, zerlegt jede eingehende Zeile, speichert
+sie dauerhaft und stellt sie zwei Abnehmern bereit:
+
+- **Menschen** über eine Web-UI im Browser (Live-Ansicht, Filter, Suche,
+  Senden, Port-Steuerung).
+- **Skripten und KI-Modellen** über eine REST-API auf localhost und die
+  Kommandozeile `dbgmon`, die diese API nutzt. Ein Modell, das die
+  Firmware entwickelt, liest darüber die letzten Meldungen mit, durchsucht
+  die History, wartet auf bestimmte Ausgaben und gibt den Port zum Flashen
+  frei.
+
+Zum Scope gehören:
+
+- Serielle Verbindung (COM-Port) zu **einem** Board.
+- Jede Ausgabe des Boards — Zeilen der Lib NexLogMonitor ebenso wie
+  einfaches `Serial.print` und Ausgaben des ROM-Bootloaders.
+- Level-Erkennung für Zeilen der NexLogMonitor-Lib, Filter nach Level.
+- Freigeben des COM-Ports auf Anfrage (Flashen) und selbsttätiges
+  Wiederverbinden.
+- Dauerhafte History über Sitzungen und Neustarts des Boards hinweg.
+
+Ausdrücklich **nicht** im Scope:
+
+- LAN/Telnet-Verbindungen (Backlog in [[plan]]).
+- Mehrere Boards gleichzeitig (Backlog in [[plan]]).
+- Flashen selbst — debugMonitor gibt nur den Port frei, der Flash-Befehl
+  kommt vom Aufrufer.
+- Zugriff von anderen Rechnern: API und UI lauschen nur auf `127.0.0.1`.
+
+Die Verträge im Einzelnen:
+
+- [[spec_protokoll]] — Zeilenformat, Level-Erkennung, Sitzungen
+- [[spec_rest]] — **vollständige REST-API-Referenz** (alle Endpunkte,
+  Datenobjekte, Fehlercodes, Beispiele)
+- [[spec_cli]] — Kommandozeile `dbgmon` und ihre Exit-Codes
+
+## Grundannahmen
+
+- Laufumgebung ist Windows; Python mit `uv` als Umgebungsverwaltung.
+- Das Board sendet Text (UTF-8 oder ASCII), Zeilenende `\r\n` oder `\n`.
+- Die Firmware loggt über die Lib NexLogMonitor
+  (`D:\projekte\arduino\ESP32_NodeMCU\libs\NexLogMonitor`) mit den
+  Kanälen `debug`, `info`, `warn`, `error`. Änderungen an der Lib erfolgen
+  nur auf ausdrückliche Anfrage.
+- Ein COM-Port lässt sich nur von einem Prozess gleichzeitig öffnen;
+  Flash-Werkzeuge brauchen ihn exklusiv.

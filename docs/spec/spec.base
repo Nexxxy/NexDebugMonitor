@@ -1,0 +1,15 @@
+filters:
+  and:
+    - file.inFolder("spec")
+    - file.ext == "md"
+    - file.name != "spec"
+views:
+  - type: table
+    name: Spezifikationen
+    order:
+      - file.name
+      - topic
+      - status
+    sort:
+      - property: topic
+        direction: ASC

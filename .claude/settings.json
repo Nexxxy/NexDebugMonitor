@@ -1,0 +1,24 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python docs/_hooks/check_links.py)",
+      "Bash(python docs/_hooks/befunde.py)",
+      "Bash(python docs/_hooks/befunde.py --check)",
+      "Bash(echo \"EXIT_CODE=$?\")"
+    ]
+  },
+  "hooks": {
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python docs/_hooks/check_links.py --hook",
+            "timeout": 120,
+            "statusMessage": "Doku-Link-Checker (nach doc-sync)"
+          }
+        ]
+      }
+    ]
+  }
+}
