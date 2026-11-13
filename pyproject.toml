@@ -1,0 +1,42 @@
+[project]
+name = "dbgmon"
+version = "0.1.0"
+description = "PC-Gegenseite zum Debuggen von Arduino/ESP32: serieller Monitor-Daemon mit History, REST-API, CLI und Web-UI"
+authors = [
+    { name = "Nexxy", email = "Nex0r@gmx.de" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.162.5",
+    "pyserial>=3.5",
+    "uvicorn[standard]>=0.54.0",
+    "websockets>=17.4",
+]
+
+[project.scripts]
+dbgmon = "dbgmon.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.5",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+src = ["src", "tests"]
+# docs/_hooks sind Doku-Werkzeuge (Pflege durch doc-sync), nicht Teil des Pakets
+extend-exclude = ["docs"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "C4"]

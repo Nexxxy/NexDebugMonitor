@@ -1,0 +1,943 @@
+/* debugMonitor Web-UI – statisch, ohne Build-Schritt, ohne externe Ressourcen.
+ *
+ * Datenfluss: beim Start /api/status, /api/sessions und /api/lines?last=500, danach
+ * WebSocket /api/stream?after=<letzte id>. Bricht der WebSocket ab, wird mit
+ * after=<letzte gesehene id> neu verbunden – so gibt es weder Lücken noch Doppelte.
+ * Filter (Level, Quelle, Regex) wirken clientseitig auf die geladenen Zeilen.
+ *
+ * Sicherheit: Log-Text und alle Serverdaten kommen nur über textContent ins DOM.
+ */
+(() => {
+  'use strict';
+
+  const LIVE_MAX = 20000; // höchstens so viele Zeilen im Live-Modus im DOM
+  const INITIAL_LINES = 500; // so viele Zeilen beim Laden
+  const SESSION_MAX = 10000; // Obergrenze von /api/lines?last=
+  const SESSION_LIST = 100; // so viele Sitzungen in der Auswahl
+  const FLUSH_MS = 40; // Zeilen gebündelt ins DOM schreiben
+  const BACKOFF_MIN = 1000;
+  const BACKOFF_MAX = 10000;
+  const HISTORY_MAX = 50; // Verlauf der Sendezeile
+
+  const LEVELS = ['debug', 'info', 'warn', 'error', 'raw'];
+  const SOURCES = ['device', 'host', 'system'];
+  const STATE_LABEL = { connected: 'verbunden', connecting: 'verbinde …', released: 'freigegeben' };
+  const REASON_LABEL = {
+    connect: 'Port geöffnet',
+    rom_reset: 'ROM-Reset',
+    millis_jump: 'Board-Zeit zurückgesprungen',
+    boot_marker: 'Boot-Marker',
+  };
+  const EOL = { crlf: '\r\n', lf: '\n', none: '' };
+
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = text;
+    return e;
+  }
+
+  function option(value, label) {
+    const o = document.createElement('option');
+    o.value = value;
+    o.textContent = label;
+    return o;
+  }
+
+  // ---------------------------------------------------------------- Einstellungen (pro Browser)
+
+  const PREFS_KEY = 'dbgmon.ui.prefs';
+
+  function loadPrefs() {
+    try {
+      const p = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
+      return p && typeof p === 'object' ? p : {};
+    } catch {
+      return {};
+    }
+  }
+
+  const prefs = loadPrefs();
+
+  function savePrefs() {
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      /* ohne Speicher geht es auch */
+    }
+  }
+
+  // ---------------------------------------------------------------- Zustand
+
+  const S = {
+    status: null,
+    leaseDeadline: null, // performance.now()-Zeitpunkt, an dem die Freigabe endet
+    live: [], // Zeilen des Live-Modus (älteste zuerst, höchstens LIVE_MAX)
+    shown: [], // Zeilen der aktuellen Ansicht (live oder Archiv)
+    lastSeenId: null, // höchste empfangene id (Cursor für den WebSocket)
+    view: 'live', // 'live' oder Sitzungsnummer
+    pending: [],
+    flushTimer: null,
+    autoScroll: true,
+    lastScrollTop: 0,
+    newCount: 0,
+    visible: 0,
+    lastRenderedSession: undefined,
+    emptyHint: null,
+    filter: { levels: new Set(LEVELS), sources: new Set(SOURCES), re: null },
+    sessions: new Map(),
+    ws: null,
+    loaded: false,
+    backoff: BACKOFF_MIN,
+    reconnectTimer: null,
+    reconnectAt: null,
+    configDirty: false,
+    history: [],
+    historyPos: -1,
+  };
+
+  const dom = {
+    top: $('top'),
+    badge: $('state-badge'),
+    portInfo: $('port-info'),
+    sessionInfo: $('session-info'),
+    lease: $('lease-info'),
+    lastError: $('last-error'),
+    conn: $('daemon-conn'),
+    version: $('version'),
+    portSel: $('port-select'),
+    portsRefresh: $('ports-refresh'),
+    baud: $('baud-input'),
+    configApply: $('config-apply'),
+    releaseTimeout: $('release-timeout'),
+    btnRelease: $('btn-release'),
+    btnAcquire: $('btn-acquire'),
+    btnReset: $('btn-reset'),
+    search: $('search'),
+    searchError: $('search-error'),
+    sessionSel: $('session-select'),
+    count: $('count-info'),
+    banner: $('view-banner'),
+    bannerText: $('view-banner-text'),
+    backLive: $('back-live'),
+    wrap: $('log-wrap'),
+    log: $('log'),
+    newLines: $('new-lines'),
+    sendInput: $('send-input'),
+    eol: $('eol-select'),
+    btnSend: $('btn-send'),
+    btnMark: $('btn-mark'),
+    toasts: $('toasts'),
+  };
+
+  // ---------------------------------------------------------------- Hinweise (Toasts)
+
+  function toast(message, kind = 'error') {
+    const t = el('div', `toast toast-${kind}`, message);
+    t.title = 'Klicken zum Schließen';
+    t.addEventListener('click', () => t.remove());
+    dom.toasts.append(t);
+    while (dom.toasts.children.length > 5) dom.toasts.firstElementChild.remove();
+    setTimeout(() => t.remove(), kind === 'error' ? 8000 : 4000);
+  }
+
+  // ---------------------------------------------------------------- REST
+
+  class ApiFailure extends Error {
+    constructor(message, code) {
+      super(message);
+      this.code = code;
+    }
+  }
+
+  async function api(method, path, body) {
+    const opts = { method, headers: { Accept: 'application/json' } };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    let resp;
+    try {
+      resp = await fetch(path, opts);
+    } catch {
+      throw new ApiFailure('Daemon nicht erreichbar', 'network');
+    }
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch {
+      data = null;
+    }
+    if (!resp.ok) {
+      const err = data && data.error;
+      if (err && err.message) throw new ApiFailure(err.message, err.code);
+      throw new ApiFailure(`HTTP ${resp.status} bei ${method} ${path}`, 'http');
+    }
+    return data;
+  }
+
+  /** Aktion ausführen; Fehler erscheinen als Toast. Liefert das Ergebnis oder undefined. */
+  async function run(fn) {
+    try {
+      return await fn();
+    } catch (e) {
+      const code = e && e.code && e.code !== 'network' && e.code !== 'http' ? ` (${e.code})` : '';
+      toast(`${e && e.message ? e.message : String(e)}${code}`);
+      return undefined;
+    }
+  }
+
+  // ---------------------------------------------------------------- Formatierung
+
+  function fmtTime(ts) {
+    const m = /T(\d{2}:\d{2}:\d{2}(?:\.\d+)?)/.exec(ts || '');
+    return m ? m[1] : ts || '';
+  }
+
+  function fmtDateTime(ts) {
+    const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(ts || '');
+    return m ? `${m[1]} ${m[2]}` : ts || '';
+  }
+
+  function fmtDuration(seconds) {
+    const s = Math.max(0, Math.ceil(seconds));
+    const m = Math.floor(s / 60);
+    return `${m}:${String(s % 60).padStart(2, '0')}`;
+  }
+
+  function reasonLabel(sess) {
+    let r = REASON_LABEL[sess.reason] || sess.reason || '';
+    if (sess.boot_reason) r += ` (${sess.boot_reason})`;
+    return r;
+  }
+
+  // ---------------------------------------------------------------- Zeilen rendern
+
+  /** Steuerzeichen (außer Tab) als sichtbare Unicode-Symbole, z. B. ESC als U+241B. */
+  function visibleControls(text) {
+    return String(text ?? '').replace(/[\x00-\x08\x0a-\x1f\x7f]/g, (ch) => {
+      const code = ch.charCodeAt(0);
+      return String.fromCharCode(code === 0x7f ? 0x2421 : 0x2400 + code);
+    });
+  }
+
+  function makeRow(line) {
+    let cls = `row lvl-${line.level} src-${line.source}`;
+    if (line.partial) cls += ' partial';
+    const row = el('div', cls);
+    const ts = el('span', 'c-ts', fmtTime(line.ts));
+    ts.title = line.ts;
+    const text = el('span', 'c-text');
+    if (line.source === 'host') text.append(el('span', 'tag tag-host', 'PC'));
+    else if (line.source === 'system') text.append(el('span', 'tag tag-system', 'System'));
+    text.append(document.createTextNode(visibleControls(line.text)));
+    if (line.partial) {
+      const tag = el('span', 'tag tag-partial', 'Teilzeile');
+      tag.title = 'per Timeout abgeschlossen (kein Zeilenende empfangen)';
+      text.append(tag);
+    }
+    row.append(
+      el('span', 'c-id', String(line.id)),
+      ts,
+      el('span', 'c-lvl', line.level),
+      el('span', 'c-ms', line.device_ms === null || line.device_ms === undefined ? '' : String(line.device_ms)),
+      text,
+    );
+    return row;
+  }
+
+  function makeSeparator(line) {
+    let label = `Sitzung ${line.session}`;
+    const info = S.sessions.get(line.session);
+    if (info) {
+      label += ` · ${reasonLabel(info)} · ${fmtDateTime(info.start)}`;
+      if (info.port) label += ` · ${info.port}`;
+      if (info.first_id !== null && info.first_id !== undefined && line.id > info.first_id) {
+        label += ' · Fortsetzung (Anfang nicht geladen)';
+      }
+    } else {
+      const m = /^Sitzung \d+ beginnt \((.*)\)$/.exec(line.text || '');
+      if (line.source === 'system' && m) {
+        const parts = m[1].split(', reason=');
+        label += ` · ${REASON_LABEL[parts[0]] || parts[0]}${parts[1] ? ` (${parts[1]})` : ''}`;
+        label += ` · ${fmtDateTime(line.ts)}`;
+      }
+    }
+    return el('div', 'session-sep', label);
+  }
+
+  function showEmptyHint(text) {
+    if (S.emptyHint) S.emptyHint.remove();
+    S.emptyHint = el('div', 'empty-hint', text);
+    dom.log.append(S.emptyHint);
+  }
+
+  /** Zeilen ans Ende der Ansicht hängen; liefert die Zahl der sichtbaren neuen Zeilen. */
+  function appendRows(lines) {
+    if (S.emptyHint && lines.length > 0) {
+      S.emptyHint.remove();
+      S.emptyHint = null;
+    }
+    const frag = document.createDocumentFragment();
+    let added = 0;
+    for (const line of lines) {
+      if (line.session !== null && line.session !== undefined && line.session !== S.lastRenderedSession) {
+        line.$sep = makeSeparator(line);
+        frag.append(line.$sep);
+        S.lastRenderedSession = line.session;
+      }
+      line.$row = makeRow(line);
+      const vis = matches(line);
+      line.$row.hidden = !vis;
+      if (vis) {
+        S.visible += 1;
+        added += 1;
+      }
+      frag.append(line.$row);
+    }
+    dom.log.append(frag);
+    return added;
+  }
+
+  function detachRows(lines) {
+    for (const line of lines) {
+      line.$row = null;
+      line.$sep = null;
+    }
+  }
+
+  function renderView(lines) {
+    detachRows(S.shown);
+    S.shown = lines;
+    S.visible = 0;
+    S.lastRenderedSession = undefined;
+    S.emptyHint = null;
+    dom.log.replaceChildren();
+    appendRows(lines);
+    updateCount();
+  }
+
+  // ---------------------------------------------------------------- Filter
+
+  function matches(line) {
+    if (!S.filter.levels.has(line.level)) return false;
+    if (!S.filter.sources.has(line.source)) return false;
+    if (S.filter.re && !S.filter.re.test(line.text)) return false;
+    return true;
+  }
+
+  function applyFilter() {
+    S.visible = 0;
+    for (const line of S.shown) {
+      if (!line.$row) continue;
+      const vis = matches(line);
+      line.$row.hidden = !vis;
+      if (vis) S.visible += 1;
+    }
+    updateCount();
+    if (S.view === 'live' && S.autoScroll) scrollToEnd();
+  }
+
+  function readFilterInputs() {
+    S.filter.levels = new Set(
+      [...document.querySelectorAll('#level-filter input[data-level]')]
+        .filter((i) => i.checked)
+        .map((i) => i.dataset.level),
+    );
+    S.filter.sources = new Set(
+      [...document.querySelectorAll('#source-filter input[data-source]')]
+        .filter((i) => i.checked)
+        .map((i) => i.dataset.source),
+    );
+    prefs.levels = [...S.filter.levels];
+    prefs.sources = [...S.filter.sources];
+    savePrefs();
+  }
+
+  function compileSearch() {
+    const value = dom.search.value;
+    let re = null;
+    let error = null;
+    if (value) {
+      let src = value;
+      let flags = '';
+      if (src.startsWith('(?i)')) {
+        src = src.slice(4);
+        flags = 'i';
+      }
+      try {
+        re = new RegExp(src, flags);
+      } catch (e) {
+        error = e.message;
+      }
+    }
+    S.filter.re = re;
+    dom.search.classList.toggle('invalid', error !== null);
+    dom.searchError.hidden = error === null;
+    dom.searchError.textContent = error === null ? '' : `Ungültige Regex: ${error}`;
+    dom.searchError.title = dom.searchError.textContent;
+  }
+
+  function updateCount() {
+    const total = S.shown.length;
+    const where = S.view === 'live' ? 'live' : `Sitzung ${S.view}`;
+    dom.count.textContent =
+      S.visible === total ? `${total} Zeilen · ${where}` : `${S.visible} von ${total} Zeilen sichtbar · ${where}`;
+  }
+
+  // ---------------------------------------------------------------- Live-Strom
+
+  function onLine(line) {
+    if (S.lastSeenId !== null && line.id <= S.lastSeenId) return; // schon da
+    S.lastSeenId = line.id;
+    S.pending.push(line);
+    if (S.flushTimer === null) S.flushTimer = setTimeout(flush, FLUSH_MS);
+  }
+
+  function flush() {
+    S.flushTimer = null;
+    let batch = S.pending;
+    S.pending = [];
+    if (batch.length === 0) return;
+    if (batch.length > LIVE_MAX) batch = batch.slice(-LIVE_MAX);
+    for (const line of batch) S.live.push(line);
+    let added = 0;
+    if (S.view === 'live') added = appendRows(batch); // S.shown ist S.live
+    trimLive();
+    if (S.view === 'live') {
+      if (S.autoScroll) {
+        scrollToEnd();
+      } else {
+        S.newCount += added;
+        updateNewLines();
+      }
+    }
+    updateCount();
+  }
+
+  function trimLive() {
+    const excess = S.live.length - LIVE_MAX;
+    if (excess <= 0) return;
+    const removed = S.live.splice(0, excess);
+    for (const line of removed) {
+      if (line.$row) {
+        if (!line.$row.hidden) S.visible -= 1;
+        line.$row.remove();
+      }
+      if (line.$sep) line.$sep.remove();
+      line.$row = null;
+      line.$sep = null;
+    }
+    // Die oberste verbliebene Zeile bekommt wieder einen Sitzungs-Trenner.
+    const head = S.live[0];
+    if (head && head.$row && !head.$sep && head.session !== null && head.session !== undefined) {
+      head.$sep = makeSeparator(head);
+      head.$row.before(head.$sep);
+    }
+  }
+
+  function resetLive(lines) {
+    if (S.flushTimer !== null) clearTimeout(S.flushTimer);
+    S.flushTimer = null;
+    S.pending = [];
+    S.live = lines.slice(-LIVE_MAX);
+    if (S.view === 'live') {
+      renderView(S.live);
+      S.autoScroll = true;
+      S.newCount = 0;
+      updateNewLines();
+      scrollToEnd();
+    }
+  }
+
+  // ---------------------------------------------------------------- Auto-Scroll
+
+  function atBottom() {
+    const w = dom.wrap;
+    return w.scrollHeight - w.scrollTop - w.clientHeight < 24;
+  }
+
+  function scrollToEnd() {
+    dom.wrap.scrollTop = dom.wrap.scrollHeight;
+    S.lastScrollTop = dom.wrap.scrollTop;
+  }
+
+  function updateNewLines() {
+    const show = S.view === 'live' && !S.autoScroll;
+    dom.newLines.hidden = !show;
+    if (show) {
+      dom.newLines.textContent =
+        S.newCount > 0
+          ? `${S.newCount} neue Zeile${S.newCount === 1 ? '' : 'n'} ↓`
+          : 'Auto-Scroll pausiert – ans Ende ↓';
+    }
+  }
+
+  function onScroll() {
+    const top = dom.wrap.scrollTop;
+    if (S.view === 'live') {
+      if (atBottom()) {
+        if (!S.autoScroll) {
+          S.autoScroll = true;
+          S.newCount = 0;
+          updateNewLines();
+        }
+      } else if (S.autoScroll && top < S.lastScrollTop - 2) {
+        S.autoScroll = false; // Nutzer hat nach oben gescrollt
+        updateNewLines();
+      }
+    }
+    S.lastScrollTop = top;
+  }
+
+  function jumpToEnd() {
+    S.autoScroll = true;
+    S.newCount = 0;
+    updateNewLines();
+    scrollToEnd();
+  }
+
+  // ---------------------------------------------------------------- Ansichten
+
+  async function showSession(nr) {
+    const data = await run(() => api('GET', `/api/lines?session=${encodeURIComponent(nr)}&last=${SESSION_MAX}`));
+    if (!data) {
+      dom.sessionSel.value = S.view === 'live' ? '' : String(S.view);
+      return;
+    }
+    S.view = nr;
+    renderView(data.lines);
+    if (data.lines.length === 0) showEmptyHint('Diese Sitzung enthält keine Zeilen.');
+    const info = S.sessions.get(nr);
+    let text = `Archiv-Ansicht: Sitzung ${nr}`;
+    if (info) {
+      text += ` · ${reasonLabel(info)} · ${fmtDateTime(info.start)} bis ${info.end ? fmtDateTime(info.end) : 'jetzt'}`;
+    }
+    text += ` · ${data.lines.length} Zeilen`;
+    if (data.truncated) text += ` (nur die letzten ${SESSION_MAX})`;
+    text += ' – neue Zeilen erscheinen hier nicht.';
+    dom.bannerText.textContent = text;
+    dom.banner.hidden = false;
+    updateNewLines();
+    dom.wrap.scrollTop = 0;
+    S.lastScrollTop = 0;
+  }
+
+  function showLive() {
+    S.view = 'live';
+    dom.sessionSel.value = '';
+    dom.banner.hidden = true;
+    renderView(S.live);
+    jumpToEnd();
+  }
+
+  // ---------------------------------------------------------------- Status
+
+  function setStatus(st) {
+    if (!st) return;
+    const prev = S.status;
+    S.status = st;
+
+    dom.badge.className = `badge state-${st.state}`;
+    dom.badge.textContent = STATE_LABEL[st.state] || st.state;
+    dom.badge.title = `Zustand seit ${fmtDateTime(st.state_since)}`;
+    dom.portInfo.textContent = st.port ? `${st.port} @ ${st.baud} Baud` : 'kein Port konfiguriert';
+    dom.sessionInfo.textContent = st.session !== null && st.session !== undefined ? `Sitzung ${st.session}` : 'keine Sitzung';
+    dom.lastError.hidden = !st.last_error;
+    dom.lastError.textContent = st.last_error ? `Fehler: ${st.last_error}` : '';
+    dom.lastError.title = st.last_error || '';
+    dom.version.textContent = st.version ? `v${st.version}` : '';
+
+    if (st.state === 'released' && st.lease_remaining_s !== null && st.lease_remaining_s !== undefined) {
+      S.leaseDeadline = performance.now() + st.lease_remaining_s * 1000;
+    } else {
+      S.leaseDeadline = null;
+    }
+    tickLease();
+
+    const hasPort = Boolean(st.port);
+    dom.btnRelease.disabled = !hasPort;
+    dom.btnAcquire.disabled = st.state !== 'released';
+    dom.btnReset.disabled = st.state !== 'connected';
+    dom.btnReset.title = st.state === 'connected' ? 'Board über RTS zurücksetzen' : 'nur bei verbundenem Port';
+
+    syncConfigInputs();
+    if (prev && prev.session !== st.session) refreshSessions();
+  }
+
+  function tickLease() {
+    if (S.leaseDeadline === null) {
+      dom.lease.hidden = true;
+      return;
+    }
+    const remaining = (S.leaseDeadline - performance.now()) / 1000;
+    dom.lease.hidden = false;
+    dom.lease.textContent = remaining > 0 ? `Freigabe endet in ${fmtDuration(remaining)}` : 'Freigabe läuft ab …';
+  }
+
+  function setConn(state, retryMs) {
+    dom.conn.className = `conn conn-${state}`;
+    S.reconnectAt = state === 'down' ? performance.now() + retryMs : null;
+    if (state === 'open') dom.conn.textContent = 'Daemon: verbunden';
+    else if (state === 'connecting') dom.conn.textContent = 'Daemon: verbinde …';
+    else tickConn();
+    dom.top.classList.toggle('stale', state !== 'open');
+  }
+
+  function tickConn() {
+    if (S.reconnectAt === null) return;
+    const s = Math.max(0, Math.ceil((S.reconnectAt - performance.now()) / 1000));
+    dom.conn.textContent = `Daemon nicht erreichbar – neuer Versuch in ${s} s`;
+  }
+
+  // ---------------------------------------------------------------- Port-Konfiguration
+
+  function ensurePortOption(port) {
+    if (!port) return;
+    if (![...dom.portSel.options].some((o) => o.value === port)) {
+      dom.portSel.append(option(port, `${port} (konfiguriert)`));
+    }
+  }
+
+  function syncConfigInputs() {
+    const st = S.status;
+    if (!st || S.configDirty) return;
+    ensurePortOption(st.port);
+    dom.portSel.value = st.port || '';
+    dom.baud.value = st.baud ?? '';
+  }
+
+  async function loadPorts() {
+    const data = await run(() => api('GET', '/api/ports'));
+    if (!data) return;
+    const keep = S.configDirty ? dom.portSel.value : (S.status && S.status.port) || '';
+    dom.portSel.replaceChildren(option('', '– Port wählen –'));
+    for (const p of data.ports) {
+      let label = p.port;
+      if (p.description && p.description !== 'n/a' && p.description !== p.port) label += ` – ${p.description}`;
+      if (p.in_use) label += ' (offen)';
+      const o = option(p.port, label);
+      o.title = p.hwid || '';
+      dom.portSel.append(o);
+    }
+    ensurePortOption(keep);
+    dom.portSel.value = keep;
+  }
+
+  async function applyConfig() {
+    const body = {};
+    if (dom.portSel.value) body.port = dom.portSel.value;
+    const baudText = dom.baud.value.trim();
+    if (baudText) {
+      const baud = Number(baudText);
+      if (!Number.isInteger(baud) || baud <= 0) {
+        toast('Die Baudrate muss eine positive Ganzzahl sein.');
+        return;
+      }
+      body.baud = baud;
+    }
+    if (!body.port && !body.baud) {
+      toast('Bitte einen Port wählen oder eine Baudrate eingeben.');
+      return;
+    }
+    dom.configApply.disabled = true;
+    const st = await run(() => api('PUT', '/api/config', body));
+    dom.configApply.disabled = false;
+    if (st) {
+      S.configDirty = false;
+      setStatus(st);
+      toast(`Konfiguration gesetzt: ${st.port} @ ${st.baud} Baud`, 'ok');
+      loadPorts();
+    }
+  }
+
+  // ---------------------------------------------------------------- Port-Aktionen
+
+  async function release() {
+    const timeout = Number(dom.releaseTimeout.value);
+    if (!Number.isFinite(timeout) || timeout < 1 || timeout > 3600) {
+      toast('Der Timeout muss zwischen 1 und 3600 Sekunden liegen.');
+      return;
+    }
+    prefs.releaseTimeout = timeout;
+    savePrefs();
+    const r = await run(() => api('POST', '/api/port/release', { timeout_s: timeout }));
+    if (!r) return;
+    setStatus(r.status);
+    if (r.released) toast(`Port freigegeben für ${timeout} s`, 'ok');
+    else toast('Port wurde nicht freigegeben.', 'info');
+  }
+
+  async function acquire() {
+    const st = await run(() => api('POST', '/api/port/acquire'));
+    if (st) setStatus(st);
+  }
+
+  async function reset() {
+    if (!window.confirm('Board wirklich zurücksetzen (RTS-Impuls)?')) return;
+    const st = await run(() => api('POST', '/api/reset'));
+    if (st) {
+      setStatus(st);
+      toast('Reset ausgelöst', 'ok');
+    }
+  }
+
+  // ---------------------------------------------------------------- Sitzungen
+
+  async function refreshSessions() {
+    let data;
+    try {
+      data = await api('GET', `/api/sessions?last=${SESSION_LIST}`);
+    } catch {
+      return;
+    }
+    S.sessions = new Map(data.sessions.map((s) => [s.session, s]));
+    const keep = dom.sessionSel.value;
+    dom.sessionSel.replaceChildren(option('', 'live (laufend)'));
+    for (const s of data.sessions) {
+      let label = `Sitzung ${s.session} · ${fmtDateTime(s.start)} · ${reasonLabel(s)}`;
+      if (s.end === null || s.end === undefined) label += ' · läuft';
+      dom.sessionSel.append(option(String(s.session), label));
+    }
+    if (keep && ![...dom.sessionSel.options].some((o) => o.value === keep)) {
+      dom.sessionSel.append(option(keep, `Sitzung ${keep}`));
+    }
+    dom.sessionSel.value = keep;
+  }
+
+  // ---------------------------------------------------------------- Senden und Marker
+
+  function pushHistory(text) {
+    if (!text) return;
+    if (S.history[S.history.length - 1] !== text) S.history.push(text);
+    if (S.history.length > HISTORY_MAX) S.history.shift();
+    S.historyPos = -1;
+  }
+
+  async function send() {
+    const text = dom.sendInput.value;
+    const eol = EOL[dom.eol.value] ?? '\r\n';
+    dom.btnSend.disabled = true;
+    const r = await run(() => api('POST', '/api/send', { text, eol }));
+    dom.btnSend.disabled = false;
+    if (r) {
+      pushHistory(text);
+      dom.sendInput.value = '';
+    }
+    dom.sendInput.focus();
+  }
+
+  async function mark() {
+    const typed = dom.sendInput.value.trim();
+    const text = typed || `Marker ${new Date().toLocaleTimeString('de-DE')}`;
+    const r = await run(() => api('POST', '/api/mark', { text }));
+    if (r && typed) {
+      pushHistory(typed);
+      dom.sendInput.value = '';
+    }
+    dom.sendInput.focus();
+  }
+
+  function onSendKey(ev) {
+    if (ev.key === 'Enter' && !ev.isComposing) {
+      ev.preventDefault();
+      send();
+    } else if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+      if (S.history.length === 0) return;
+      ev.preventDefault();
+      if (ev.key === 'ArrowUp') {
+        S.historyPos = S.historyPos < 0 ? S.history.length - 1 : Math.max(0, S.historyPos - 1);
+        dom.sendInput.value = S.history[S.historyPos];
+      } else if (S.historyPos >= 0) {
+        S.historyPos += 1;
+        if (S.historyPos >= S.history.length) {
+          S.historyPos = -1;
+          dom.sendInput.value = '';
+        } else {
+          dom.sendInput.value = S.history[S.historyPos];
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- Verbindung zum Daemon
+
+  async function initialLoad() {
+    const st = await api('GET', '/api/status');
+    await refreshSessions();
+    const data = await api('GET', `/api/lines?last=${INITIAL_LINES}`);
+    setStatus(st);
+    // last_id ist die höchste id der History; alle Zeilen bis dahin sind in data.lines
+    // (bzw. bewusst weggelassen) – der WebSocket setzt genau dahinter fort.
+    S.lastSeenId = data.last_id;
+    resetLive(data.lines);
+    if (S.live.length === 0 && S.view === 'live') showEmptyHint('Noch keine Zeilen in der History.');
+    loadPorts();
+  }
+
+  function wsUrl() {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${location.host}/api/stream?after=${S.lastSeenId ?? 0}`;
+  }
+
+  function scheduleReconnect() {
+    if (S.reconnectTimer !== null) return;
+    const delay = S.backoff;
+    S.backoff = Math.min(S.backoff * 2, BACKOFF_MAX);
+    setConn('down', delay);
+    S.reconnectTimer = setTimeout(() => {
+      S.reconnectTimer = null;
+      connect();
+    }, delay);
+  }
+
+  async function connect() {
+    setConn('connecting');
+    if (!S.loaded) {
+      try {
+        await initialLoad();
+        S.loaded = true;
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+    }
+    let ws;
+    try {
+      ws = new WebSocket(wsUrl());
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+    S.ws = ws;
+    let first = true;
+    ws.onopen = () => {
+      if (S.ws !== ws) return;
+      S.backoff = BACKOFF_MIN;
+      setConn('open');
+    };
+    ws.onmessage = (ev) => {
+      if (S.ws !== ws) return;
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (msg.type === 'line') {
+        onLine(msg.line);
+      } else if (msg.type === 'status') {
+        // Die erste Status-Nachricht entsteht beim Verbindungsaufbau: Ist ihre last_id
+        // kleiner als unsere, hat der Daemon eine andere/neue History – neu laden.
+        if (first && S.lastSeenId !== null && msg.status.last_id < S.lastSeenId) {
+          historyReset();
+          return;
+        }
+        first = false;
+        setStatus(msg.status);
+      } else if (msg.type === 'error') {
+        const err = msg.error || {};
+        toast(`Live-Strom: ${err.message || 'Fehler'}${err.code ? ` (${err.code})` : ''}`);
+      }
+    };
+    ws.onclose = () => {
+      if (S.ws !== ws) return;
+      S.ws = null;
+      scheduleReconnect();
+    };
+  }
+
+  function historyReset() {
+    toast('Der Daemon hat eine andere History – die Ansicht wird neu geladen.', 'info');
+    const ws = S.ws;
+    S.ws = null;
+    if (ws) ws.close();
+    S.lastSeenId = null;
+    S.loaded = false;
+    if (S.view !== 'live') showLive();
+    resetLive([]);
+    connect();
+  }
+
+  // ---------------------------------------------------------------- Start
+
+  function restorePrefs() {
+    if (Array.isArray(prefs.levels)) {
+      for (const i of document.querySelectorAll('#level-filter input[data-level]')) {
+        i.checked = prefs.levels.includes(i.dataset.level);
+      }
+    }
+    if (Array.isArray(prefs.sources)) {
+      for (const i of document.querySelectorAll('#source-filter input[data-source]')) {
+        i.checked = prefs.sources.includes(i.dataset.source);
+      }
+    }
+    if (prefs.eol && Object.hasOwn(EOL, prefs.eol)) dom.eol.value = prefs.eol;
+    if (Number.isFinite(prefs.releaseTimeout)) dom.releaseTimeout.value = String(prefs.releaseTimeout);
+  }
+
+  function bind() {
+    for (const i of document.querySelectorAll('#level-filter input, #source-filter input')) {
+      i.addEventListener('change', () => {
+        readFilterInputs();
+        applyFilter();
+      });
+    }
+    let searchTimer = null;
+    dom.search.addEventListener('input', () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        compileSearch();
+        applyFilter();
+      }, 150);
+    });
+
+    dom.sessionSel.addEventListener('focus', refreshSessions);
+    dom.sessionSel.addEventListener('change', () => {
+      const v = dom.sessionSel.value;
+      if (v === '') showLive();
+      else showSession(Number(v));
+    });
+    dom.backLive.addEventListener('click', showLive);
+
+    dom.wrap.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', () => {
+      if (S.view === 'live' && S.autoScroll) scrollToEnd();
+    });
+    dom.newLines.addEventListener('click', jumpToEnd);
+
+    dom.portSel.addEventListener('change', () => {
+      S.configDirty = true;
+    });
+    dom.baud.addEventListener('input', () => {
+      S.configDirty = true;
+    });
+    dom.portsRefresh.addEventListener('click', loadPorts);
+    dom.configApply.addEventListener('click', applyConfig);
+    dom.btnRelease.addEventListener('click', release);
+    dom.btnAcquire.addEventListener('click', acquire);
+    dom.btnReset.addEventListener('click', reset);
+
+    dom.sendInput.addEventListener('keydown', onSendKey);
+    dom.btnSend.addEventListener('click', send);
+    dom.btnMark.addEventListener('click', mark);
+    dom.eol.addEventListener('change', () => {
+      prefs.eol = dom.eol.value;
+      savePrefs();
+    });
+
+    setInterval(() => {
+      tickLease();
+      tickConn();
+    }, 250);
+  }
+
+  restorePrefs();
+  readFilterInputs();
+  compileSearch();
+  bind();
+  updateCount();
+  connect();
+})();

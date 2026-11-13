@@ -1,0 +1,353 @@
+from __future__ import annotations
+
+import threading
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from conftest import FakeFactory, wait_until
+from dbgmon import server as server_mod
+from dbgmon.monitor import Monitor
+from dbgmon.server import create_app
+from dbgmon.store import Store
+
+
+def _make_client(store: Store, factory: FakeFactory, port: str | None = "COM3"):
+    monitor = Monitor(store, port=port, baud=115200, serial_factory=factory, retry_interval=0.05)
+    return monitor, TestClient(create_app(monitor))
+
+
+@pytest.fixture
+def ctx(store: Store, factory: FakeFactory):
+    monitor, client = _make_client(store, factory)
+    with client:
+        wait_until(lambda: monitor.status()["state"] == "connected")
+        yield SimpleNamespace(client=client, monitor=monitor, store=store, factory=factory)
+
+
+def _inject(ctx, data: bytes, expect_text: str) -> None:
+    """Board-Daten einspeisen und warten, bis die Zeile gespeichert ist."""
+    ctx.factory.current.inject(data)
+
+    def stored() -> bool:
+        lines = ctx.client.get("/api/lines?last=10000").json()["lines"]
+        return any(x["text"] == expect_text for x in lines)
+
+    wait_until(stored)
+
+
+def _later(delay: float, fn) -> threading.Timer:
+    t = threading.Timer(delay, fn)
+    t.start()
+    return t
+
+
+def _assert_error(resp, status: int, code: str) -> None:
+    assert resp.status_code == status, resp.text
+    body = resp.json()
+    assert set(body) == {"error"}
+    assert body["error"]["code"] == code
+    assert body["error"]["message"]
+
+
+# ---------------------------------------------------------------- Status, Fehlerformat
+
+
+def test_status(ctx) -> None:
+    st = ctx.client.get("/api/status").json()
+    assert st["state"] == "connected"
+    assert st["port"] == "COM3" and st["baud"] == 115200
+    assert st["session"] == 1
+    assert st["last_id"] >= 1
+    assert st["lease_remaining_s"] is None and st["last_error"] is None
+    assert st["version"]
+    assert set(st) == {
+        "version", "state", "state_since", "port", "baud", "session", "last_id",
+        "lease_remaining_s", "last_error",
+    }
+
+
+def test_status_without_board(store: Store, factory: FakeFactory) -> None:
+    factory.fail = FileNotFoundError(2, "Das System kann die angegebene Datei nicht finden")
+    monitor, client = _make_client(store, factory, port="COM99")
+    with client:
+        wait_until(lambda: monitor.status()["last_error"] is not None)
+        st = client.get("/api/status").json()
+        assert st["state"] == "connecting"
+        assert "Datei nicht finden" in st["last_error"]
+        _assert_error(client.post("/api/send", json={"text": "x"}), 409, "port_not_connected")
+        _assert_error(client.post("/api/reset"), 409, "port_not_connected")
+
+
+def test_error_format(ctx) -> None:
+    c = ctx.client
+    _assert_error(c.get("/api/nope"), 404, "not_found")
+    _assert_error(c.get("/api/lines?last=0"), 400, "invalid_param")
+    _assert_error(c.get("/api/lines?last=abc"), 400, "invalid_param")
+    _assert_error(c.get("/api/lines?grep=(unclosed"), 400, "invalid_param")
+    _assert_error(c.get("/api/lines?level=fatal"), 400, "invalid_param")
+    _assert_error(c.get("/api/lines?source=board"), 400, "invalid_param")
+    _assert_error(c.get("/api/lines?since=gestern"), 400, "invalid_param")
+    _assert_error(c.get("/api/lines?session=77"), 404, "not_found")
+    _assert_error(c.get("/api/lines?session=abc"), 400, "invalid_param")
+    _assert_error(c.post("/api/mark", json={}), 400, "invalid_param")
+    _assert_error(c.post("/api/mark", content=b"{kaputt", headers={"content-type": "application/json"}),
+                  400, "invalid_param")
+
+
+# ---------------------------------------------------------------- Zeilen
+
+
+def test_lines_filters(ctx) -> None:
+    c = ctx.client
+    _inject(
+        ctx,
+        b"\x1b[0;37m10 ] dbg\r\n\x1b[0;32m11 ] WiFi connected\r\n\x1b[0;34m12 ] MQTT reconnect failed\r\n"
+        b"\x1b[0;31m13 ] boom\r\nplain\r\n",
+        "plain",
+    )
+    c.post("/api/mark", json={"text": "marker"})
+
+    body = c.get("/api/lines").json()
+    assert body["truncated"] is False
+    assert body["last_id"] == ctx.monitor.status()["last_id"]
+    ids = [x["id"] for x in body["lines"]]
+    assert ids == sorted(ids)
+
+    def texts(query: str) -> list[str]:
+        return [x["text"] for x in c.get(f"/api/lines?{query}").json()["lines"]]
+
+    assert texts("level=warn") == ["MQTT reconnect failed", "boom"]
+    assert texts("level=raw&source=device") == ["plain"]
+    assert texts("source=host") == ["marker"]
+    assert texts("source=host&source=device&level=error") == ["boom"]
+    assert texts("grep=(?i)wifi") == ["WiFi connected"]
+    assert texts("session=current&source=device&last=2") == ["boom", "plain"]
+
+    r = c.get("/api/lines?source=device&last=2").json()
+    assert r["truncated"] is True and len(r["lines"]) == 2
+    assert texts("level=warn&last=1") == ["boom"]  # die neueste der Treffermenge
+    warn = c.get("/api/lines?level=warn&last=2").json()["lines"][0]
+    assert warn["device_ms"] == 12 and warn["raw"] == "\x1b[0;34m12 ] MQTT reconnect failed"
+    after = c.get(f"/api/lines?after={warn['id']}&source=device").json()["lines"]
+    assert [x["text"] for x in after] == ["boom", "plain"]
+    before = c.get(f"/api/lines?before={warn['id']}&source=device").json()["lines"]
+    assert [x["text"] for x in before] == ["dbg", "WiFi connected"]
+    assert texts("since=2000-01-01T00:00:00%2B01:00&until=2000-01-02T00:00:00Z") == []
+
+
+def test_sessions(ctx) -> None:
+    c = ctx.client
+    _inject(ctx, b"rst:0x1 (POWERON_RESET)\r\n", "rst:0x1 (POWERON_RESET)")
+    sessions = c.get("/api/sessions").json()["sessions"]
+    assert [s["session"] for s in sessions] == [2, 1]
+    assert sessions[0]["reason"] == "rom_reset" and sessions[1]["reason"] == "connect"
+    assert sessions[1]["end"] is not None and sessions[0]["end"] is None
+    cur = c.get("/api/sessions/current").json()
+    assert cur["session"] == 2 and cur["counts"]["raw"] == 1
+    assert c.get("/api/sessions/1").json()["port"] == "COM3"
+    assert len(c.get("/api/sessions?last=1").json()["sessions"]) == 1
+    _assert_error(c.get("/api/sessions/9"), 404, "not_found")
+    _assert_error(c.get("/api/sessions?last=0"), 400, "invalid_param")
+
+
+# ---------------------------------------------------------------- wait
+
+
+def test_wait_match(ctx) -> None:
+    data = b"\x1b[0;32m500 ] booting\r\n\x1b[0;32m600 ] WiFi connected\r\n"
+    _later(0.2, lambda: ctx.factory.current.inject(data))
+    r = ctx.client.get("/api/wait?pattern=WiFi%20connected&timeout=5").json()
+    assert r["result"] == "match"
+    assert r["line"]["text"] == "WiFi connected"
+    assert [x["text"] for x in r["lines"]] == ["booting", "WiFi connected"]
+    assert 0.1 < r["waited_s"] < 5
+    assert r["last_id"] >= r["line"]["id"]
+
+
+def test_wait_fail_pattern(ctx) -> None:
+    _later(0.1, lambda: ctx.factory.current.inject(b"Guru Meditation Error\r\nWiFi connected\r\n"))
+    r = ctx.client.get("/api/wait", params={"pattern": "WiFi", "fail": "Guru", "timeout": 5}).json()
+    assert r["result"] == "fail" and r["line"]["text"] == "Guru Meditation Error"
+
+
+def test_wait_fail_and_match_same_line_is_fail(ctx) -> None:
+    _later(0.1, lambda: ctx.factory.current.inject(b"WiFi failed\r\n"))
+    r = ctx.client.get("/api/wait", params={"pattern": "WiFi", "fail": "failed", "timeout": 5}).json()
+    assert r["result"] == "fail"
+
+
+def test_wait_fail_on_error(ctx) -> None:
+    _later(0.1, lambda: ctx.factory.current.inject(b"\x1b[0;31m9 ] sensor dead\r\n"))
+    r = ctx.client.get("/api/wait?pattern=never&fail_on_error=true&timeout=5").json()
+    assert r["result"] == "fail" and r["line"]["level"] == "error"
+
+
+def test_wait_timeout(ctx) -> None:
+    r = ctx.client.get("/api/wait?pattern=never&timeout=0.3").json()
+    assert r["result"] == "timeout"
+    assert r["line"] is None
+    assert r["waited_s"] >= 0.3
+
+
+def test_wait_ignores_system_lines_by_default(ctx) -> None:
+    _later(0.1, lambda: ctx.monitor.release(5))
+    r = ctx.client.get("/api/wait?pattern=Zustand&timeout=0.6").json()
+    assert r["result"] == "timeout"
+    assert any(x["source"] == "system" for x in r["lines"])  # Kontext enthält alle Zeilen
+
+
+def test_wait_after_uses_backlog(ctx) -> None:
+    start = ctx.monitor.status()["last_id"]
+    _inject(ctx, b"ready\r\n", "ready")
+    r = ctx.client.get(f"/api/wait?pattern=ready&after={start}&timeout=1").json()
+    assert r["result"] == "match" and r["waited_s"] < 1
+    # ohne after zählt nur, was nach dem Aufruf kommt
+    r = ctx.client.get("/api/wait?pattern=ready&timeout=0.2").json()
+    assert r["result"] == "timeout"
+
+
+def test_wait_host_marker_and_source_filter(ctx) -> None:
+    _later(0.1, lambda: ctx.client.post("/api/mark", json={"text": "flash end rc=0"}))
+    r = ctx.client.get("/api/wait?pattern=flash%20end&timeout=5").json()
+    assert r["result"] == "match" and r["line"]["source"] == "host"
+    _later(0.1, lambda: ctx.monitor.mark("nur host"))
+    r = ctx.client.get("/api/wait?pattern=nur%20host&source=device&timeout=0.5").json()
+    assert r["result"] == "timeout"
+
+
+def test_wait_errors(ctx) -> None:
+    c = ctx.client
+    _assert_error(c.get("/api/wait"), 400, "invalid_param")
+    _assert_error(c.get("/api/wait?pattern=(x"), 400, "invalid_param")
+    _assert_error(c.get("/api/wait?pattern=x&fail=[x"), 400, "invalid_param")
+    _assert_error(c.get("/api/wait?pattern=x&timeout=0.01"), 400, "invalid_param")
+    _assert_error(c.get("/api/wait?pattern=x&timeout=601"), 400, "invalid_param")
+
+
+# ---------------------------------------------------------------- send / mark / reset / config / ports
+
+
+def test_send(ctx) -> None:
+    r = ctx.client.post("/api/send", json={"text": "status"}).json()
+    assert r["sent_bytes"] == 8
+    assert r["line"]["source"] == "host" and r["line"]["text"] == "status"
+    r = ctx.client.post("/api/send", json={"text": "ab", "eol": ""}).json()
+    assert r["sent_bytes"] == 2
+    assert bytes(ctx.factory.current.written) == b"status\r\nab"
+    _assert_error(ctx.client.post("/api/send", json={"eol": ""}), 400, "invalid_param")
+
+
+def test_mark_works_while_released(ctx) -> None:
+    ctx.client.post("/api/port/release", json={"timeout_s": 60})
+    r = ctx.client.post("/api/mark", json={"text": "flash start"}).json()
+    assert r["line"]["text"] == "flash start" and r["line"]["source"] == "host"
+    _assert_error(ctx.client.post("/api/send", json={"text": "x"}), 409, "port_not_connected")
+
+
+def test_release_acquire(ctx) -> None:
+    c = ctx.client
+    ser = ctx.factory.current
+    r = c.post("/api/port/release", json={"port": "COM7", "timeout_s": 60}).json()
+    assert r["released"] is False and r["status"]["state"] == "connected"
+
+    r = c.post("/api/port/release", json={"port": "com3", "timeout_s": 60}).json()
+    assert r["released"] is True
+    assert r["status"]["state"] == "released"
+    assert 0 < r["status"]["lease_remaining_s"] <= 60
+    assert not ser.is_open
+
+    st = c.post("/api/port/acquire").json()
+    assert st["state"] == "connected" and st["lease_remaining_s"] is None
+    assert st["session"] == 2
+    st = c.post("/api/port/acquire").json()  # ohne Wirkung
+    assert st["state"] == "connected" and st["session"] == 2
+
+    _assert_error(c.post("/api/port/release", json={"timeout_s": 0}), 400, "invalid_param")
+    _assert_error(c.post("/api/port/release", json={"timeout_s": 3601}), 400, "invalid_param")
+
+
+def test_release_without_body(ctx) -> None:
+    r = ctx.client.post("/api/port/release").json()
+    assert r["released"] is True
+    assert 119 <= r["status"]["lease_remaining_s"] <= 120
+
+
+def test_acquire_without_port(store: Store, factory: FakeFactory) -> None:
+    monitor, client = _make_client(store, factory, port=None)
+    with client:
+        st = client.get("/api/status").json()
+        assert st["port"] is None and st["state"] == "connecting"
+        _assert_error(client.post("/api/port/acquire"), 409, "no_port_configured")
+
+
+def test_reset(ctx) -> None:
+    st = ctx.client.post("/api/reset").json()
+    assert st["state"] == "connected"
+    assert ("rts", True) in ctx.factory.current.signal_log
+
+
+def test_config(ctx) -> None:
+    c = ctx.client
+    st = c.put("/api/config", json={"port": "COM5", "baud": 921600}).json()
+    assert st["port"] == "COM5" and st["baud"] == 921600 and st["state"] == "connected"
+    assert ctx.factory.current.port == "COM5"
+    assert ctx.store.get_config("port") == "COM5"
+    _assert_error(c.put("/api/config", json={"baud": 0}), 400, "invalid_param")
+    _assert_error(c.put("/api/config", json={"baud": "schnell"}), 400, "invalid_param")
+
+
+def test_ports(ctx, monkeypatch) -> None:
+    fake = [
+        SimpleNamespace(device="COM3", description="CP210x", hwid="USB VID:PID=10C4:EA60"),
+        SimpleNamespace(device="COM1", description="Kommunikationsanschluss", hwid="ACPI\\PNP0501"),
+    ]
+    monkeypatch.setattr(server_mod.list_ports, "comports", lambda: fake)
+    ports = ctx.client.get("/api/ports").json()["ports"]
+    assert [p["port"] for p in ports] == ["COM1", "COM3"]
+    assert [p["in_use"] for p in ports] == [False, True]
+    assert ports[1]["description"] == "CP210x" and ports[1]["hwid"].startswith("USB")
+
+
+# ---------------------------------------------------------------- WebSocket, Web-UI
+
+
+def test_stream_backlog_and_live(ctx) -> None:
+    _inject(ctx, b"\x1b[0;34m1 ] alt\r\n", "alt")
+    with ctx.client.websocket_connect("/api/stream?after=0&source=device") as ws:
+        first = ws.receive_json()
+        assert first["type"] == "status" and first["status"]["state"] == "connected"
+        msg = ws.receive_json()
+        assert msg == {"type": "line", "line": msg["line"]}
+        assert msg["line"]["text"] == "alt"
+        ctx.factory.current.inject(b"\x1b[0;31m2 ] neu\r\n")
+        msg = ws.receive_json()
+        assert msg["type"] == "line" and msg["line"]["text"] == "neu"
+
+
+def test_stream_filters_and_status(ctx) -> None:
+    with ctx.client.websocket_connect("/api/stream?level=error&source=device") as ws:
+        assert ws.receive_json()["type"] == "status"
+        ctx.factory.current.inject(b"\x1b[0;32m1 ] info\r\n\x1b[0;31m2 ] err\r\n")
+        msg = ws.receive_json()
+        assert msg["line"]["text"] == "err"
+        ctx.monitor.release(30)
+        states = []
+        while "released" not in states:
+            m = ws.receive_json()
+            assert m["type"] == "status"
+            states.append(m["status"]["state"])
+
+
+def test_stream_invalid_param(ctx) -> None:
+    with ctx.client.websocket_connect("/api/stream?grep=(") as ws:
+        msg = ws.receive_json()
+        assert msg["type"] == "error" and msg["error"]["code"] == "invalid_param"
+
+
+def test_web_ui(ctx) -> None:
+    r = ctx.client.get("/")
+    assert r.status_code == 200 and "debugMonitor" in r.text
+    assert ctx.client.get("/ui/index.html").status_code == 200
+    _assert_error(ctx.client.get("/ui/fehlt.js"), 404, "not_found")

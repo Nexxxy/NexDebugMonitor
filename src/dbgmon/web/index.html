@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>debugMonitor</title>
+  <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <header id="top">
+    <div class="bar status-bar">
+      <span class="brand">debugMonitor</span>
+      <span id="state-badge" class="badge state-unknown">unbekannt</span>
+      <span id="port-info" class="info"></span>
+      <span id="session-info" class="info"></span>
+      <span id="lease-info" class="lease" hidden></span>
+      <span id="last-error" class="last-error" hidden></span>
+      <span class="spacer"></span>
+      <span id="daemon-conn" class="conn conn-connecting">Daemon: verbinde …</span>
+      <span id="version" class="muted"></span>
+    </div>
+
+    <div class="bar controls">
+      <label>Port
+        <select id="port-select"></select>
+      </label>
+      <button id="ports-refresh" type="button" title="Portliste neu laden">&#x21bb;</button>
+      <label>Baud
+        <input id="baud-input" type="number" min="1" step="1" list="baud-list" class="num-wide">
+      </label>
+      <datalist id="baud-list">
+        <option value="9600"></option>
+        <option value="19200"></option>
+        <option value="38400"></option>
+        <option value="57600"></option>
+        <option value="74880"></option>
+        <option value="115200"></option>
+        <option value="230400"></option>
+        <option value="460800"></option>
+        <option value="921600"></option>
+      </datalist>
+      <button id="config-apply" type="button" title="Port und Baudrate setzen (PUT /api/config)">Übernehmen</button>
+      <span class="divider"></span>
+      <label title="Dauer der Freigabe in Sekunden (1–3600)">Timeout (s)
+        <input id="release-timeout" type="number" min="1" max="3600" step="1" value="120" class="num">
+      </label>
+      <button id="btn-release" type="button" title="Port freigeben, z. B. zum Flashen">Freigeben</button>
+      <button id="btn-acquire" type="button" title="Freigabe beenden, Port wieder öffnen">Zurückholen</button>
+      <span class="divider"></span>
+      <button id="btn-reset" type="button" class="danger" title="Board über RTS zurücksetzen">Reset</button>
+    </div>
+
+    <div class="bar filters">
+      <fieldset id="level-filter">
+        <legend>Level</legend>
+        <label class="lvl-debug"><input type="checkbox" data-level="debug" checked> debug</label>
+        <label class="lvl-info"><input type="checkbox" data-level="info" checked> info</label>
+        <label class="lvl-warn"><input type="checkbox" data-level="warn" checked> warn</label>
+        <label class="lvl-error"><input type="checkbox" data-level="error" checked> error</label>
+        <label class="lvl-raw"><input type="checkbox" data-level="raw" checked> raw</label>
+      </fieldset>
+      <fieldset id="source-filter">
+        <legend>Quelle</legend>
+        <label><input type="checkbox" data-source="device" checked> Board</label>
+        <label><input type="checkbox" data-source="host" checked> PC</label>
+        <label><input type="checkbox" data-source="system" checked> System</label>
+      </fieldset>
+      <label class="search">Suche
+        <input id="search" type="search" spellcheck="false" autocomplete="off"
+               placeholder="Regex auf den Text, (?i) am Anfang = ohne Groß/Klein">
+      </label>
+      <span id="search-error" class="search-error" hidden></span>
+      <label>Ansicht
+        <select id="session-select"></select>
+      </label>
+      <span class="spacer"></span>
+      <span id="count-info" class="muted"></span>
+    </div>
+  </header>
+
+  <div id="view-banner" class="view-banner" hidden>
+    <span id="view-banner-text"></span>
+    <button id="back-live" type="button">Zurück zu live</button>
+  </div>
+
+  <main id="log-wrap">
+    <div class="row head" aria-hidden="true">
+      <span>id</span><span>Uhrzeit</span><span>Level</span><span>device_ms</span><span>Text</span>
+    </div>
+    <div id="log"></div>
+  </main>
+
+  <button id="new-lines" class="new-lines" type="button" hidden></button>
+
+  <footer class="bar send-bar">
+    <label class="send-label" for="send-input">Senden</label>
+    <input id="send-input" type="text" spellcheck="false" autocomplete="off"
+           placeholder="Text ans Board – Enter sendet, ↑/↓ blättert im Verlauf">
+    <label>Zeilenende
+      <select id="eol-select">
+        <option value="crlf">CRLF</option>
+        <option value="lf">LF</option>
+        <option value="none">keins</option>
+      </select>
+    </label>
+    <button id="btn-send" type="button">Senden</button>
+    <button id="btn-mark" type="button" title="Text als Marker in die History schreiben (wird nicht gesendet)">Marker</button>
+  </footer>
+
+  <div id="toasts" aria-live="polite"></div>
+</body>
+</html>
