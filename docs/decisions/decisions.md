@@ -26,6 +26,7 @@ Konventionen:
 
 | Datum | Entscheidung | Warum | Details |
 |---|---|---|---|
+| 2026-11-13 | **Daemon-Shutdown über die API mit geordnetem Herunterfahren; Notbremse nach 15 s mit Exit 4** (`POST /api/shutdown`, CLI `dbgmon shutdown`, Knopf in der Web-UI) | Der Nutzer wollte den Daemon aus der Web-UI beenden; Port und DB sollen dabei sauber geschlossen werden (nicht per `kill.sh`). Ein Prozess, der nach dem Shutdown hängt, ist ein Fehlerfall und endet hart mit Exit 4 | [[arch_api#Beenden]], [[spec_rest]], [[spec_cli]], [[arch_ui#Zustand „beendet“]] |
 | 2026-11-13 | **Port und Baudrate liegen in der History-Datenbank (Tabelle `config`)**; `serve` ohne `--port` nimmt den zuletzt gespeicherten | Ein Neustart des Daemons (z. B. über `run.sh` ohne Argument) soll mit dem zuletzt genutzten Board weiterlaufen; keine zweite Konfigurationsdatei neben der DB | [[arch_history]], [[spec_rest]] |
 | 2026-11-13 | **Die Filter der Web-UI laufen clientseitig** auf den geladenen Zeilen (höchstens 20000 im Live-Modus) | Filter, Suche und Level-Wechsel wirken sofort und ohne Neuverbinden des WebSockets; die API-Filter bleiben für Skripte und CLI | [[arch_ui#Filter]] |
 | 2026-11-13 | **Die Web-UI färbt `warn` Amber statt in der Lib-Farbe Blau** (die Level-Erkennung bleibt an die Lib-Farben gebunden) | Lesbarkeit: Blau ist als Warnfarbe schlecht zu lesen, Amber liest sich eindeutig als Warnung; die Anzeigefarbe ist von der ANSI-Farbe der Serial-Ausgabe unabhängig | [[arch_ui#Darstellung]] |

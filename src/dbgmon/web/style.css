@@ -125,6 +125,7 @@ button {
 button:hover:not(:disabled) { border-color: var(--accent); }
 button:disabled { opacity: 0.45; cursor: default; }
 button.danger { color: var(--danger); border-color: var(--danger); }
+button.shutdown { border-width: 2px; font-weight: 600; }
 
 label { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 
@@ -181,6 +182,8 @@ header.stale .badge { opacity: 0.5; }
 .conn-connecting::before { color: var(--state-connecting); }
 .conn-down { color: var(--lvl-error); }
 .conn-down::before { color: var(--lvl-error); }
+.conn-stopped { color: var(--lvl-error); font-weight: 600; }
+.conn-stopped::before { content: "\25A0  "; color: var(--lvl-error); }
 
 fieldset {
   display: inline-flex;
@@ -214,6 +217,21 @@ fieldset label.lvl-error { color: var(--lvl-error); }
   border-bottom: 1px solid var(--sep-border);
   font-weight: 600;
 }
+
+.daemon-down {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  background: var(--row-error-bg);
+  color: var(--lvl-error);
+  border-bottom: 2px solid var(--danger);
+}
+.daemon-down strong { font-size: 14px; }
+.daemon-down span { color: var(--fg); }
+.daemon-down code { font-family: var(--mono); font-weight: 600; }
 
 /* ------------------------------------------------------------------ Log-Liste */
 

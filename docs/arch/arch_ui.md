@@ -78,6 +78,7 @@ Die Knöpfe folgen dem Zustand aus dem Status:
 | Zurückholen | Zustand `released` | `POST /api/port/acquire` |
 | Reset | Zustand `connected` (mit Rückfrage) | `POST /api/reset` |
 | Übernehmen | immer | `PUT /api/config` mit gewähltem Port und Baudrate |
+| Daemon beenden | solange der Daemon nicht beendet ist (mit Rückfrage) | `POST /api/shutdown` mit Anlass `Web-UI` |
 
 Die Portliste kommt von `/api/ports` und lässt sich neu laden. Im Zustand
 `released` zeigt die Kopfzeile einen Countdown bis zum Ende der Freigabe;
@@ -87,6 +88,24 @@ von Aktionen erscheinen als Hinweis-Einblendung.
 Die Sendezeile schickt Text per `POST /api/send` mit gewähltem Zeilenende
 (CRLF, LF oder keins) und blättert mit ↑/↓ im Verlauf der letzten 50
 Eingaben. „Marker“ schreibt den Text per `POST /api/mark` in die History.
+
+### Zustand „beendet“
+
+Nach der Antwort auf `POST /api/shutdown` verbindet die UI nicht von
+selbst neu. Sie wartet bis zu 2 s auf die WebSocket-Nachricht `shutdown`
+(so erscheint noch die Zeile „Daemon wird beendet …“); kommt sie nicht oder
+bricht die Verbindung vor ihr ab, gilt der Daemon trotzdem als beendet.
+Dasselbe tritt ein, wenn `shutdown` ohne eigenen Knopfdruck eintrifft
+(Beenden per CLI oder API-Aufruf).
+
+Im Zustand „beendet“ ist der WebSocket geschlossen, der Verbindungszustand
+lautet „Daemon: beendet“, das Zustandsabzeichen „beendet“, und ein Banner
+nennt den Neustart mit `./run.sh`. Alle Bedienelemente, die die API brauchen
+(Portwahl, Freigeben, Zurückholen, Reset, Übernehmen, Senden, Marker,
+Sitzungsauswahl, Daemon beenden), sind gesperrt. „Erneut verbinden“ prüft
+`/api/status`; nur bei einer Antwort kehrt die UI in die Live-Ansicht
+zurück (Status, Sitzungen und Ports neu laden, WebSocket neu verbinden),
+sonst erscheint ein Hinweis.
 
 ## Einstellungen im Browser
 

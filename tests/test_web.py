@@ -65,6 +65,22 @@ def test_unknown_asset_is_404(client: TestClient) -> None:
     assert resp.json()["error"]["code"] == "not_found"
 
 
+def test_index_has_shutdown_controls(client: TestClient) -> None:
+    html = client.get("/").text
+    assert 'id="btn-shutdown"' in html and "Daemon beenden" in html
+    assert 'id="daemon-down"' in html and 'id="btn-reconnect"' in html
+    assert "./run.sh" in html
+
+
+def test_app_js_handles_shutdown() -> None:
+    source = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    assert "'/api/shutdown'" in source and "reason: 'Web-UI'" in source
+    assert "msg.type === 'shutdown'" in source  # WebSocket-Nachricht beendet die Live-Ansicht
+    assert "window.confirm(SHUTDOWN_CONFIRM)" in source
+    assert "Neustart mit ./run.sh" in source
+    assert "'/api/status'" in source  # „Erneut verbinden“ prüft den Status
+
+
 def test_app_js_uses_no_inner_html() -> None:
     # Log-Text kann beliebige Zeichen enthalten – nur textContent verwenden.
     source = (WEB_DIR / "app.js").read_text(encoding="utf-8")

@@ -54,6 +54,10 @@ class Monitor:
     def stop(self) -> None:
         self.link.stop()
 
+    def announce_shutdown(self, reason: str) -> dict[str, Any]:
+        """system-Zeile vor dem Beenden über ``POST /api/shutdown``."""
+        return self._system(f"Daemon wird beendet ({reason})", "info")
+
     def add_listener(self, fn: Listener) -> None:
         self._listeners.append(fn)
 

@@ -110,7 +110,10 @@ Board <-> pyserial <-> Link (Worker-Thread)
    Link-Thread.
 3. Beim Beenden entfernt der Lifespan den Listener und stoppt den Monitor;
    der Link-Worker schließt den Port, eine angefangene Zeile wird als
-   Teilzeile abgeschlossen.
+   Teilzeile abgeschlossen. Das Beenden löst Strg+C oder
+   `POST /api/shutdown` aus; letzteres fährt geordnet herunter, mit
+   Notbremse nach 15 s ([[arch_api#Beenden]]). Danach schließt `serve` den
+   Store.
 
 Betrieb (Start, Stopp, Logs, Umgebungsvariablen): [[howto_betrieb]].
 

@@ -4,15 +4,23 @@ Vertrag: docs/spec/spec_rest.md. Ereignisse aus dem Lese-Thread gelangen über
 ``loop.call_soon_threadsafe`` in die asyncio-Welt (``Hub``). Wartende (``wait``,
 WebSocket) werden nur geweckt und lesen die neuen Zeilen dann aus dem Store — so ist
 die Reihenfolge immer die der ``id`` und es geht nichts verloren.
+
+Beenden (``POST /api/shutdown``): system-Zeile schreiben, antworten, danach als
+Hintergrund-Aufgabe der Antwort ``Hub.close()`` (offene ``wait`` enden mit
+``timeout``, WebSocket-Clients bekommen ``{"type": "shutdown"}`` und werden
+geschlossen), kurz auf das Ende dieser Wartenden warten, Monitor stoppen (Port zu)
+und zuletzt ``on_shutdown`` aufrufen — ``dbgmon serve`` beendet damit uvicorn; den
+Store schließt ``serve`` nach dem Ende von uvicorn.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any
@@ -23,6 +31,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from serial.tools import list_ports
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -35,6 +44,13 @@ WEB_DIR = Path(__file__).parent / "web"
 SCAN_BATCH = 1000
 WAIT_LINES_MAX = 10000
 WAIT_DEFAULT_SOURCES = ("device", "host")
+SHUTDOWN_DEFAULT_REASON = "API"
+SHUTDOWN_DRAIN_S = 3.0  # so lange auf das Ende offener wait-/WebSocket-Aufrufe warten
+WS_CLOSE_GOING_AWAY = 1001
+
+log = logging.getLogger(__name__)
+
+ShutdownHook = Callable[[], None]
 
 _LINK_ERROR_STATUS = {"port_not_connected": 409, "no_port_configured": 409, "internal": 500}
 
@@ -66,12 +82,28 @@ class Hub:
     def __init__(self) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._subs: set[Subscriber] = set()
+        self.closing = False  # Daemon wird beendet: Wartende sollen aufhören
 
     def attach(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
 
     def detach(self) -> None:
         self._loop = None
+
+    def close(self) -> None:
+        """Alle Wartenden wecken; sie sehen ``closing`` und beenden sich (nur im Loop-Thread)."""
+        self.closing = True
+        for sub in self._subs:
+            sub.event.set()
+
+    async def drained(self, timeout: float) -> bool:
+        """Wartet, bis keine Subscription mehr offen ist; ``False`` nach Ablauf von ``timeout``."""
+        deadline = time.monotonic() + timeout
+        while self._subs:
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.02)
+        return True
 
     def publish_threadsafe(self, kind: str, payload: dict[str, Any]) -> None:
         loop = self._loop
@@ -116,6 +148,10 @@ class MarkBody(BaseModel):
 class ReleaseBody(BaseModel):
     timeout_s: Annotated[float, Field(ge=1, le=3600)] = 120
     port: str | None = None
+
+
+class ShutdownBody(BaseModel):
+    reason: str = SHUTDOWN_DEFAULT_REASON
 
 
 # ---------------------------------------------------------------------- Parameter-Hilfen
@@ -175,9 +211,25 @@ def _validation_message(exc: RequestValidationError) -> str:
 # ---------------------------------------------------------------------- App
 
 
-def create_app(monitor: Monitor, web_dir: Path = WEB_DIR) -> FastAPI:
+def create_app(
+    monitor: Monitor, web_dir: Path = WEB_DIR, on_shutdown: ShutdownHook | None = None
+) -> FastAPI:
+    """App bauen; ``on_shutdown`` beendet nach ``POST /api/shutdown`` den HTTP-Server.
+
+    ``on_shutdown`` wird im Event-Loop aufgerufen, nachdem die Antwort gesendet, alle
+    Wartenden beendet und der Monitor gestoppt ist (``dbgmon serve``: uvicorn
+    ``should_exit``). Ohne Hook bleibt der HTTP-Server stehen (Tests).
+    """
     hub = Hub()
     store = monitor.store
+
+    async def shutdown_daemon() -> None:
+        hub.close()
+        if not await hub.drained(SHUTDOWN_DRAIN_S):
+            log.warning("Beenden: offene wait-/WebSocket-Aufrufe enden nicht rechtzeitig")
+        await run_in_threadpool(monitor.stop)
+        if on_shutdown is not None:
+            on_shutdown()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -194,6 +246,7 @@ def create_app(monitor: Monitor, web_dir: Path = WEB_DIR) -> FastAPI:
     app = FastAPI(title="debugMonitor", version=monitor.status()["version"], lifespan=lifespan)
     app.state.monitor = monitor
     app.state.hub = hub
+    app.state.shutting_down = False
 
     # ------------------------------------------------------------------ Fehler
 
@@ -330,7 +383,7 @@ def create_app(monitor: Monitor, web_dir: Path = WEB_DIR) -> FastAPI:
                             result, hit = "match", line
                             break
                     cursor = batch[-1]["id"] if len(batch) == SCAN_BATCH else upto
-                if hit is not None:
+                if hit is not None or hub.closing:  # Daemon wird beendet: Antwort timeout
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -386,6 +439,17 @@ def create_app(monitor: Monitor, web_dir: Path = WEB_DIR) -> FastAPI:
     def post_reset() -> dict[str, Any]:
         return monitor.reset()
 
+    @app.post("/api/shutdown")
+    async def post_shutdown(body: ShutdownBody | None = None) -> JSONResponse:
+        reason = " ".join((body or ShutdownBody()).reason.split()) or SHUTDOWN_DEFAULT_REASON
+        content = {"shutting_down": True}
+        if app.state.shutting_down:  # läuft schon
+            return JSONResponse(content)
+        app.state.shutting_down = True
+        await run_in_threadpool(monitor.announce_shutdown, reason)
+        # die Hintergrund-Aufgabe läuft erst, nachdem die Antwort gesendet ist
+        return JSONResponse(content, background=BackgroundTask(shutdown_daemon))
+
     # ------------------------------------------------------------------ WebSocket
 
     @app.websocket("/api/stream")
@@ -420,6 +484,10 @@ def create_app(monitor: Monitor, web_dir: Path = WEB_DIR) -> FastAPI:
                         cursor = batch[-1]["id"] if len(batch) == SCAN_BATCH else upto
                     while sub.statuses:
                         await ws.send_json({"type": "status", "status": sub.statuses.popleft()})
+                    if hub.closing:  # Daemon wird beendet: Bescheid geben, Verbindung schließen
+                        await ws.send_json({"type": "shutdown"})
+                        await ws.close(code=WS_CLOSE_GOING_AWAY)
+                        break
                     waiter = asyncio.create_task(sub.event.wait())
                     done, _ = await asyncio.wait({waiter, receiver}, return_when=asyncio.FIRST_COMPLETED)
                     if receiver in done:

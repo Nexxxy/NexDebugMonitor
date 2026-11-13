@@ -62,6 +62,7 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 | `dbgmon release [--timeout S] [--port COMn]` | `POST /api/port/release` |
 | `dbgmon acquire` | `POST /api/port/acquire` |
 | `dbgmon reset` | `POST /api/reset` |
+| `dbgmon shutdown` | `POST /api/shutdown` mit Anlass `CLI` |
 | `dbgmon flash [--timeout S] [--port COMn] -- BEFEHL …` | Flash-Hook nach [[spec_rest#Flash-Hook (Vertrag für Flash-Werkzeuge)]] um BEFEHL |
 
 `dbgmon serve` startet den Daemon im Vordergrund und lauscht auf
@@ -73,7 +74,14 @@ werden gespeichert. Die History-Datenbank liegt unter `--db`, sonst unter
 
 `dbgmon tail` zeigt die letzten `-n`/`--last` Zeilen (Standard 20); mit `-f`
 liest es danach live weiter, bis Strg+C (Exit 0) oder der Daemon wegfällt
-(Exit 3).
+(Exit 3). Beendet der Daemon sich über `POST /api/shutdown` (Nachricht
+`shutdown`), endet `tail -f` mit Exit 3 und der Meldung „Daemon wurde
+beendet“.
+
+`dbgmon shutdown` beendet den Daemon und endet mit Exit 0, sobald er die
+Anforderung angenommen hat; ist er nicht erreichbar, mit Exit 3.
+`dbgmon serve` endet nach einem solchen Shutdown mit Exit 0. Hängt der
+Prozess danach länger als 15 s, beendet ihn eine Notbremse hart mit Exit 4.
 
 `dbgmon wait` gibt in der Textform die Zeile aus, die das Warten beendet hat;
 Fehlschlag und Timeout melden sich als Hinweis auf stderr. `--timeout` ist

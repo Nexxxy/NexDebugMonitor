@@ -20,6 +20,9 @@
       <span class="spacer"></span>
       <span id="daemon-conn" class="conn conn-connecting">Daemon: verbinde …</span>
       <span id="version" class="muted"></span>
+      <span class="divider"></span>
+      <button id="btn-shutdown" type="button" class="danger shutdown"
+              title="Daemon beenden – gibt den COM-Port frei (Neustart mit ./run.sh)">Daemon beenden</button>
     </div>
 
     <div class="bar controls">
@@ -79,6 +82,13 @@
       <span id="count-info" class="muted"></span>
     </div>
   </header>
+
+  <div id="daemon-down" class="daemon-down" role="alert" hidden>
+    <strong>Daemon beendet.</strong>
+    <span>Der COM-Port ist freigegeben, die Web-UI hat keine Verbindung mehr. Neustart mit
+      <code>./run.sh</code>, danach „Erneut verbinden“.</span>
+    <button id="btn-reconnect" type="button">Erneut verbinden</button>
+  </div>
 
   <div id="view-banner" class="view-banner" hidden>
     <span id="view-banner-text"></span>

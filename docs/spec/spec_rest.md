@@ -405,6 +405,32 @@ neue Sitzung.
 
 ---
 
+### `POST /api/shutdown`
+
+Beendet den Daemon geordnet: schreibt die `system`-Zeile
+`Daemon wird beendet (<anlass>)`, schließt den COM-Port, beendet offene
+`wait`-Aufrufe (Antwort `timeout`) und WebSocket-Verbindungen, schließt
+die Datenbank und beendet den Prozess. Eine laufende Freigabe endet
+dabei; der Port bleibt geschlossen.
+
+**Request:** `{ "reason": "Web-UI" }` — optional, Freitext für den
+Anlass in der `system`-Zeile, Standard `API`.
+
+Ein leerer oder nur aus Leerraum bestehender `reason` wird zu `API`.
+
+**Response 200:** `{ "shutting_down": true }` — die Antwort kommt,
+**bevor** der Prozess endet; der Daemon ist danach binnen weniger
+Sekunden nicht mehr erreichbar. Ein zweiter Aufruf, während der Daemon
+schon herunterfährt, ist wirkungslos und liefert nur dieselbe Antwort
+(keine weitere `system`-Zeile).
+
+Vor dem Schließen erhalten alle WebSocket-Clients die Nachricht
+`{ "type": "shutdown" }`, danach schließt der Server die Verbindung mit
+Close-Code 1001. Anfragen, die während des Herunterfahrens eintreffen,
+enden sofort: `wait` mit `timeout`, `WS /api/stream` mit `shutdown`.
+
+---
+
 ### `WS /api/stream`
 
 WebSocket für den Live-Strom (Web-UI, `dbgmon tail -f`).
@@ -420,8 +446,12 @@ Der Server sendet JSON-Nachrichten, eine je Frame:
 { "type": "line",   "line":   { /* Line */ } }
 { "type": "status", "status": { /* Status */ } }
 { "type": "error",  "error":  { "code": "invalid_param", "message": "…" } }
+{ "type": "shutdown" }
 ```
 
+- `shutdown` kommt, wenn der Daemon über `POST /api/shutdown` beendet
+  wird, nach den noch ausstehenden `line`- und `status`-Nachrichten;
+  danach schließt der Server die Verbindung mit Close-Code 1001.
 - Direkt nach dem Verbindungsaufbau kommt eine `status`-Nachricht, danach
   bei jedem Zustandswechsel und jedem Sitzungsbeginn.
 - Bei ungültigen Parametern (`after` keine Ganzzahl, ungültige Regex,

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -19,7 +21,7 @@ from dbgmon import cli
 from dbgmon import server as server_mod
 from dbgmon.monitor import Monitor
 from dbgmon.server import create_app
-from dbgmon.store import Store
+from dbgmon.store import LineFilter, Store
 
 # ---------------------------------------------------------------- Hilfen
 
@@ -467,6 +469,78 @@ def test_acquire_without_port_exits_4(capsys, store, factory, monkeypatch) -> No
         server.should_exit = True
         thread.join(10)
         sock.close()
+
+
+# ---------------------------------------------------------------- shutdown
+
+
+def test_shutdown_text(capsys, daemon) -> None:
+    ser = daemon.factory.current
+    rc, out, _ = _run(capsys, "shutdown")
+    assert rc == 0
+    assert out.strip() == "Daemon wird beendet"
+    texts = [x["text"] for x in _all_lines(daemon) if x["source"] == "system"]
+    assert texts[-1] == "Daemon wird beendet (CLI)"
+    wait_until(lambda: not ser.is_open)
+
+
+def test_shutdown_json(capsys, daemon) -> None:
+    rc, out, _ = _run(capsys, "shutdown", "--json")
+    assert rc == 0
+    assert _json_lines(out) == [{"shutting_down": True}]
+
+
+def test_shutdown_unreachable_exits_3(capsys, no_daemon) -> None:
+    rc, out, err = _run(capsys, "shutdown")
+    assert rc == cli.EXIT_UNREACHABLE
+    assert out == "" and "nicht erreichbar" in err
+
+
+def test_tail_follow_ends_on_shutdown_message(capsys, daemon) -> None:
+    _later(0.5, lambda: cli.Client().post("/api/shutdown", {"reason": "Test"}))
+    rc, _, err = _run(capsys, "tail", "-f", "-n", "1")
+    assert rc == cli.EXIT_UNREACHABLE
+    assert "beendet" in err
+
+
+def test_serve_process_exits_after_shutdown(capsys, tmp_path, monkeypatch) -> None:
+    """Echter Prozess ``dbgmon serve`` mit loop://: nach ``dbgmon shutdown`` Exit 0."""
+    port = _free_port()
+    db = tmp_path / "serve.db"
+    env = {k: v for k, v in os.environ.items() if k not in ("DBGMON_DB", "DBGMON_URL")}
+    env["PYTHONUNBUFFERED"] = "1"
+    log = (tmp_path / "serve.log").open("wb")
+    cmd = [sys.executable, "-m", "dbgmon.cli", "serve", "--port", "loop://", "--db", str(db),
+           "--http-port", str(port)]
+    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
+    try:
+        url = f"http://127.0.0.1:{port}"
+        monkeypatch.setenv("DBGMON_URL", url)
+
+        def up() -> bool:
+            assert proc.poll() is None, (tmp_path / "serve.log").read_text(errors="replace")
+            try:
+                return cli.Client(url).get("/api/status")["state"] == "connected"
+            except cli.ClientError:
+                return False
+
+        wait_until(up, timeout=30, interval=0.2)
+        rc, out, _ = _run(capsys, "shutdown")
+        assert rc == 0 and "Daemon wird beendet" in out
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(10)
+        log.close()
+    rc, _, _ = _run(capsys, "status")
+    assert rc == cli.EXIT_UNREACHABLE
+    s = Store(db)
+    try:
+        texts = [x["text"] for x in s.query_lines(LineFilter(sources=("system",)), 100)[0]]
+    finally:
+        s.close()
+    assert "Daemon wird beendet (CLI)" in texts
 
 
 # ---------------------------------------------------------------- flash

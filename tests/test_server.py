@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from conftest import FakeFactory, wait_until
 from dbgmon import server as server_mod
@@ -344,6 +346,95 @@ def test_stream_invalid_param(ctx) -> None:
     with ctx.client.websocket_connect("/api/stream?grep=(") as ws:
         msg = ws.receive_json()
         assert msg["type"] == "error" and msg["error"]["code"] == "invalid_param"
+
+
+# ---------------------------------------------------------------- shutdown
+
+
+@pytest.fixture
+def stopping(store: Store, factory: FakeFactory):
+    """Wie ``ctx``, aber mit aufgezeichnetem Shutdown-Hook."""
+    calls: list[float] = []
+    monitor = Monitor(store, port="COM3", baud=115200, serial_factory=factory, retry_interval=0.05)
+    client = TestClient(create_app(monitor, on_shutdown=lambda: calls.append(time.monotonic())))
+    with client:
+        wait_until(lambda: monitor.status()["state"] == "connected")
+        yield SimpleNamespace(client=client, monitor=monitor, store=store, factory=factory, calls=calls)
+
+
+def _system_texts(ctx) -> list[str]:
+    lines = ctx.client.get("/api/lines?source=system&last=10000").json()["lines"]
+    return [x["text"] for x in lines]
+
+
+def test_shutdown_answers_logs_stops_and_calls_hook(stopping) -> None:
+    ser = stopping.factory.current
+    r = stopping.client.post("/api/shutdown", json={"reason": "Test"})
+    assert r.status_code == 200 and r.json() == {"shutting_down": True}
+    assert _system_texts(stopping)[-1] == "Daemon wird beendet (Test)"
+    wait_until(lambda: len(stopping.calls) == 1)
+    assert not ser.is_open  # Port geschlossen
+    _assert_error(stopping.client.post("/api/send", json={"text": "x"}), 500, "internal")
+    # ein zweiter Aufruf beendet nicht noch einmal
+    assert stopping.client.post("/api/shutdown").json() == {"shutting_down": True}
+    time.sleep(0.1)
+    assert len(stopping.calls) == 1
+    assert _system_texts(stopping).count("Daemon wird beendet (Test)") == 1
+
+
+def test_shutdown_default_reason(stopping) -> None:
+    assert stopping.client.post("/api/shutdown").json() == {"shutting_down": True}
+    assert _system_texts(stopping)[-1] == "Daemon wird beendet (API)"
+
+
+def test_shutdown_blank_reason_and_invalid_body(stopping) -> None:
+    _assert_error(stopping.client.post("/api/shutdown", json={"reason": 5}), 400, "invalid_param")
+    assert stopping.calls == []
+    stopping.client.post("/api/shutdown", json={"reason": "  "})
+    assert _system_texts(stopping)[-1] == "Daemon wird beendet (API)"
+
+
+def test_shutdown_while_released_closes_for_good(stopping) -> None:
+    stopping.client.post("/api/port/release", json={"timeout_s": 1})
+    attempts = stopping.factory.attempts
+    stopping.client.post("/api/shutdown", json={"reason": "Test"})
+    wait_until(lambda: len(stopping.calls) == 1)
+    time.sleep(1.5)  # Lease wäre abgelaufen: der Port bleibt trotzdem zu
+    assert stopping.factory.attempts == attempts
+    assert not stopping.factory.current.is_open
+
+
+def test_shutdown_notifies_websocket(stopping) -> None:
+    with stopping.client.websocket_connect("/api/stream?source=system") as ws:
+        assert ws.receive_json()["type"] == "status"
+        stopping.client.post("/api/shutdown", json={"reason": "WS"})
+        msgs = []
+        while not msgs or msgs[-1]["type"] != "shutdown":
+            msgs.append(ws.receive_json())
+        assert msgs[-1] == {"type": "shutdown"}
+        texts = [m["line"]["text"] for m in msgs if m["type"] == "line"]
+        assert texts == ["Daemon wird beendet (WS)"]  # die Zeile kommt vor der Nachricht
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == 1001
+    assert len(stopping.calls) == 1
+
+
+def test_shutdown_ends_open_wait_with_timeout(stopping) -> None:
+    result: dict = {}
+
+    def waiter() -> None:
+        result.update(stopping.client.get("/api/wait?pattern=never&timeout=30").json())
+
+    t = threading.Thread(target=waiter)
+    t.start()
+    time.sleep(0.3)  # wait hängt
+    stopping.client.post("/api/shutdown", json={"reason": "wait"})
+    t.join(10)
+    assert not t.is_alive()
+    assert result["result"] == "timeout" and result["line"] is None
+    assert result["waited_s"] < 10
+    assert len(stopping.calls) == 1
 
 
 def test_web_ui(ctx) -> None:

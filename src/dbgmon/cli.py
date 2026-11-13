@@ -17,6 +17,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import datetime
@@ -58,6 +60,11 @@ FLASH_CONNECT_TIMEOUT_S = 0.5
 FLASH_READ_TIMEOUT_S = 15.0
 WAIT_HTTP_MARGIN_S = 15.0
 FLASH_GRACE_S = 5.0
+
+# Beenden über POST /api/shutdown: uvicorn bricht noch laufende Anfragen nach
+# SHUTDOWN_GRACE_S ab; hängt der Prozess danach trotzdem, beendet ihn die Notbremse.
+SHUTDOWN_GRACE_S = 5
+SHUTDOWN_WATCHDOG_S = 15.0
 
 Handler = Callable[[argparse.Namespace], int]
 SubParsers = argparse._SubParsersAction  # type: ignore[type-arg]
@@ -269,6 +276,7 @@ def _add_serve(sub: SubParsers) -> None:
 
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
+    from uvicorn.main import STARTUP_FAILURE
 
     from .monitor import Monitor
     from .server import create_app
@@ -289,12 +297,46 @@ def cmd_serve(args: argparse.Namespace) -> int:
         baud = int(store.get_config("baud") or DEFAULT_BAUD)
 
         monitor = Monitor(store, port=port, baud=baud)
-        app = create_app(monitor)
+        server: uvicorn.Server | None = None
+
+        def stop_server() -> None:
+            # POST /api/shutdown: Wartende sind beendet, der Monitor ist gestoppt
+            if server is not None:
+                server.should_exit = True
+            _start_exit_watchdog(SHUTDOWN_WATCHDOG_S)
+
+        app = create_app(monitor, on_shutdown=stop_server)
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                host="127.0.0.1",
+                port=args.http_port,
+                log_level="info",
+                timeout_graceful_shutdown=SHUTDOWN_GRACE_S,
+            )
+        )
         print(f"dbgmon {__version__}: http://127.0.0.1:{args.http_port}  DB: {store.path}", flush=True)
-        uvicorn.run(app, host="127.0.0.1", port=args.http_port, log_level="info")
+        with suppress(KeyboardInterrupt):  # Strg+C beendet den Daemon regulär
+            server.run()
+        if not server.started:  # z. B. HTTP-Port belegt (wie uvicorn.run)
+            return STARTUP_FAILURE
     finally:
         store.close()
     return EXIT_OK
+
+
+def _start_exit_watchdog(seconds: float) -> None:
+    """Notbremse: endet der Prozess nach dem Beenden nicht binnen ``seconds``, hart beenden."""
+
+    def guard() -> None:
+        time.sleep(seconds)
+        logging.getLogger(__name__).error(
+            "Daemon endet nach %.0f s nicht von selbst — Prozess wird hart beendet", seconds
+        )
+        logging.shutdown()
+        os._exit(EXIT_ERROR)
+
+    threading.Thread(target=guard, name="dbgmon-exit-watchdog", daemon=True).start()
 
 
 # ---------------------------------------------------------------------- status, ports, config
@@ -437,6 +479,8 @@ def _follow(url: str, out: Output) -> int:
             elif kind == "error":
                 err = msg.get("error") or {}
                 raise ApiError(400, str(err.get("code")), str(err.get("message")))
+            elif kind == "shutdown":
+                raise Unreachable("Daemon wurde beendet")
 
 
 # ---------------------------------------------------------------------- wait
@@ -604,6 +648,23 @@ def cmd_reset(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# ---------------------------------------------------------------------- shutdown
+
+
+def _add_shutdown(sub: SubParsers) -> None:
+    _add(sub, "shutdown", "Daemon beenden (gibt den COM-Port frei)", cmd_shutdown)
+
+
+def cmd_shutdown(args: argparse.Namespace) -> int:
+    out = _output(args)
+    resp = Client().post("/api/shutdown", {"reason": "CLI"})
+    if out.as_json:
+        out.json(resp)
+    else:
+        out.text("Daemon wird beendet")
+    return EXIT_OK
+
+
 # ---------------------------------------------------------------------- flash
 
 
@@ -734,6 +795,7 @@ def build_parser() -> argparse.ArgumentParser:
         _add_release,
         _add_acquire,
         _add_reset,
+        _add_shutdown,
         _add_flash,
     ):
         add(sub)

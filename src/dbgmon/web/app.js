@@ -5,6 +5,11 @@
  * after=<letzte gesehene id> neu verbunden – so gibt es weder Lücken noch Doppelte.
  * Filter (Level, Quelle, Regex) wirken clientseitig auf die geladenen Zeilen.
  *
+ * Beenden: „Daemon beenden“ sendet POST /api/shutdown. Nach der Antwort oder der
+ * WebSocket-Nachricht {"type":"shutdown"} gilt der Daemon als beendet: kein
+ * automatisches Neuverbinden mehr, API-Knöpfe gesperrt, bis „Erneut verbinden“
+ * /api/status erfolgreich abfragt.
+ *
  * Sicherheit: Log-Text und alle Serverdaten kommen nur über textContent ins DOM.
  */
 (() => {
@@ -18,6 +23,7 @@
   const BACKOFF_MIN = 1000;
   const BACKOFF_MAX = 10000;
   const HISTORY_MAX = 50; // Verlauf der Sendezeile
+  const SHUTDOWN_WAIT_MS = 2000; // nach POST /api/shutdown höchstens so lange auf den Live-Strom warten
 
   const LEVELS = ['debug', 'info', 'warn', 'error', 'raw'];
   const SOURCES = ['device', 'host', 'system'];
@@ -29,6 +35,8 @@
     boot_marker: 'Boot-Marker',
   };
   const EOL = { crlf: '\r\n', lf: '\n', none: '' };
+  const SHUTDOWN_CONFIRM =
+    'Daemon beenden? Der COM-Port wird freigegeben, die Web-UI ist danach nicht mehr erreichbar. Neustart mit ./run.sh';
 
   const $ = (id) => document.getElementById(id);
 
@@ -93,6 +101,9 @@
     backoff: BACKOFF_MIN,
     reconnectTimer: null,
     reconnectAt: null,
+    stopped: false, // Daemon wurde beendet: nicht automatisch neu verbinden
+    stopping: false, // POST /api/shutdown beantwortet, Live-Strom läuft noch aus
+    stoppingTimer: null,
     configDirty: false,
     history: [],
     historyPos: -1,
@@ -115,6 +126,9 @@
     btnRelease: $('btn-release'),
     btnAcquire: $('btn-acquire'),
     btnReset: $('btn-reset'),
+    btnShutdown: $('btn-shutdown'),
+    daemonDown: $('daemon-down'),
+    btnReconnect: $('btn-reconnect'),
     search: $('search'),
     searchError: $('search-error'),
     sessionSel: $('session-select'),
@@ -557,14 +571,34 @@
     }
     tickLease();
 
-    const hasPort = Boolean(st.port);
-    dom.btnRelease.disabled = !hasPort;
-    dom.btnAcquire.disabled = st.state !== 'released';
-    dom.btnReset.disabled = st.state !== 'connected';
     dom.btnReset.title = st.state === 'connected' ? 'Board über RTS zurücksetzen' : 'nur bei verbundenem Port';
+    applyControls();
 
     syncConfigInputs();
     if (prev && prev.session !== st.session) refreshSessions();
+  }
+
+  /** Knöpfe/Eingaben, die die API brauchen: gesperrt bei beendetem Daemon, sonst je Zustand. */
+  function applyControls() {
+    const st = S.status;
+    const off = S.stopped;
+    for (const c of [
+      dom.portSel,
+      dom.portsRefresh,
+      dom.baud,
+      dom.configApply,
+      dom.releaseTimeout,
+      dom.sessionSel,
+      dom.sendInput,
+      dom.btnSend,
+      dom.btnMark,
+      dom.btnShutdown,
+    ]) {
+      c.disabled = off;
+    }
+    dom.btnRelease.disabled = off || !(st && st.port);
+    dom.btnAcquire.disabled = off || !st || st.state !== 'released';
+    dom.btnReset.disabled = off || !st || st.state !== 'connected';
   }
 
   function tickLease() {
@@ -582,6 +616,7 @@
     S.reconnectAt = state === 'down' ? performance.now() + retryMs : null;
     if (state === 'open') dom.conn.textContent = 'Daemon: verbunden';
     else if (state === 'connecting') dom.conn.textContent = 'Daemon: verbinde …';
+    else if (state === 'stopped') dom.conn.textContent = 'Daemon: beendet';
     else tickConn();
     dom.top.classList.toggle('stale', state !== 'open');
   }
@@ -644,7 +679,7 @@
     }
     dom.configApply.disabled = true;
     const st = await run(() => api('PUT', '/api/config', body));
-    dom.configApply.disabled = false;
+    dom.configApply.disabled = S.stopped;
     if (st) {
       S.configDirty = false;
       setStatus(st);
@@ -684,6 +719,75 @@
     }
   }
 
+  // ---------------------------------------------------------------- Daemon beenden
+
+  async function shutdownDaemon() {
+    if (!window.confirm(SHUTDOWN_CONFIRM)) return;
+    dom.btnShutdown.disabled = true;
+    const r = await run(() => api('POST', '/api/shutdown', { reason: 'Web-UI' }));
+    if (!r) {
+      dom.btnShutdown.disabled = S.stopped;
+      return;
+    }
+    // Ab jetzt kein Neuverbinden mehr. Der Live-Strom liefert noch die Zeile
+    // „Daemon wird beendet …“ und dann {"type":"shutdown"}; kommt das nicht, gilt
+    // der Daemon nach SHUTDOWN_WAIT_MS trotzdem als beendet.
+    S.stopping = true;
+    dom.conn.textContent = 'Daemon: wird beendet …';
+    S.stoppingTimer = setTimeout(enterStopped, SHUTDOWN_WAIT_MS);
+  }
+
+  /** Daemon ist beendet: Live-Strom zu, kein Neuverbinden, API-Knöpfe sperren. */
+  function enterStopped() {
+    if (S.stoppingTimer !== null) clearTimeout(S.stoppingTimer);
+    S.stoppingTimer = null;
+    S.stopping = false;
+    if (S.stopped) return;
+    S.stopped = true;
+    if (S.reconnectTimer !== null) {
+      clearTimeout(S.reconnectTimer);
+      S.reconnectTimer = null;
+    }
+    const ws = S.ws;
+    S.ws = null; // onclose dieses Sockets löst kein Neuverbinden mehr aus
+    if (ws) ws.close();
+    if (S.flushTimer !== null) {
+      clearTimeout(S.flushTimer);
+      flush(); // letzte Zeilen (z. B. „Daemon wird beendet …“) noch anzeigen
+    }
+    S.leaseDeadline = null;
+    tickLease();
+    dom.badge.className = 'badge state-unknown';
+    dom.badge.textContent = 'beendet';
+    dom.badge.title = 'Der Daemon wurde beendet';
+    setConn('stopped');
+    dom.daemonDown.hidden = false;
+    applyControls();
+    dom.btnReconnect.focus();
+  }
+
+  /** „Erneut verbinden“: nur wenn /api/status antwortet, zurück in die Live-Ansicht. */
+  async function reconnectDaemon() {
+    dom.btnReconnect.disabled = true;
+    let st;
+    try {
+      st = await api('GET', '/api/status');
+    } catch {
+      toast('Daemon nicht erreichbar – zuerst mit ./run.sh starten.');
+      return;
+    } finally {
+      dom.btnReconnect.disabled = false;
+    }
+    if (!S.stopped) return; // inzwischen schon verbunden
+    S.stopped = false;
+    S.backoff = BACKOFF_MIN;
+    dom.daemonDown.hidden = true;
+    setStatus(st);
+    refreshSessions();
+    loadPorts();
+    connect();
+  }
+
   // ---------------------------------------------------------------- Sitzungen
 
   async function refreshSessions() {
@@ -721,7 +825,7 @@
     const eol = EOL[dom.eol.value] ?? '\r\n';
     dom.btnSend.disabled = true;
     const r = await run(() => api('POST', '/api/send', { text, eol }));
-    dom.btnSend.disabled = false;
+    dom.btnSend.disabled = S.stopped;
     if (r) {
       pushHistory(text);
       dom.sendInput.value = '';
@@ -783,7 +887,11 @@
   }
 
   function scheduleReconnect() {
-    if (S.reconnectTimer !== null) return;
+    if (S.stopping) {
+      enterStopped(); // Verbindung nach POST /api/shutdown weg: nicht neu verbinden
+      return;
+    }
+    if (S.stopped || S.reconnectTimer !== null) return;
     const delay = S.backoff;
     S.backoff = Math.min(S.backoff * 2, BACKOFF_MAX);
     setConn('down', delay);
@@ -840,6 +948,8 @@
       } else if (msg.type === 'error') {
         const err = msg.error || {};
         toast(`Live-Strom: ${err.message || 'Fehler'}${err.code ? ` (${err.code})` : ''}`);
+      } else if (msg.type === 'shutdown') {
+        enterStopped();
       }
     };
     ws.onclose = () => {
@@ -919,6 +1029,8 @@
     dom.btnRelease.addEventListener('click', release);
     dom.btnAcquire.addEventListener('click', acquire);
     dom.btnReset.addEventListener('click', reset);
+    dom.btnShutdown.addEventListener('click', shutdownDaemon);
+    dom.btnReconnect.addEventListener('click', reconnectDaemon);
 
     dom.sendInput.addEventListener('keydown', onSendKey);
     dom.btnSend.addEventListener('click', send);

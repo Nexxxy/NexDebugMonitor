@@ -62,6 +62,17 @@ der Daemon nicht, zeigt `run.sh` die letzten Zeilen beider Dateien.
 
 ## Daemon stoppen
 
+Geordnet beenden — der Daemon schließt COM-Port und Datenbank:
+
+```sh
+uv run dbgmon shutdown
+```
+
+Oder in der Web-UI den Knopf „Daemon beenden“ (mit Rückfrage). Neustart:
+`./run.sh`.
+
+Reagiert der Daemon nicht, bleibt `kill.sh`:
+
 ```sh
 ./kill.sh
 ```
