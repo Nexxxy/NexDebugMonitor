@@ -33,7 +33,9 @@ Wenn du weißt, wo es steckt, häng die Datei dran — das spart die Suche.
 
 ## Bugs
 
-_(leer)_
+- `[Bug]` ROM-Banner `ets Jul 29 2019 12:21:46` (plus Leerzeile) kommt beim ESP32 **vor** `rst:0x…` und landet noch in der alten Sitzung. Boot-Erkennung sollte schon an `^ets ` den Sitzungswechsel machen (und das folgende `rst:0x` nicht doppelt zählen). Am echten Board per `/api/reset` beobachtet. `src/dbgmon/parser.py`, `src/dbgmon/monitor.py`
+- `[Bug]` `/api/wait` läuft serverseitig bis zum eigenen Timeout weiter, wenn der Client vorher abbricht. `src/dbgmon/server.py`
+- `[Bug]` Windows: Die CLI-Ausgabe in Pipes erscheint in cp1252, Umlaute sind kaputt (am Terminal und mit `--json` stimmt sie). Ausgabe einheitlich als UTF-8 schreiben. `src/dbgmon/cli.py` (`_setup_streams`)
 
 ## Ideen
 
@@ -45,8 +47,9 @@ _(leer)_
 
 ## Fragen
 
-_(leer)_
+- `[Frage]` Das Board machte am echten Gerät einmal einen `POWERON_RESET` ohne API-Reset (13:40:18, 81 s nach einem Test-Reset). Beobachten, ob es wieder passiert.
 
 ## Aufräumen
 
-_(leer)_
+- `[Aufräumen]` Im Testlauf erscheint eine `StarletteDeprecationWarning` („httpx → httpx2“). Behebung braucht eine neue Abhängigkeit — vorher den Nutzer fragen. `pyproject.toml`
+- `[Aufräumen]` ruff schließt `docs/` aus (`extend-exclude`), weil `docs/_hooks/*.py` drei Befunde hat: SIM105 in `befunde.py` und `split.py`, B007 in `check_links.py`. Beheben und den Ausschluss entfernen. `pyproject.toml`, `docs/_hooks/`

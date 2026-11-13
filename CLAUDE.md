@@ -28,6 +28,7 @@ Regeln für die Hauptsession:
 - Projekt: PC-Gegenseite zum Debuggen von Arduino/ESP32 — Daemon hält die serielle Verbindung, speichert alle Zeilen, bietet REST-API, CLI `dbgmon` und Web-UI. Scope: `docs/spec/spec.md`, Verträge: `docs/spec/spec_protokoll.md` (Zeilenformat), `docs/spec/spec_rest.md` (**vollständige REST-API-Referenz** — jede API-Änderung zuerst dort), `docs/spec/spec_cli.md` (CLI).
 - Firmware-Gegenstück: Lib NexLogMonitor unter `D:\projekte\arduino\ESP32_NodeMCU\libs\NexLogMonitor` — **nur auf ausdrückliche Anfrage des Nutzers ändern.**
 - Tech-Stack: Python mit `uv`, Paket `dbgmon` unter `src/`; FastAPI/uvicorn, pyserial, SQLite (Standardbibliothek). Web-UI als statisches HTML/JS ohne Build-Schritt.
+- Daemon starten/stoppen: `./run.sh [COMx|loop://] [baud]` / `./kill.sh` (Git Bash), Details `docs/howto/howto_betrieb.md`. Bei manuellen Tests nie Port 3333 und nie die echte History-DB verwenden, wenn dort ein Daemon des Nutzers läuft — eigenen `DBGMON_HTTP_PORT` und `DBGMON_DB` setzen.
 - Test-Kommando: `uv run pytest` — Tests laufen ohne Hardware (pyserial `loop://`).
 - Lint-Kommando: `uv run ruff check .`
 - Projekt-Umgebung nutzen, nichts global installieren.

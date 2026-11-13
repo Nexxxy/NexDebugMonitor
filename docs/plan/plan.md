@@ -31,7 +31,7 @@ Format-Regeln für Plan-Files:
 
 | Vorhaben | Stand |
 |---|---|
-| [[plan_mvp]] — serieller Monitor mit REST-API, CLI `dbgmon` und Web-UI | geplant, M1 als Nächstes |
+| [[plan_mvp]] — serieller Monitor mit REST-API, CLI `dbgmon` und Web-UI | M1–M7 erledigt (Entwurf umgesetzt), M8 (HowTos) in Arbeit, M9/M10 offen |
 
 ## Backlog / zurückgestellt
 

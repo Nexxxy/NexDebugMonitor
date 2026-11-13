@@ -28,7 +28,8 @@ Rohtext ohne Level gespeichert, nie verworfen.
 
 ### Format der NexLogMonitor-Lib
 
-Eine Lib-Zeile hat die Form:
+Eine Zeile ist eine Lib-Zeile, wenn am Zeilenanfang **nur ANSI-Sequenzen**
+und danach `<millis> ] ` stehen. Sie hat die Form:
 
 ```
 ESC[0;3<c>m<millis> ] <text>
@@ -43,7 +44,10 @@ Die Farbe `<c>` bestimmt das Level:
 | `ESC[0;34m` | blau | `warn` |
 | `ESC[0;31m` | rot | `error` |
 
-- Das Level kommt aus der **letzten** Farbsequenz vor dem Zeitstempel.
+- Das Level kommt aus der **letzten** Farbsequenz (`ESC[…m`) vor dem
+  Zeitstempel. Sie muss `ESC[0;3<c>m` oder die Kurzform `ESC[3<c>m` mit
+  `<c>` ∈ {1, 2, 4, 7} sein; jede andere letzte Farbsequenz (und jede Zeile
+  ohne Farbsequenz) macht die Zeile zu `raw`.
 - `<millis>` ist die Board-Laufzeit in Millisekunden (Feld `device_ms`).
 - Alle ANSI-Sequenzen werden aus `text` entfernt; die Rohzeile bleibt im
   Feld `raw` erhalten.
@@ -67,17 +71,47 @@ Die Farbe `<c>` bestimmt das Level:
 ### Sitzungen und Boot-Erkennung
 
 Eine **Sitzung** ist ein zusammenhängender Lauf des Boards. Eine neue
-Sitzung beginnt, wenn
+Sitzung beginnt (Grund in Klammern, Feld `reason` der Sitzung), wenn
 
-1. der Monitor den Port (wieder) öffnet,
-2. der ROM-Bootloader einen Reset meldet (Zeile beginnt mit `rst:0x`),
-3. `device_ms` gegenüber der vorigen Lib-Zeile um mehr als 1000 ms
-   zurückspringt, oder
-4. der Boot-Marker der Lib ankommt: eine `info`-Zeile mit dem Text
-   `#NEXLOG BOOT reason=<grund>`, wobei `<grund>` der Wert von
-   `esp_reset_reason()` ist. Der Grund wird an der Sitzung gespeichert.
+1. der Monitor den Port (wieder) öffnet (`connect`),
+2. der ROM-Bootloader einen Reset meldet (`rom_reset`): Eine Zeile ohne
+   Lib-Format beginnt — nach Entfernen führender NUL-Zeichen, Leerzeichen
+   und Tabs — mit `rst:0x`,
+3. der Boot-Marker der Lib ankommt (`boot_marker`): eine Lib-Zeile mit Level
+   `info` und dem Text `#NEXLOG BOOT reason=<grund>`, wobei `<grund>` der
+   Wert von `esp_reset_reason()` ist. Der Grund wird als `boot_reason` an
+   der Sitzung gespeichert, oder
+4. `device_ms` gegenüber der vorigen Lib-Zeile um **mehr als 1000 ms**
+   zurückspringt (`millis_jump`).
 
-Jeder Sitzungsbeginn erzeugt eine `system`-Zeile mit dem Grund.
+Besonderheiten:
+
+- Folgt der Boot-Marker **direkt** auf die ROM-Meldung desselben Boots (die
+  Sitzung begann mit `rom_reset`, danach kam noch keine Lib-Zeile), beginnt
+  keine zweite Sitzung: Die Sitzung behält `rom_reset`, nur `boot_reason`
+  wird ergänzt.
+- Der Boot-Marker hat Vorrang vor `millis_jump`: Eine Marker-Zeile wird nie
+  als Zeitsprung gewertet.
+- Mit jedem Sitzungsbeginn wird die Referenz für den Zeitsprung
+  zurückgesetzt; die erste Lib-Zeile einer Sitzung löst nie einen
+  Rücksprung aus.
+
+Jeder Sitzungsbeginn erzeugt eine `system`-Zeile
+`Sitzung <nr> beginnt (<grund>[, reason=<boot_reason>])`; sie ist die erste
+Zeile der neuen Sitzung.
+
+### Zuordnung und Zähler
+
+- Jede Zeile gehört zur Sitzung, die bei ihrem Eintreffen läuft. Die Zeile,
+  die eine Sitzung auslöst (`rst:0x…`, Boot-Marker, Zeile mit Zeitsprung),
+  ist deren erste Gerätezeile. Zeilen vor der ersten Sitzung (leere
+  History) haben `session: null`.
+- Sitzungsnummern beginnen bei 1 und steigen fortlaufend. `current` ist die
+  höchste Sitzungsnummer.
+- `end` einer Sitzung wird gesetzt, wenn die nächste Sitzung beginnt; die
+  laufende (höchste) hat `end: null`.
+- Die `counts` der Sitzung zählen nur `device`-Zeilen, je Level (einschließlich
+  `raw`) — keine `host`- und `system`-Zeilen.
 
 ## Was ausdrücklich nicht gilt
 

@@ -36,8 +36,9 @@ Jeder Fehler (HTTP-Status ≥ 400) hat denselben Body:
 
 | HTTP | `code` | Wann |
 |---|---|---|
-| 400 | `invalid_param` | Parameter fehlt, falscher Typ, ungültige Regex, Wert außerhalb des Bereichs |
+| 400 | `invalid_param` | Parameter fehlt, falscher Typ (z. B. `session=abc`), ungültige Regex, Wert außerhalb des Bereichs |
 | 404 | `not_found` | unbekannte Sitzung oder unbekannter Pfad |
+| 4xx | `invalid_param` | weitere Client-Fehler der Web-Schicht (z. B. 405 bei falscher Methode) behalten ihren HTTP-Status |
 | 409 | `port_not_connected` | `send`/`reset` ohne verbundenen Port |
 | 409 | `no_port_configured` | `acquire`, solange kein Port gesetzt ist |
 | 500 | `internal` | unerwarteter Fehler im Daemon |
@@ -62,6 +63,10 @@ Jeder Fehler (HTTP-Status ≥ 400) hat denselben Body:
 }
 ```
 
+Level der Zeilen, die der Monitor selbst erzeugt: `host`-Zeilen (`send`,
+`mark`) haben `info`; `system`-Zeilen haben `info`, bei Öffnungsfehler,
+Verbindungsverlust und fehlendem Port `warn`.
+
 **Status** (`Status`):
 
 ```json
@@ -85,8 +90,8 @@ Jeder Fehler (HTTP-Status ≥ 400) hat denselben Body:
 | `port`, `baud` | aktuelle Konfiguration; `port` ist `null`, solange keiner gesetzt ist |
 | `session` | Nummer der laufenden Sitzung, `null` vor der ersten |
 | `last_id` | höchste vergebene Zeilen-`id`, `0` bei leerer History |
-| `lease_remaining_s` | Restsekunden der Freigabe, nur im Zustand `released`, sonst `null` |
-| `last_error` | letzter Fehler beim Öffnen des Ports (z. B. „Zugriff verweigert“), `null` wenn keiner |
+| `lease_remaining_s` | Restsekunden der Freigabe als Kommazahl (auf 0,1 gerundet), nur im Zustand `released`, sonst `null` |
+| `last_error` | letzter Fehler beim Öffnen des Ports (z. B. „Zugriff verweigert“), `null` wenn keiner; ohne konfigurierten Port `"kein Port konfiguriert"` |
 
 **Sitzung** (`Session`):
 
@@ -96,6 +101,7 @@ Jeder Fehler (HTTP-Status ≥ 400) hat denselben Body:
   "start": "<datum>T14:01:58.010+01:00",
   "end": null,
   "reason": "rom_reset",
+  "boot_reason": "ESP_RST_PANIC",
   "port": "COM3",
   "first_id": 4502,
   "last_id": 4711,
@@ -105,8 +111,10 @@ Jeder Fehler (HTTP-Status ≥ 400) hat denselben Body:
 
 `reason` ist einer von `connect` (Port geöffnet), `rom_reset`
 (Bootloader-Meldung `rst:0x…`), `millis_jump` (Board-Zeit zurückgesprungen),
-`boot_marker` (Boot-Marker der Lib). `end` ist `null` für die laufende
-Sitzung.
+`boot_marker` (Boot-Marker der Lib). `boot_reason` ist der Reset-Grund aus
+dem Boot-Marker der Lib, `null` solange kein Marker kam. `end` ist `null`
+für die laufende Sitzung. Die `counts` zählen nur `device`-Zeilen; Regeln
+der Sitzungsbildung in [[spec_protokoll#Sitzungen und Boot-Erkennung]].
 
 ### Port-Zustände
 
@@ -120,6 +128,9 @@ Sitzung.
   Danach wechselt der Daemon selbst nach `connecting`.
 - Beim Öffnen setzt der Daemon DTR und RTS **nicht** — das Verbinden setzt
   das Board nicht zurück.
+- Ist kein Port konfiguriert, ist der Zustand `connecting` mit
+  `last_error: "kein Port konfiguriert"`; der Daemon wartet dann auf
+  `PUT /api/config`.
 - Jeder Zustandswechsel erzeugt eine Zeile mit `source: "system"`.
 
 ---
@@ -154,8 +165,11 @@ Verfügbare serielle Ports des Rechners.
 
 ### `PUT /api/config`
 
-Port und Baudrate setzen. Ist ein Port offen, wird er geschlossen und mit
-der neuen Einstellung wieder geöffnet; eine laufende Freigabe endet.
+Port und Baudrate setzen. Der Daemon schließt einen offenen Port und öffnet
+ihn **immer** neu — auch wenn nur die Baudrate gesetzt wird; das beginnt
+eine neue `connect`-Sitzung. Eine laufende Freigabe endet. Die Einstellung
+wird gespeichert; `dbgmon serve` ohne `--port`/`--baud` übernimmt beim
+nächsten Start die zuletzt gespeicherte.
 
 **Request:**
 
@@ -198,7 +212,9 @@ Die Zeilen sind aufsteigend nach `id` sortiert.
 ```
 
 - `last_id` ist die höchste `id` der gesamten History (nicht nur der
-  Treffer) — als `after` für den nächsten Aufruf geeignet.
+  Treffer), als Schnappschuss **vor** der Abfrage genommen. Die Treffer sind
+  auf `id <= last_id` begrenzt; `last_id` als `after` des nächsten Aufrufs
+  liest deshalb lückenlos weiter.
 - `truncated` ist `true`, wenn es mehr Treffer gab als `last` zuließ; die
   älteren fehlen dann in der Antwort.
 
@@ -226,11 +242,11 @@ oder der Timeout abläuft (Long-Polling).
 | `fail` | Regex auf `text`; trifft eine Zeile dieses Muster vor `pattern`, endet das Warten als Fehlschlag | — |
 | `fail_on_error` | `true`: jede Zeile mit Level `error` ist ein Fehlschlag | `false` |
 | `after` | Suche beginnt nach dieser `id`; ohne Angabe ab dem Eingang des Aufrufs | — |
-| `level`, `source` | grenzen die Zeilen ein, auf die `pattern` und `fail` geprüft werden (wie bei `/api/lines`) | alle |
+| `level`, `source` | grenzen die Zeilen ein, auf die `pattern` und `fail` geprüft werden (wie bei `/api/lines`) | `level`: alle; `source`: `device` und `host` |
 
-Geprüft werden nur `device`- und `host`-Zeilen, sofern `source` nichts
-anderes sagt. Trifft eine Zeile `pattern` und `fail` zugleich, gilt sie als
-Fehlschlag.
+Geprüft werden nur Zeilen, die `level` und `source` passieren — ohne `source`
+also `device`- und `host`-Zeilen, keine `system`-Zeilen. Trifft eine Zeile
+`pattern` und `fail` zugleich, gilt sie als Fehlschlag.
 
 **Response 200** (in allen drei Fällen — das Ergebnis steht im Body):
 
@@ -244,8 +260,9 @@ Fehlschlag.
 }
 ```
 
-`result` ist `match`, `fail` oder `timeout`. `lines` ist auf 10000
-Einträge begrenzt (die neuesten).
+`result` ist `match`, `fail` oder `timeout`. `lines` ist **ungefiltert**
+(auch `system`-Zeilen, als Kontext) und auf 10000 Einträge begrenzt (die
+neuesten); bei `timeout` reicht es bis zum Stand am Ende des Wartens.
 
 **Fehler:** 400 `invalid_param` (fehlendes `pattern`, ungültige Regex,
 `timeout` außerhalb des Bereichs)
@@ -312,9 +329,10 @@ Wird nicht ans Board gesendet und funktioniert in jedem Port-Zustand.
 ### `POST /api/port/release`
 
 Port freigeben (z. B. zum Flashen). Ist er bereits freigegeben, wird der
-Lease auf den neuen Timeout gesetzt.
+Lease auf den neuen Timeout gesetzt. Die Freigabe ist in jedem Zustand
+möglich, auch in `connecting` (z. B. wenn der Port belegt ist).
 
-**Request:**
+**Request** (der Body ist optional; ohne Body gelten die Standardwerte):
 
 ```json
 { "timeout_s": 120, "port": "COM3" }
@@ -393,18 +411,24 @@ WebSocket für den Live-Strom (Web-UI, `dbgmon tail -f`).
 
 | Parameter | Bedeutung |
 |---|---|
-| `after` | zuerst alle Zeilen nach dieser `id` nachliefern, dann live |
-| `level`, `source`, `grep` | Filter wie bei `/api/lines` |
+| `after` | zuerst alle Zeilen nach dieser `id` nachliefern, dann live; ohne Angabe beginnt der Strom bei den aktuellen Zeilen (keine History) |
+| `level`, `source`, `grep` | Filter wie bei `/api/lines`; `source` mehrfach angebbar |
 
 Der Server sendet JSON-Nachrichten, eine je Frame:
 
 ```json
 { "type": "line",   "line":   { /* Line */ } }
 { "type": "status", "status": { /* Status */ } }
+{ "type": "error",  "error":  { "code": "invalid_param", "message": "…" } }
 ```
 
 - Direkt nach dem Verbindungsaufbau kommt eine `status`-Nachricht, danach
-  bei jedem Zustandswechsel.
+  bei jedem Zustandswechsel und jedem Sitzungsbeginn.
+- Bei ungültigen Parametern (`after` keine Ganzzahl, ungültige Regex,
+  unbekanntes Level oder unbekannte Quelle) sendet der Server genau eine
+  `error`-Nachricht und schließt die Verbindung mit Close-Code 1008.
+- Zeilen kommen in der Reihenfolge ihrer `id`, ohne Lücken und ohne
+  Doppelte.
 - Der Client sendet nichts; Filter ändern heißt neu verbinden.
 
 ## Was ausdrücklich nicht gilt
