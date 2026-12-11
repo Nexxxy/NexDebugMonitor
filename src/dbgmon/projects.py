@@ -7,7 +7,11 @@ als ``(project_id, kind, payload)``. ``kind`` ist ``line``, ``status``, ``cleare
 entsteht, und dürfen nicht blockieren.
 
 Ein Projekt ist über seine ``id`` (UUID) oder seinen ``name`` ansprechbar (ohne
-Beachtung der Groß-/Kleinschreibung).
+Beachtung der Groß-/Kleinschreibung). Die ``id`` lässt sich beim Anlegen vorgeben
+(``ensure``: idempotent) und per ``update`` ändern („umschlüsseln“): Der Monitor der
+alten ``id`` wird geschlossen, Projekt, Zeilen und Sitzungen wechseln in einer
+Transaktion auf die neue ``id``, ein neuer Monitor übernimmt; die Abonnenten der alten
+``id`` bekommen ``project_deleted`` mit ``moved_to``.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from typing import Any
 
 from .link import SerialFactory, open_serial
 from .monitor import Monitor
+from .projectfile import canonical_uuid
 from .store import DEFAULT_BAUD, Store
 
 log = logging.getLogger(__name__)
@@ -35,7 +40,8 @@ NAME_MAX = 40
 class ProjectError(Exception):
     """Fehler der Projektverwaltung mit API-Fehlercode.
 
-    ``code`` ist ``invalid_param``, ``not_found``, ``name_taken`` oder ``port_in_use``.
+    ``code`` ist ``invalid_param``, ``not_found``, ``name_taken``, ``id_taken`` oder
+    ``port_in_use``.
     """
 
     def __init__(self, code: str, message: str):
@@ -69,6 +75,18 @@ def _looks_like_uuid(value: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def validate_project_id(project_id: Any) -> str | None:
+    """Projekt-``id``: kanonische UUID (36 Zeichen) → kleingeschrieben; ``None`` bleibt ``None``."""
+    if project_id is None:
+        return None
+    pid = canonical_uuid(project_id)
+    if pid is None:
+        raise ProjectError(
+            "invalid_param", "id muss eine UUID in kanonischer Form sein (8-4-4-4-12 Hex-Ziffern)"
+        )
+    return pid
 
 
 def validate_port(port: Any) -> str | None:
@@ -191,51 +209,142 @@ class ProjectManager:
 
     # ------------------------------------------------------------------ Ändern
 
-    def create(self, name: Any, port: Any = None, baud: Any = None) -> dict[str, Any]:
-        """Projekt anlegen; läuft der Daemon, startet die Verbindung sofort."""
-        name = validate_name(name)
-        port = validate_port(port)
-        baud = validate_baud(baud)
-        with self._lock:
-            self._check_name_free(name, None)
-            self._check_port_free(port, None)
-            try:
-                project = self.store.create_project(name, port, baud or DEFAULT_BAUD)
-            except sqlite3.IntegrityError as exc:
-                raise ProjectError("name_taken", f"Ein Projekt namens {name} gibt es schon") from exc
-            mon = self._add_monitor(project)
-            if self._started:
-                mon.start("Projekt angelegt")
-        return mon.status()
+    def create(self, name: Any, port: Any = None, baud: Any = None, project_id: Any = None) -> dict[str, Any]:
+        """Projekt anlegen; läuft der Daemon, startet die Verbindung sofort.
 
-    def update(self, ref: str, name: Any = None, port: Any = None, baud: Any = None) -> dict[str, Any]:
-        """Name, Port oder Baudrate ändern.
+        ``project_id`` gibt die ``id`` vor (sonst neue UUID4); gibt es sie schon:
+        ``ProjectError(id_taken)``. Idempotentes Anlegen: ``ensure``.
+        """
+        status, _created = self._create(name, port, baud, project_id, existing_ok=False)
+        return status
+
+    def ensure(
+        self, project_id: Any, name: Any, port: Any = None, baud: Any = None
+    ) -> tuple[dict[str, Any], bool]:
+        """Projekt mit dieser ``id`` sicherstellen: ``(Project, angelegt)``.
+
+        Gibt es die ``id`` schon, bleibt das Projekt unverändert (``angelegt`` ist
+        ``False``); die übrigen Felder werden trotzdem geprüft.
+        """
+        if project_id is None:
+            raise ProjectError("invalid_param", "id fehlt")
+        return self._create(name, port, baud, project_id, existing_ok=True)
+
+    def update(
+        self, ref: str, name: Any = None, port: Any = None, baud: Any = None, project_id: Any = None
+    ) -> dict[str, Any]:
+        """Name, Port, Baudrate oder ``id`` ändern.
 
         Port/Baud öffnen die Verbindung neu (neue ``connect``-Sitzung, Freigabe endet);
-        eine reine Umbenennung berührt die Verbindung nicht.
+        eine reine Umbenennung berührt die Verbindung nicht. Eine neue ``id`` schlüsselt
+        das Projekt um (``_rekey``); Name/Port/Baud desselben Aufrufs gelten mit.
         """
         name = validate_name(name) if name is not None else None
         port = validate_port(port)
         baud = validate_baud(baud)
+        new_id = validate_project_id(project_id)
         with self._lock:
             mon = self.get(ref)
             if name is not None:
                 self._check_name_free(name, mon)
             self._check_port_free(port, mon)
-            if name is not None and name != mon.name:
-                try:
-                    self.store.update_project(mon.project_id, name=name)
-                except sqlite3.IntegrityError as exc:
-                    raise ProjectError("name_taken", f"Ein Projekt namens {name} gibt es schon") from exc
-                mon.name = name
-            if port is not None or baud is not None:
-                if self._started:
-                    mon.configure(port, baud)
-                else:  # Link läuft noch nicht: Monitor mit neuer Konfiguration neu bauen
-                    project = self.store.update_project(mon.project_id, port=port, baud=baud)
-                    assert project is not None
-                    mon = self._add_monitor(project)
+            if new_id is not None and new_id != mon.project_id:
+                if new_id in self._monitors:
+                    other = self._monitors[new_id]
+                    raise ProjectError("id_taken", f"Die id {new_id} hat schon das Projekt {other.name}")
+                old_id = mon.project_id
+                status = self._rekey(mon, new_id, name, port, baud)
+            else:
+                old_id = None
+                status = self._update_in_place(mon, name, port, baud)
+        if old_id is not None:
+            self._publish(old_id, "project_deleted", {"moved_to": new_id})
+        return status
+
+    def _update_in_place(
+        self, mon: Monitor, name: str | None, port: str | None, baud: int | None
+    ) -> dict[str, Any]:
+        """Name, Port, Baudrate ändern (unter ``self._lock``, alles geprüft)."""
+        if name is not None and name != mon.name:
+            try:
+                self.store.update_project(mon.project_id, name=name)
+            except sqlite3.IntegrityError as exc:
+                raise ProjectError("name_taken", f"Ein Projekt namens {name} gibt es schon") from exc
+            mon.name = name
+        if port is not None or baud is not None:
+            if self._started:
+                mon.configure(port, baud)
+            else:  # Link läuft noch nicht: Monitor mit neuer Konfiguration neu bauen
+                project = self.store.update_project(mon.project_id, port=port, baud=baud)
+                assert project is not None
+                mon = self._add_monitor(project)
         return mon.status()
+
+    def _rekey(
+        self, mon: Monitor, new_id: str, name: str | None, port: str | None, baud: int | None
+    ) -> dict[str, Any]:
+        """Projekt auf ``new_id`` umschlüsseln (unter ``self._lock``, alles geprüft).
+
+        Erst den Monitor schließen (danach entstehen keine Zeilen unter der alten ``id``
+        mehr), dann Projekt, Zeilen und Sitzungen in einer Transaktion umstellen, zuletzt
+        einen Monitor unter der neuen ``id`` an derselben Stelle der Reihenfolge einsetzen.
+        Läuft der Daemon, öffnet er die Verbindung neu (neue ``connect``-Sitzung).
+        Scheitert die Transaktion, läuft das Projekt unter der alten ``id`` weiter.
+        """
+        old_id = mon.project_id
+        mon.close()
+        try:
+            project = self.store.rekey_project(old_id, new_id, name=name, port=port, baud=baud)
+        except sqlite3.IntegrityError as exc:
+            self._reopen(old_id, "Projekt-ID nicht geändert")
+            if "projects.name" in str(exc):
+                raise ProjectError("name_taken", f"Ein Projekt namens {name} gibt es schon") from exc
+            raise ProjectError("id_taken", f"Die id {new_id} ist schon vergeben") from exc
+        if project is None:  # kann unter der Sperre nicht passieren
+            del self._monitors[old_id]
+            raise ProjectError("not_found", f"Projekt {old_id} gibt es nicht")
+        new = self._make_monitor(project)
+        self._monitors = {
+            (new_id if pid == old_id else pid): (new if pid == old_id else m)
+            for pid, m in self._monitors.items()
+        }
+        if self._started:
+            new.start(f"Projekt-ID geändert (war {old_id})")
+        return new.status()
+
+    def _reopen(self, project_id: str, note: str) -> None:
+        """Monitor eines Projekts neu aufbauen (gleiche Stelle) und ggf. starten."""
+        project = self.store.get_project(project_id)
+        if project is None:
+            self._monitors.pop(project_id, None)
+            return
+        mon = self._add_monitor(project)
+        if self._started:
+            mon.start(note)
+
+    def _create(
+        self, name: Any, port: Any, baud: Any, project_id: Any, existing_ok: bool
+    ) -> tuple[dict[str, Any], bool]:
+        name = validate_name(name)
+        port = validate_port(port)
+        baud = validate_baud(baud)
+        pid = validate_project_id(project_id)
+        with self._lock:
+            if pid is not None and pid in self._monitors:
+                existing = self._monitors[pid]
+                if existing_ok:
+                    return existing.status(), False
+                raise ProjectError("id_taken", f"Die id {pid} hat schon das Projekt {existing.name}")
+            self._check_name_free(name, None, wanted_id=pid)
+            self._check_port_free(port, None)
+            try:
+                project = self.store.create_project(name, port, baud or DEFAULT_BAUD, pid)
+            except sqlite3.IntegrityError as exc:
+                raise ProjectError("name_taken", f"Ein Projekt namens {name} gibt es schon") from exc
+            mon = self._add_monitor(project)
+            if self._started:
+                mon.start("Projekt angelegt")
+        return mon.status(), True
 
     def delete(self, ref: str) -> None:
         """Verbindung stoppen, Projekt samt Zeilen und Sitzungen löschen."""
@@ -254,18 +363,29 @@ class ProjectManager:
 
     # ------------------------------------------------------------------ intern
 
-    def _add_monitor(self, project: dict[str, Any]) -> Monitor:
+    def _make_monitor(self, project: dict[str, Any]) -> Monitor:
         mon = Monitor(self.store, project, self._factory, self._retry_interval, self._clock)
         pid = mon.project_id
         mon.add_listener(lambda kind, payload: self._publish(pid, kind, payload))
-        self._monitors[pid] = mon
         return mon
 
-    def _check_name_free(self, name: str, own: Monitor | None) -> None:
+    def _add_monitor(self, project: dict[str, Any]) -> Monitor:
+        """Monitor bauen und eintragen (vorhandene ``id``: an derselben Stelle ersetzen)."""
+        mon = self._make_monitor(project)
+        self._monitors[mon.project_id] = mon
+        return mon
+
+    def _check_name_free(self, name: str, own: Monitor | None, wanted_id: str | None = None) -> None:
         key = name.casefold()
         for mon in self._monitors.values():
             if mon is not own and mon.name.casefold() == key:
-                raise ProjectError("name_taken", f"Ein Projekt namens {mon.name} gibt es schon")
+                message = f"Ein Projekt namens {mon.name} gibt es schon"
+                if wanted_id is not None:
+                    message += (
+                        f" (id {mon.project_id}) — um es unter der id {wanted_id} zu führen:"
+                        f' PATCH /api/projects/{mon.project_id} mit {{"id": "{wanted_id}"}}'
+                    )
+                raise ProjectError("name_taken", message)
 
     def _check_port_free(self, port: str | None, own: Monitor | None) -> None:
         if port is None or is_url_port(port):
@@ -283,4 +403,4 @@ class ProjectManager:
                 log.exception("Listener-Fehler")
 
 
-__all__ = ["ProjectError", "ProjectListener", "ProjectManager", "validate_name"]
+__all__ = ["ProjectError", "ProjectListener", "ProjectManager", "validate_name", "validate_project_id"]

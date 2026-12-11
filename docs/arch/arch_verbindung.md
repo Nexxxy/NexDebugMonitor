@@ -16,7 +16,10 @@ voneinander. Der `Monitor` des Projekts ist der `LinkListener` seines Links
 (`Monitor(store, project, serial_factory, retry_interval, clock)`, `project` ist
 der Datensatz mit `id`, `name`, `port`, `baud`, `created`); die
 Port-Konflikt-Prüfung zwischen Projekten liegt nicht im Link, sondern im
-`ProjectManager` ([[arch_api#Projektverwaltung]]).
+`ProjectManager` ([[arch_api#Projektverwaltung]]). Wird ein Projekt auf eine
+andere `id` umgeschlüsselt, schließt der Manager den `Monitor` samt Link und
+baut beides unter der neuen `id` neu auf; der Port öffnet dann neu, eine
+laufende Freigabe endet.
 
 ## Module
 

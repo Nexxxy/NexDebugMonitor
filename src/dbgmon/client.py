@@ -97,6 +97,17 @@ class Client:
         body: dict[str, Any] | None = None,
         timeout: float = READ_TIMEOUT_S,
     ) -> Any:
+        return self.request_status(method, path, query, body, timeout)[1]
+
+    def request_status(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        timeout: float = READ_TIMEOUT_S,
+    ) -> tuple[int, Any]:
+        """Wie ``request``, liefert aber ``(HTTP-Status, Body)`` (z. B. 200 vs. 201)."""
         if is_off(self.base_url):
             raise Unreachable(f"{URL_ENV}={URL_OFF} — Daemon abgeschaltet")
         url = self.base_url + path
@@ -111,7 +122,7 @@ class Client:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with self._opener.open(req, timeout=timeout) as resp:
-                return _decode(resp.read())
+                return resp.status, _decode(resp.read())
         except urllib.error.HTTPError as exc:
             raise _api_error(exc) from exc
         except urllib.error.URLError as exc:

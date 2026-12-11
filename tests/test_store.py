@@ -255,6 +255,60 @@ def test_reopen_keeps_projects_sessions_and_id_sequence(tmp_path) -> None:
         s.close()
 
 
+ID_X = "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33"
+ID_Y = "0b5e7a9c-1d2f-4a6b-8c3d-9e0f1a2b3c4d"
+
+
+def test_create_project_with_given_id(store: Store) -> None:
+    p = store.create_project("fw", "COM3", project_id=ID_X)
+    assert p["id"] == ID_X and store.get_project(ID_X) == p
+    with pytest.raises(sqlite3.IntegrityError):
+        store.create_project("anders", project_id=ID_X)  # id vergeben
+    assert [x["name"] for x in store.list_projects()] == ["fw"]
+
+
+def test_rekey_project_moves_lines_and_sessions(store: Store) -> None:
+    a = store.create_project("a", "COM3")["id"]
+    b = store.create_project("b")["id"]
+    store.start_session(a, "connect", "COM3")
+    store.start_session(a, "rom_reset", "COM3")
+    la = [store.add_line(a, "device", "raw", f"a{i}")["id"] for i in range(3)]
+    lb = store.add_line(b, "device", "raw", "b0")
+
+    moved = store.rekey_project(a, ID_X, name="a2", port="COM7", baud=9600)
+    assert moved is not None
+    assert (moved["id"], moved["name"], moved["port"], moved["baud"]) == (ID_X, "a2", "COM7", 9600)
+    assert store.get_project(a) is None
+    assert store.query_lines(LineFilter(project=a))[0] == []
+    assert store.list_sessions(a) == [] and store.current_session(a) is None
+    assert _ids(store.query_lines(LineFilter(project=ID_X))[0]) == la  # ids bleiben
+    assert [s["session"] for s in store.list_sessions(ID_X)] == [2, 1]
+    assert store.get_session(ID_X, 2)["counts"]["raw"] == 3  # type: ignore[index]
+    # der Sitzungszähler läuft unter der neuen id weiter
+    assert store.current_session(ID_X) == 2
+    assert store.start_session(ID_X, "connect", "COM7") == 3
+    assert store.add_line(ID_X, "system", "info", "weiter")["session"] == 3
+    assert store.query_lines(LineFilter(project=b))[0] == [lb]  # anderes Projekt unberührt
+    assert [p["id"] for p in store.list_projects()] == [ID_X, b]  # Reihenfolge (created) bleibt
+
+
+def test_rekey_project_conflicts_change_nothing(store: Store) -> None:
+    a = store.create_project("a")["id"]
+    b = store.create_project("b", project_id=ID_Y)["id"]
+    store.start_session(a, "connect", "COM3")
+    line = store.add_line(a, "device", "raw", "x")
+    with pytest.raises(sqlite3.IntegrityError):
+        store.rekey_project(a, b)  # id vergeben
+    with pytest.raises(sqlite3.IntegrityError):
+        store.rekey_project(a, ID_X, name="B")  # Name vergeben: auch die id bleibt
+    assert store.get_project(ID_X) is None and store.get_project(a)["name"] == "a"  # type: ignore[index]
+    assert store.query_lines(LineFilter(project=a))[0] == [line]
+    assert store.current_session(a) == 1
+    assert store.rekey_project("gibt-es-nicht", ID_X) is None
+    # danach funktionieren Schreibzugriffe normal weiter
+    assert store.add_line(a, "device", "raw", "y")["session"] == 1
+
+
 def test_unknown_schema_version_is_rejected(tmp_path) -> None:
     path = tmp_path / "neu.db"
     conn = sqlite3.connect(path)

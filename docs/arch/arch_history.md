@@ -63,9 +63,20 @@ wiederholbar.
 ## Projekte
 
 - `list_projects` (nach `created`, dann Einfügereihenfolge), `get_project`,
-  `create_project` (neue UUID; ein vergebener Name löst
-  `sqlite3.IntegrityError` aus, den der `ProjectManager` als `name_taken`
-  meldet) und `update_project` (nur die übergebenen Felder).
+  `create_project` (neue UUID oder die vorgegebene `id`; ein vergebener Name
+  oder eine vergebene `id` löst `sqlite3.IntegrityError` aus, den der
+  `ProjectManager` als `name_taken` bzw. `id_taken` meldet) und
+  `update_project` (nur die übergebenen Felder).
+- `rekey_project(alt, neu, name, port, baud)` stellt ein Projekt auf eine
+  andere `id` um: `UPDATE` auf `projects`, `lines` und `sessions` in **einer**
+  Transaktion (Name, Port und Baudrate, sofern übergeben, im selben
+  Statement). Die Tabellen haben keine Fremdschlüssel; die Zuordnung läuft
+  nur über die Spalte `project`, deshalb genügt das Umschreiben. Zeilen-`id`s
+  und Sitzungsnummern bleiben, die globale `id`-Folge ebenso. Bei vergebener
+  `id` oder vergebenem Namen (`IntegrityError`) und bei jedem anderen Fehler
+  wird zurückgerollt, nichts ändert sich; gibt es das Projekt nicht, liefert
+  die Methode `None`. Der im Speicher gehaltene Sitzungszähler wandert auf die
+  neue `id`.
 - `clear_project` löscht alle Zeilen und Sitzungen des Projekts und vergisst
   dessen Sitzungszähler; die nächste Sitzung ist wieder Nummer 1. Die
   `id`-Folge bleibt global unberührt.

@@ -8,8 +8,11 @@ Fehler); argparse-Fehler enden ebenfalls mit 4 (nicht mit argparse' 2, das bei
 ``wait`` „Fehlschlag“ bedeutet).
 
 Projektbezogene Befehle brauchen ein Projekt: ``-p/--project`` (vor oder nach dem
-Befehl), sonst ``DBGMON_PROJECT``. Es geht als Query-Parameter ``project`` an die API;
-fehlt es, endet der Befehl mit Exit 4 und listet die vorhandenen Projekte.
+Befehl), sonst ``DBGMON_PROJECT``, sonst die ``id`` aus der Projekt-Datei
+``.dbgmon.json`` (gesucht ab dem aktuellen Verzeichnis aufwärts, ``projectfile.py``).
+Es geht als Query-Parameter ``project`` an die API; fehlt es, endet der Befehl mit
+Exit 4 und listet die vorhandenen Projekte. ``dbgmon init`` legt die Projekt-Datei an
+und stellt das Projekt im Daemon sicher.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import datetime
@@ -43,6 +47,15 @@ from .client import (
     project_path,
 )
 from .parser import ALL_LEVELS as LEVELS
+from .projectfile import (
+    PROJECT_FILE,
+    ProjectFile,
+    ProjectFileError,
+    canonical_uuid,
+    find_project_file,
+    read_project_file,
+    write_project_file,
+)
 from .store import SOURCES
 
 if TYPE_CHECKING:
@@ -62,7 +75,8 @@ DEFAULT_LEASE_S = 120.0
 LEASE_MIN_S, LEASE_MAX_S = 1.0, 3600.0
 LEASE_HELP = "Lease in Sekunden, 1–3600 (Standard 120)"
 JSON_HELP = "Ausgabe als JSON (eine Zeile je Datensatz)"
-PROJECT_HELP = f"Projekt (Name oder UUID), Vorgabe aus {PROJECT_ENV}"
+PROJECT_HELP = f"Projekt (Name oder UUID), Vorgabe aus {PROJECT_ENV}, sonst id aus {PROJECT_FILE}"
+INIT_HINT = f"dbgmon init (legt {PROJECT_FILE} an und das Projekt im Daemon)"
 YES_HELP = "ohne Rückfrage löschen"
 YES_ANSWERS = ("j", "ja", "y", "yes")
 
@@ -279,6 +293,15 @@ def _lease(value: str) -> float:
     return s
 
 
+def _uuid_arg(value: str) -> str:
+    pid = canonical_uuid(value)
+    if pid is None:
+        raise argparse.ArgumentTypeError(
+            f"keine UUID in kanonischer Form (8-4-4-4-12 Hex-Ziffern): {value!r}"
+        )
+    return pid
+
+
 def _session_ref(value: str) -> str:
     if value == "current":
         return value
@@ -321,11 +344,39 @@ def _output(args: argparse.Namespace) -> Output:
 
 
 def _given_project(args: argparse.Namespace) -> str | None:
-    """Projekt aus ``-p/--project``, sonst aus ``DBGMON_PROJECT``; ``None``, wenn keins."""
+    """Projekt aus ``-p/--project``, sonst ``DBGMON_PROJECT``, sonst ``id`` der Projekt-Datei.
+
+    ``None``, wenn keine Quelle etwas liefert. Stammt das Projekt aus der Datei, steht sie
+    danach in ``args.project_file`` (für den ``dbgmon init``-Hinweis bei 404). Eine kaputte
+    Datei ist ein ``UsageError`` (Exit 4).
+    """
     for value in (getattr(args, "project", None), os.environ.get(PROJECT_ENV)):
         if value is not None and value.strip():
             return value.strip()
-    return None
+    pf = _project_from_file()
+    if pf is None:
+        return None
+    args.project_file = pf
+    return pf.id
+
+
+def _project_from_file(start: Path | None = None) -> ProjectFile | None:
+    """Projekt-Datei ab ``start`` (Standard: aktuelles Verzeichnis) aufwärts lesen."""
+    path = find_project_file(start)
+    if path is None:
+        return None
+    try:
+        return read_project_file(path)
+    except ProjectFileError as exc:
+        raise UsageError(f"Projekt-Datei {exc.path} ist ungültig: {exc.message}") from exc
+
+
+def _file_hint(args: argparse.Namespace, exc: ClientError) -> str:
+    """Hinweis auf ``dbgmon init``, wenn der Daemon die ``id`` aus der Projekt-Datei nicht kennt."""
+    pf: ProjectFile | None = getattr(args, "project_file", None)
+    if pf is None or not isinstance(exc, ApiError) or exc.code != "not_found" or pf.id not in exc.message:
+        return ""
+    return f" — Projekt aus {pf.path} ist dem Daemon unbekannt; anlegen mit {INIT_HINT}"
 
 
 def _require_project(args: argparse.Namespace, alternative: str = "") -> str:
@@ -340,6 +391,7 @@ def _missing_project_message(alternative: str) -> str:
     lines = [
         f"kein Projekt angegeben — -p/--project NAME|UUID oder Umgebungsvariable {PROJECT_ENV} setzen"
         + alternative
+        + f", oder im Firmware-Projekt {INIT_HINT}"
     ]
     try:
         projects = Client().get("/api/projects")["projects"]
@@ -579,11 +631,17 @@ def _add_project(sub: SubParsers) -> None:
 
     add = _add(psub, "add", "Projekt anlegen (die Verbindung startet sofort)", cmd_project_add)
     add.add_argument("name", metavar="NAME", help="Projektname (1–40 Zeichen)")
+    add.add_argument(
+        "--id", type=_uuid_arg, metavar="UUID", help="Projekt-id vorgeben (gibt es sie schon: unverändert)"
+    )
     add.add_argument("--port", help="COM-Port, z. B. COM3")
     add.add_argument("--baud", type=_positive_int, help=f"Baudrate (Standard {DEFAULT_BAUD})")
 
-    upd = _add(psub, "set", "Name, Port oder Baudrate eines Projekts ändern", cmd_project_set)
+    upd = _add(psub, "set", "Name, Port, Baudrate oder id eines Projekts ändern", cmd_project_set)
     upd.add_argument("ref", metavar="PROJEKT", help="Name oder UUID des Projekts")
+    upd.add_argument(
+        "--id", type=_uuid_arg, metavar="UUID", help="neue Projekt-id (Projekt samt History umschlüsseln)"
+    )
     upd.add_argument("--name", help="neuer Name")
     upd.add_argument("--port", help="neuer COM-Port, z. B. COM5")
     upd.add_argument("--baud", type=_positive_int, help="neue Baudrate")
@@ -597,17 +655,124 @@ def _fields(args: argparse.Namespace, names: Sequence[str]) -> dict[str, Any]:
     return {k: getattr(args, k) for k in names if getattr(args, k) is not None}
 
 
+def _shell_arg(value: str) -> str:
+    """Wert für einen Befehlsvorschlag (in Anführungszeichen, wenn nötig)."""
+    return f'"{value}"' if not value or any(c.isspace() or c in "\"'" for c in value) else value
+
+
+def _rekey_hint(name: str, project_id: str) -> str:
+    return f"dbgmon project set {_shell_arg(name)} --id {project_id}"
+
+
+def _post_project(client: Client, body: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """``POST /api/projects``: ``(Project, angelegt)``; ``name_taken`` bei neuer id mit Abhilfe."""
+    try:
+        status, project = client.request_status("POST", "/api/projects", body=body)
+    except ApiError as exc:
+        if exc.code == "name_taken" and "id" in body:
+            hint = _rekey_hint(body["name"], body["id"])
+            message = (
+                f"Ein Projekt namens {body['name']} gibt es im Daemon schon mit einer anderen id"
+                f" — auf die id {body['id']} umstellen (samt History): {hint}"
+            )
+            raise ApiError(exc.status, exc.code, message) from exc
+        raise
+    return project, status == 201
+
+
 def cmd_project_add(args: argparse.Namespace) -> int:
-    body = {"name": args.name, **_fields(args, ("port", "baud"))}
-    _print_status(_output(args), Client().post("/api/projects", body))
+    body = {"name": args.name, **_fields(args, ("id", "port", "baud"))}
+    project, created = _post_project(Client(), body)
+    if not created:
+        _err(f"Projekt gibt es schon (id {project.get('id')}) — unverändert")
+    _print_status(_output(args), project)
     return EXIT_OK
 
 
 def cmd_project_set(args: argparse.Namespace) -> int:
-    body = _fields(args, ("name", "port", "baud"))
+    body = _fields(args, ("id", "name", "port", "baud"))
     if not body:
-        raise UsageError("project set: nichts zu ändern — --name, --port oder --baud angeben")
+        raise UsageError("project set: nichts zu ändern — --id, --name, --port oder --baud angeben")
     _print_status(_output(args), Client().patch(project_path(args.ref), body))
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------- init
+
+
+def _add_init(sub: SubParsers) -> None:
+    p = _add(
+        sub,
+        "init",
+        f"Firmware-Projekt einrichten: {PROJECT_FILE} lesen bzw. anlegen, Projekt im Daemon sicherstellen",
+        cmd_init,
+    )
+    p.add_argument(
+        "name",
+        nargs="?",
+        metavar="NAME",
+        help=f"Projektname für eine neue {PROJECT_FILE} (Standard: Name des aktuellen Verzeichnisses)",
+    )
+    p.add_argument("--port", help="COM-Port, z. B. COM3 (nur im Daemon, nicht in der Datei)")
+    p.add_argument("--baud", type=_positive_int, help=f"Baudrate (Standard {DEFAULT_BAUD})")
+
+
+def init_project_file(name: str | None, cwd: Path | None = None) -> tuple[ProjectFile, bool]:
+    """Projekt-Datei für ``dbgmon init``: ``(Datei, neu angelegt)``.
+
+    Sucht ab ``cwd`` aufwärts; gefunden → lesen (``NAME`` darf nicht abweichen). Sonst
+    ``.dbgmon.json`` in ``cwd`` mit neuer UUID4 und ``NAME`` (Standard: Verzeichnisname)
+    schreiben. Fehler (kaputte Datei, abweichender oder ungültiger Name) → ``UsageError``.
+    """
+    from .projects import ProjectError, validate_name
+
+    here = cwd if cwd is not None else Path.cwd()
+    pf = _project_from_file(here)
+    if pf is not None:
+        if name is not None and name.strip().casefold() != pf.name.casefold():
+            raise UsageError(
+                f"NAME {name!r} weicht vom name {pf.name!r} in {pf.path} ab"
+                " — NAME weglassen oder die Datei anpassen"
+            )
+        return pf, False
+    wanted = name if name is not None else here.absolute().name
+    try:
+        wanted = validate_name(wanted)
+    except ProjectError as exc:
+        raise UsageError(f"kein gültiger Projektname {wanted!r}: {exc.message} — NAME angeben") from exc
+    return write_project_file(here / PROJECT_FILE, str(uuid.uuid4()), wanted), True
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    out = _output(args)
+    pf, file_created = init_project_file(args.name)
+    settings = _fields(args, ("port", "baud"))
+    client = Client()
+    try:
+        project, created = _post_project(client, {"id": pf.id, "name": pf.name, **settings})
+        if not created and settings:  # gab es schon: Port/Baud dieses Rechners nachtragen
+            project = client.patch(project_path(pf.id), settings)
+    except Unreachable:
+        state = "angelegt" if file_created else "vorhanden"
+        _err(f"Projekt-Datei {pf.path} {state} — Projekt im Daemon nicht angelegt (später: dbgmon init)")
+        raise
+    if out.as_json:
+        out.json(
+            {
+                "file": str(pf.path),
+                "file_created": file_created,
+                "project_created": created,
+                "project": project,
+            }
+        )
+    else:
+        out.text(f"Projekt-Datei: {pf.path} ({'neu angelegt' if file_created else 'vorhanden'})")
+        out.text(f"Daemon:        {'Projekt angelegt' if created else 'Projekt gab es schon'}")
+        for row in format_status(project):
+            out.text(row)
+    daemon_name = str(project.get("name"))
+    if daemon_name.casefold() != pf.name.casefold():
+        _err(f"Hinweis: das Projekt heißt im Daemon {daemon_name}, in {pf.path} {pf.name}")
     return EXIT_OK
 
 
@@ -991,7 +1156,7 @@ def cmd_flash(args: argparse.Namespace) -> int:
         _hint("DBGMON_URL=off — ohne Monitor")
     else:
         client = Client(url, connect_timeout=FLASH_CONNECT_TIMEOUT_S)
-        released_project = _flash_release(client, args.timeout, args.port, project)
+        released_project = _flash_release(client, args.timeout, args.port, project, args)
 
     rc: int | None = None
     try:
@@ -1015,7 +1180,13 @@ def _flash_acquire(client: Client, project_id: str) -> None:
         _hint(f"Port zurückholen fehlgeschlagen ({exc}); der Lease läuft ab")
 
 
-def _flash_release(client: Client, timeout_s: float, port: str | None, project: str | None) -> str | None:
+def _flash_release(
+    client: Client,
+    timeout_s: float,
+    port: str | None,
+    project: str | None,
+    args: argparse.Namespace | None = None,
+) -> str | None:
     """Flash-Hook Schritt 2: Port freigeben; liefert die ``id`` des freigegebenen Projekts.
 
     Jeder Fehler heißt „kein Monitor“ (Hinweis, ``None``) — geflasht wird trotzdem.
@@ -1030,7 +1201,8 @@ def _flash_release(client: Client, timeout_s: float, port: str | None, project: 
         body, query = _release_request(timeout_s, port, project)
         resp = client.post("/api/port/release", body, query, timeout=FLASH_READ_TIMEOUT_S)
     except ClientError as exc:
-        _hint(f"kein Monitor ({exc}) — weiter ohne")
+        hint = _file_hint(args, exc) if args is not None else ""
+        _hint(f"kein Monitor ({exc}){hint} — weiter ohne")
         return None
     if resp.get("released") is not True or not resp.get("project"):
         if project is None:
@@ -1097,6 +1269,7 @@ def build_parser() -> argparse.ArgumentParser:
         _add_ports,
         _add_projects,
         _add_project,
+        _add_init,
         _add_clear,
         _add_lines,
         _add_tail,
@@ -1132,7 +1305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _err(f"{exc} — läuft `dbgmon serve`? (Adresse über {URL_ENV})")
         return EXIT_UNREACHABLE
     except ApiError as exc:
-        _err(f"Fehler: {exc.message} ({exc.code})")
+        _err(f"Fehler: {exc.message} ({exc.code}){_file_hint(args, exc)}")
         return EXIT_ERROR
     except UsageError as exc:
         _err(f"Fehler: {exc}")

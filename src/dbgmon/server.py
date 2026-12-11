@@ -33,7 +33,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -72,6 +72,7 @@ _ERROR_STATUS = {
     "no_port_configured": 409,
     "port_in_use": 409,
     "name_taken": 409,
+    "id_taken": 409,
     "internal": 500,
 }
 
@@ -212,12 +213,14 @@ class ProjectCreateBody(BaseModel):
     name: str
     port: Annotated[str, Field(min_length=1)] | None = None
     baud: Annotated[int, Field(gt=0)] | None = None
+    id: str | None = None  # kanonische UUID; prüft ProjectManager
 
 
 class ProjectPatchBody(BaseModel):
     name: str | None = None
     port: Annotated[str, Field(min_length=1)] | None = None
     baud: Annotated[int, Field(gt=0)] | None = None
+    id: str | None = None
 
 
 class SendBody(BaseModel):
@@ -423,8 +426,13 @@ def create_app(
         return {"projects": manager.projects()}
 
     @app.post("/api/projects", status_code=201)
-    def post_project(body: ProjectCreateBody) -> dict[str, Any]:
-        return manager.create(body.name, body.port, body.baud)
+    def post_project(body: ProjectCreateBody, response: Response) -> dict[str, Any]:
+        if body.id is None:
+            return manager.create(body.name, body.port, body.baud)
+        project, created = manager.ensure(body.id, body.name, body.port, body.baud)
+        if not created:  # mit id: das Projekt gab es schon, unverändert
+            response.status_code = 200
+        return project
 
     @app.get("/api/projects/{p}")
     def get_project(p: str) -> dict[str, Any]:
@@ -432,7 +440,7 @@ def create_app(
 
     @app.patch("/api/projects/{p}")
     def patch_project(p: str, body: ProjectPatchBody) -> dict[str, Any]:
-        return manager.update(p, body.name, body.port, body.baud)
+        return manager.update(p, body.name, body.port, body.baud, body.id)
 
     @app.delete("/api/projects/{p}")
     def delete_project(p: str) -> dict[str, Any]:
@@ -647,8 +655,8 @@ def create_app(
                             await ws.send_json({"type": "status", "status": payload})
                         elif kind == "cleared":
                             await ws.send_json({"type": "cleared"})
-                        elif kind == "project_deleted":
-                            await ws.send_json({"type": "project_deleted"})
+                        elif kind == "project_deleted":  # beim Umschlüsseln mit moved_to
+                            await ws.send_json({"type": "project_deleted", **payload})
                             await ws.close(code=WS_CLOSE_NORMAL)
                             return
                     cursor = await send_lines(cursor, upto)

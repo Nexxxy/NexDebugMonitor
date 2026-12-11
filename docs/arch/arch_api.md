@@ -43,15 +43,34 @@ beendet ([[#Beenden]]).
 `projects.py` kapselt alles, was die Projektmenge betrifft; `server.py` ruft
 nur dessen Methoden auf (`/api/projects*`).
 
-- **Anlegen:** Name, Port und Baudrate werden geprüft (Namen und Ports von
-  Leerraum befreit; Namen 1–40 Zeichen, ohne Steuerzeichen, nicht
-  UUID-förmig; Baudrate positive Ganzzahl). Namenskonflikte
-  (ohne Beachtung der Schreibweise) liefern `name_taken`, ein bereits in einem
-  anderen Projekt konfigurierter Port `port_in_use` (URL-Ports mit `://`
-  sind ausgenommen). Läuft der Daemon, startet der neue `Monitor` sofort.
+- **Anlegen:** Name, Port, Baudrate und eine vorgegebene `id` werden geprüft
+  (Namen und Ports von Leerraum befreit; Namen 1–40 Zeichen, ohne
+  Steuerzeichen, nicht UUID-förmig; Baudrate positive Ganzzahl; `id` eine
+  kanonische UUID, `validate_project_id` über `canonical_uuid`, gespeichert
+  kleingeschrieben). Namenskonflikte (ohne Beachtung der Schreibweise)
+  liefern `name_taken`, ein bereits in einem anderen Projekt konfigurierter
+  Port `port_in_use` (URL-Ports mit `://` sind ausgenommen). Läuft der Daemon,
+  startet der neue `Monitor` sofort.
+- **Idempotentes Anlegen:** `POST /api/projects` ohne `id` ruft `create`
+  (neue UUID, Status 201). Mit `id` ruft der Server `ensure`: Gibt es die
+  `id` schon, liefert es das vorhandene Projekt unverändert (Status 200,
+  keine Zeile, kein Verbindungsaufbau), sonst legt es das Projekt mit dieser
+  `id` an (201). Die übrigen Felder prüft `ensure` immer. Eine neue `id` mit
+  vergebenem Namen ist `name_taken`; die Meldung nennt die `id` des
+  vorhandenen Projekts und das `PATCH` zum Umschlüsseln.
 - **Ändern:** Umbenennen berührt die Verbindung nicht. Port oder Baudrate
   gehen an `Monitor.configure`: speichern, dann den Link neu konfigurieren
   (er öffnet neu, neue `connect`-Sitzung).
+- **Umschlüsseln:** `update` mit einer neuen `id` (`_rekey`, unter der Sperre
+  des Managers; eine `id` eines anderen Projekts ist `id_taken`): Der alte
+  `Monitor` wird geschlossen, `Store.rekey_project` stellt Projekt, Zeilen und
+  Sitzungen in einer Transaktion um ([[arch_history#Projekte]]; `name`,
+  `port` und `baud` des Aufrufs gelten in derselben Transaktion), ein neuer
+  `Monitor` übernimmt an derselben Stelle der Reihenfolge und beginnt — läuft
+  der Daemon — mit der `system`-Zeile „Projekt-ID geändert (war …)“ eine neue
+  `connect`-Sitzung. Scheitert die Transaktion, baut der Manager den Monitor
+  unter der alten `id` neu auf. Danach geht an die Abonnenten der alten `id`
+  das Ereignis `project_deleted` mit `{"moved_to": <neue id>}`.
 - **Löschen:** `Monitor.close()` stoppt den Link und markiert den Monitor als
   geschlossen — danach schreibt er keine Zeilen mehr, und jede Operation
   darauf endet mit `not_found`. Dann entfernt der Manager das Projekt und löscht
@@ -61,8 +80,9 @@ nur dessen Methoden auf (`/api/projects*`).
   und liefert Anzahlen und Projekt-Objekt.
 - **Ereignisse:** Der Manager hängt sich als Listener an jeden Monitor und
   veröffentlicht `(project_id, kind, payload)` mit `kind` `line`, `status`,
-  `cleared` oder `project_deleted`; Listener werden im auslösenden Thread
-  aufgerufen und dürfen nicht blockieren.
+  `cleared` oder `project_deleted` (beim Umschlüsseln mit `moved_to` im
+  Payload); Listener werden im auslösenden Thread aufgerufen und dürfen nicht
+  blockieren.
 - **Port-Nutzer:** `port_users()` liefert die geöffneten Ports (ohne
   Beachtung der Schreibweise) mit dem Namen des Projekts; `GET /api/ports`
   setzt daraus `in_use`/`used_by`.
@@ -75,7 +95,7 @@ Alle Fehler gehen durch Handler, die das Fehlerformat aus
 | Quelle | Antwort |
 |---|---|
 | `ApiError` (eigene Prüfungen: Regex, Level, Quelle, Zeitpunkt, Ganzzahl, Sitzung, fehlendes `project`) | Status und Code aus dem Fehler |
-| `ProjectError` (Projektverwaltung) | 400 `invalid_param`, 404 `not_found`, 409 `name_taken` und `port_in_use` |
+| `ProjectError` (Projektverwaltung) | 400 `invalid_param`, 404 `not_found`, 409 `name_taken`, `id_taken` und `port_in_use` |
 | `LinkError` | 409 für `port_not_connected` und `no_port_configured`, 404 für `not_found` (Projekt wurde gelöscht), sonst 500 `internal` |
 | `RequestValidationError` (FastAPI/Pydantic) | 400 `invalid_param` mit zusammengesetzter Meldung |
 | Starlette-`HTTPException` | 404 `not_found`; ab 500 `internal`; jeder andere Status (z. B. 405) bleibt erhalten, Code `invalid_param` |
@@ -126,8 +146,8 @@ je Zeile gilt: erst
 `fail`/`fail_on_error` prüfen, dann `pattern`. Nach Match, Fail oder
 Timeout liefert der Server `lines` ungefiltert vom Startpunkt bis zur
 auslösenden Zeile (höchstens die neuesten 10000). Wird das Projekt
-während des Wartens gelöscht, endet der Aufruf wie beim Beenden des Daemons
-mit `timeout`. Bricht ein Client das Warten ab, läuft es serverseitig bis zum
+während des Wartens gelöscht oder umgeschlüsselt, endet der Aufruf wie beim
+Beenden des Daemons mit `timeout`. Bricht ein Client das Warten ab, läuft es serverseitig bis zum
 eigenen Timeout weiter (s. [[todo]]).
 
 ### WebSocket `/api/stream`
@@ -141,7 +161,8 @@ eigenen Timeout weiter (s. [[todo]]).
 3. Je Ereignis aus der Warteschlange sendet er zuerst die Zeilen bis zu dessen
    Grenze ([[#Hub und Wartende]]), dann die Nachricht: `status`, `cleared`
    (der Cursor bleibt — die `id`s steigen global weiter) oder
-   `project_deleted` mit anschließendem Close 1000. Wurde das Projekt
+   `project_deleted` mit anschließendem Close 1000; der Payload des Ereignisses
+   (beim Umschlüsseln `moved_to`) wird in die Nachricht übernommen. Wurde das Projekt
    zwischen Auflösen und Abonnieren gelöscht, legt der Server
    `project_deleted` selbst ab.
 4. Eine zweite Aufgabe liest `ws.receive()`, um Trennungen zu erkennen;
@@ -185,7 +206,10 @@ nachdem uvicorn zurückgekehrt ist. Der Prozess endet dann mit Exit 0.
 - `Client(base_url, connect_timeout)` mit `get`/`post`/`patch`/`delete`, die
   den JSON-Body dekodiert zurückgeben; `get` und `post` nehmen Query-Parameter
   (z. B. `project`). `project_path(ref, suffix)` baut `/api/projects/{p}` mit
-  URL-kodierter Projektangabe. Die Adresse kommt aus `DBGMON_URL`
+  URL-kodierter Projektangabe. `request_status` liefert wie `request`
+  die Antwort, aber zusammen mit dem HTTP-Status `(status, body)` — so
+  unterscheidet `init` ein neu angelegtes Projekt (201) von einem vorhandenen
+  (200). Die Adresse kommt aus `DBGMON_URL`
   (Standard `http://127.0.0.1:3333`); `off` schaltet den Client ab.
 - **Getrennte Timeouts:** Das Verbinden hat ein eigenes Timeout (Standard
   5 s, beim Flash-Hook 0,5 s), das Lesen ein anderes (Standard 30 s). Dafür
@@ -214,18 +238,39 @@ Befehl ein dünner Client.
   `serve`/`flash`); die Unterbefehle überschreiben den Wert des Hauptparsers
   nicht, deshalb funktioniert die Option vor wie nach dem Befehl.
 - **Projektangabe:** `-p/--project` steht am Hauptparser und an jedem
-  projektbezogenen Unterbefehl (gleiche Technik wie `--json`); die Vorgabe
-  kommt aus `DBGMON_PROJECT`. Der Handler verlangt das Projekt über
-  `_require_project`: Fehlt es, endet der Befehl mit Exit 4 (`UsageError`) und
-  einer Meldung, die `-p` und `DBGMON_PROJECT` nennt und die Projekte des
-  Daemons tabellarisch auflistet (ist der Daemon nicht erreichbar, nur die
-  Meldung). Das Projekt geht als Query-Parameter `project` an die API.
-  `status` und `release`/`flash` (mit `--port`) brauchen es nicht zwingend.
+  projektbezogenen Unterbefehl (gleiche Technik wie `--json`). `_given_project`
+  wertet der Reihe nach `-p`, `DBGMON_PROJECT` und die `id` der Projekt-Datei
+  aus; die Datei sucht `find_project_file` ab dem aktuellen Verzeichnis
+  aufwärts und liest sie erst, wenn die ersten beiden Quellen nichts liefern.
+  Eine kaputte Datei ist ein `UsageError` (Exit 4, mit Pfad). Stammt das
+  Projekt aus der Datei, merkt `args.project_file` sie; antwortet der Daemon
+  dann mit 404 `not_found` auf diese `id`, hängt `_file_hint` (in `main` und
+  beim Flash-Hook) den Hinweis auf `dbgmon init` an die Meldung. Der Handler
+  verlangt das Projekt über `_require_project`: Fehlt es, endet der Befehl mit
+  Exit 4 (`UsageError`) und einer Meldung, die `-p`, `DBGMON_PROJECT` und
+  `dbgmon init` nennt und die Projekte des Daemons tabellarisch auflistet (ist
+  der Daemon nicht erreichbar, nur die Meldung). Das Projekt geht als
+  Query-Parameter `project` an die API. `status` und `release`/`flash` (mit
+  `--port`) brauchen es nicht zwingend.
 - **Projektbefehle:** `projects` listet, `project add`/`set`/`rm` rufen
   `POST`/`PATCH`/`DELETE /api/projects`; `project set` ohne Feld ist ein
-  `UsageError`. `project rm` und `clear` lesen das Projekt zuerst (`GET`),
+  `UsageError`. `--id` ist ein Argumenttyp (`_uuid_arg`), der die kanonische
+  UUID lokal prüft. `project add` und `init` rufen `POST` über `_post_project`
+  (`request_status`); bei `name_taken` mit vorgegebener `id` ersetzt es die
+  Meldung durch den Befehl `dbgmon project set NAME --id UUID`. `add` meldet
+  ein vorhandenes Projekt (200) auf stderr und endet mit Exit 0. `project rm` und `clear` lesen das Projekt zuerst (`GET`),
   fragen auf stderr nach (`_confirm`; ohne Terminal und ohne `--yes` keine
   Bestätigung, Exit 4) und rufen dann mit der Projekt-`id` auf.
+- **`init`:** `init_project_file` sucht die Projekt-Datei wie die
+  Projektangabe (`-p` und `DBGMON_PROJECT` gelten hier nicht). Gefunden: Name
+  und `id` stammen aus der Datei, ein abweichendes `NAME` ist ein
+  `UsageError` — die Datei wird nie überschrieben. Nicht gefunden:
+  `write_project_file` legt sie im aktuellen Verzeichnis mit einer neuen
+  UUID (Version 4) an; `NAME` oder der Verzeichnisname gehen zuerst durch
+  `validate_name` des `ProjectManager`. Dann folgt `POST /api/projects` mit
+  der `id`; gab es das Projekt schon und sind `--port`/`--baud` gegeben,
+  `PATCH` mit genau diesen Werten. Die Datei entsteht vor der Anfrage; ist
+  der Daemon nicht erreichbar, bleibt sie bestehen (Exit 3).
 - **Ausgabe:** Die Klasse `Output` schreibt Text oder JSON-Zeilen
   ([[spec_cli#Textformat]]). Farbe nur an einem Terminal ohne `NO_COLOR`;
   unter Windows wird dafür der VT-Modus der Konsole eingeschaltet. Die
@@ -238,9 +283,9 @@ Befehl ein dünner Client.
   `cleared` gibt einen Hinweis auf stderr aus und der Strom läuft weiter;
   `project_deleted` ist ein `ApiError` („Projekt wurde gelöscht“, Exit 4).
 - **`wait`:** Der HTTP-Lese-Timeout ist `--timeout` plus 15 s Reserve.
-- **`flash`:** Ablauf nach dem Flash-Hook ([[spec_rest#Flash-Hook (Vertrag für Flash-Werkzeuge)]]):
+- **`flash`:** Ablauf nach dem Flash-Hook ([[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]]):
   Der Flash-Port ist `--port`, sonst der per `GET` gelesene Port des Projekts
-  aus `-p`/`DBGMON_PROJECT`. `release` mit 0,5 s Verbindungs- und 15 s
+  aus der Projektangabe (`-p`, `DBGMON_PROJECT`, Projekt-Datei). `release` mit 0,5 s Verbindungs- und 15 s
   Lese-Timeout — mit `--port` nur mit Port, mit `-p` mit Projekt und Port;
   Fehler heißen „kein Monitor“ und werden nur gemeldet. Hat der Daemon
   freigegeben (Antwort mit Projekt-`id`), folgt Marker `flash start`; BEFEHL

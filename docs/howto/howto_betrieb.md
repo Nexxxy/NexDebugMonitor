@@ -12,8 +12,11 @@ ausführbar — das WARUM steht in [[decisions]], den Aufbau beschreibt
 
 ## Voraussetzungen
 
-- Git Bash im Projekt-Root (`d:\projekte\arduino\debugMonitor`) — dort
-  liegen `run.sh` und `kill.sh`.
+- Eine Shell im Projekt-Root (`d:\projekte\arduino\debugMonitor`). Dort
+  liegen die Skript-Paare `run.sh`/`kill.sh` (Git Bash) und
+  `run.bat`/`kill.bat` (cmd, PowerShell oder Doppelklick im Explorer, ohne
+  Git Bash; braucht nur Windows PowerShell 5.1). Beide Paare tun dasselbe;
+  die Beispiele unten zeigen beide.
 - `uv` im `PATH`.
 - Für ein echtes Board: der COM-Port, z. B. `COM3`, und das Board per USB
   verbunden.
@@ -27,11 +30,35 @@ ausführbar — das WARUM steht in [[decisions]], den Aufbau beschreibt
 DBGMON_PROJECT=wetter ./run.sh COM5   # Port COM5 für das Projekt „wetter“
 ```
 
-`run.sh` startet den Daemon vom Terminal gelöst (eigene versteckte Konsole;
-er läuft nach dem Schließen des Git-Bash-Fensters weiter), wartet bis zu
-15 s auf `GET /api/status`, gibt den Zustand **je Projekt** aus (Zustand,
-Port, Baudrate, letzter Fehler) und öffnet die Web-UI im Browser:
-<http://127.0.0.1:3333/>.
+Ohne Git Bash (cmd oder PowerShell, aus jedem Arbeitsverzeichnis; in
+PowerShell mit `.\` davor):
+
+```bat
+run.bat COM3             # wie ./run.sh COM3
+run.bat COM3 921600
+run.bat
+
+rem cmd: Umgebungsvariable für die laufende Sitzung setzen
+set DBGMON_PROJECT=wetter
+run.bat COM5
+```
+
+```powershell
+$env:DBGMON_PROJECT = 'wetter'
+.\run.bat COM5
+```
+
+`run.sh` und `run.bat` starten den Daemon vom Terminal gelöst (eigene
+versteckte Konsole; er läuft nach dem Schließen des Git-Bash- bzw.
+Konsolenfensters weiter), warten bis zu 15 s auf `GET /api/status`, geben den
+Zustand **je Projekt** aus (Zustand, Port, Baudrate, letzter Fehler) und
+öffnen die Web-UI im Browser: <http://127.0.0.1:3333/>. Meldungen,
+Logdateien und Exit-Codes sind bei beiden gleich.
+
+`run.bat` und `kill.bat` lassen sich auch per Doppelklick im Explorer
+starten (ohne Argumente, also mit der gespeicherten Konfiguration). Das
+Fenster wartet am Ende auf einen Tastendruck, damit du die Ausgabe lesen
+kannst; aus einer Konsole aufgerufen, kehren die Skripte sofort zurück.
 
 COM-Port und Baudrate gelten für das Projekt aus `DBGMON_PROJECT`, sonst für
 das Projekt `default`; es wird angelegt, falls es fehlt. Ohne Argumente
@@ -44,20 +71,24 @@ der Daemon `default` an.
 
 | Variable | Wirkung |
 |---|---|
-| `DBGMON_HTTP_PORT` | HTTP-Port des Daemons (Standard `3333`); gilt auch für `kill.sh` |
+| `DBGMON_HTTP_PORT` | HTTP-Port des Daemons (Standard `3333`); gilt auch für `kill.sh`/`kill.bat` |
 | `DBGMON_DB` | Pfad der History-Datenbank (sonst `%LOCALAPPDATA%\dbgmon\history.db`) |
-| `DBGMON_PROJECT` | für `run.sh`: Projekt, für das COM-Port und Baudrate gelten (Standard `default`); für die CLI: Vorgabe von `-p` |
+| `DBGMON_PROJECT` | für `run.sh`/`run.bat`: Projekt, für das COM-Port und Baudrate gelten (Standard `default`); für die CLI: Vorgabe von `-p` |
 | `DBGMON_NO_BROWSER` | `1`: Browser nicht öffnen |
+
+Setzen: in Git Bash `DBGMON_DB=… ./run.sh` bzw. `export …`, in cmd
+`set DBGMON_DB=…`, in PowerShell `$env:DBGMON_DB = '…'`. Ein relativer
+`DBGMON_DB` gilt bei `run.bat` relativ zur Projektwurzel.
 
 Läuft der Daemon auf einem anderen HTTP-Port, setze für die CLI
 `DBGMON_URL=http://127.0.0.1:<port>`.
 
 ### Läuft der Daemon schon
 
-`run.sh` startet dann **nichts neu**. Gibst du einen Port und/oder eine
-Baudrate an, setzt es sie per `PATCH /api/projects/<projekt>` auf dem
+`run.sh`/`run.bat` starten dann **nichts neu**. Gibst du einen Port und/oder
+eine Baudrate an, setzen sie diese per `PATCH /api/projects/<projekt>` auf dem
 laufenden Daemon — das Projekt öffnet den Port neu und beginnt eine neue
-Sitzung. Gibt es das Projekt noch nicht (`404`), legt `run.sh` es per
+Sitzung. Gibt es das Projekt noch nicht (`404`), legen sie es per
 `POST /api/projects` an. Eine Baudrate ohne Port ändert nur die Baudrate.
 Am Ende zeigt es den Zustand aller Projekte.
 
@@ -66,15 +97,17 @@ Am Ende zeigt es den Zustand aller Projekte.
 Der gestartete Daemon schreibt nach `data/server.log` (stdout) und
 `data/server.err.log` (stderr). Bei einem anderen HTTP-Port heißen die
 Dateien `data/server-<port>.log` und `data/server-<port>.err.log`. Startet
-der Daemon nicht, zeigt `run.sh` die letzten Zeilen beider Dateien.
+der Daemon nicht, zeigen `run.sh`/`run.bat` die letzten Zeilen beider Dateien.
 
 ## Projekte verwalten
 
 Ein Projekt ist ein Board an einem COM-Port mit eigenen Zeilen und
 Sitzungen; der Daemon betreut beliebig viele gleichzeitig. Die CLI braucht für
-projektbezogene Befehle ein Projekt: `-p NAME` (vor oder nach dem Befehl)
-oder die Umgebungsvariable `DBGMON_PROJECT`. Fehlt beides, nennt der Befehl
-beides und listet die vorhandenen Projekte.
+projektbezogene Befehle ein Projekt: `-p NAME` (vor oder nach dem Befehl),
+sonst die Umgebungsvariable `DBGMON_PROJECT`, sonst die `id` aus der
+Projekt-Datei `.dbgmon.json` (ab dem aktuellen Verzeichnis aufwärts gesucht;
+sie entsteht mit `dbgmon init`, s. [[howto_esp32]]). Liefert keine Quelle ein
+Projekt, nennt der Befehl alle drei und listet die vorhandenen Projekte.
 
 ```sh
 uv run dbgmon projects                                   # alle Projekte
@@ -92,8 +125,39 @@ uv run dbgmon status -p wetterstation                    # Felder eines Projekts
 `dbgmon config` gibt es nicht mehr: Port und Baudrate setzt `project set`
 (oder die Web-UI).
 
+### Projekt-ID und mehrere Rechner
+
+Jedes Projekt hat eine `id` (UUID); der Daemon erzeugt sie beim Anlegen. Soll
+dasselbe Firmware-Projekt auf mehreren PCs (je eigener Daemon) unter
+derselben `id` laufen, gibst du sie vor oder stellst ein vorhandenes Projekt
+darauf um:
+
+```sh
+uv run dbgmon project add wetter --id 6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33 --port COM5
+uv run dbgmon project set wetter --id 6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33
+```
+
+- `project add --id …` ist idempotent: Gibt es die `id` schon, bleibt das
+  Projekt unverändert (Hinweis „Projekt gibt es schon“, Exit 0). Ist der Name
+  schon an ein Projekt mit anderer `id` vergeben, endet `add` mit
+  `name_taken` und nennt den passenden `project set`-Befehl.
+- `project set … --id …` **schlüsselt um**: Projekt, Zeilen und Sitzungen
+  wechseln auf die neue `id` und bleiben vollständig erhalten. Der Daemon
+  öffnet den Port neu (neue Sitzung, eine Freigabe endet). Eine `id`, die ein
+  anderes Projekt hat, ist ein Fehler (`id_taken`). Offene `tail -f` und
+  Web-UI folgen der neuen `id`.
+- Die `id` muss eine UUID in kanonischer Form sein (8-4-4-4-12 Hex-Ziffern).
+
+Der bequeme Weg ist `dbgmon init` im Firmware-Repo: Es legt `.dbgmon.json`
+mit der `id` an, die man einchecken kann. Das Vorgehen auf einem zweiten PC
+(Projekt einrichten, gleichnamiges Projekt umschlüsseln) beschreibt
+[[howto_esp32]].
+
 In der Web-UI wählst du das Projekt im Dropdown links in der Steuerleiste; die
 Knöpfe daneben legen Projekte an, ändern sie oder löschen sie (mit Rückfrage).
+Der Dialog hat ein Feld „ID“: Beim Anlegen kannst du eine UUID vorgeben (leer:
+der Daemon erzeugt eine; gibt es die `id` schon, bleibt das Projekt
+unverändert); beim Ändern zeigt es die `id` nur an, ein Knopf kopiert sie.
 Die Wahl bleibt über ein Neuladen erhalten (`localStorage`) und steht im
 Adressfeld als `#project=<name>`; ein Link mit diesem Hash öffnet das Projekt
 direkt und hat Vorrang vor der gemerkten Wahl.
@@ -119,7 +183,9 @@ und ein laufendes `dbgmon tail -f` bekommen es mit.
 Eine History-Datenbank aus der Zeit ohne Projekte migriert der Daemon beim
 ersten Start selbst: Alles landet im Projekt `default`, mit dem bisherigen Port
 und der Baudrate. Eine Sicherungskopie von `history.db` vor dem ersten
-Start mit einer neuen Version ist trotzdem ratsam.
+Start mit einer neuen Version ist trotzdem ratsam. Soll dieses Projekt die
+`id` eines Firmware-Projekts bekommen, schlüssele es um (`dbgmon project set
+default --id <uuid> --name <name>`, [[howto_esp32]]).
 
 ## Daemon stoppen
 
@@ -130,15 +196,19 @@ uv run dbgmon shutdown
 ```
 
 Oder in der Web-UI den Knopf „Daemon beenden“ (mit Rückfrage). Neustart:
-`./run.sh`.
+`./run.sh` bzw. `run.bat`.
 
-Reagiert der Daemon nicht, bleibt `kill.sh`:
+Reagiert der Daemon nicht, bleibt `kill.sh` bzw. `kill.bat`:
 
 ```sh
 ./kill.sh
 ```
 
-`kill.sh` findet den Prozess, der auf `127.0.0.1:<port>` lauscht, geht die
+```bat
+kill.bat
+```
+
+`kill.sh`/`kill.bat` finden den Prozess, der auf `127.0.0.1:<port>` lauscht, geht die
 Prozesskette (`python` → `dbgmon.exe` → `uv.exe`) hoch und beendet sie samt
 Kindern. Läuft kein Daemon, meldet es das und endet mit Exit 0. Lauscht auf
 dem Port ein fremdes Programm, beendet es nichts und endet mit Exit 1.
@@ -165,8 +235,8 @@ Zum Ausprobieren nie Port 3333 und nie die echte History verwenden, wenn dort
 ein Daemon läuft: setze `DBGMON_HTTP_PORT` und `DBGMON_DB` auf eigene Werte;
 die CLI erreicht diesen Daemon dann über `DBGMON_URL`.
 
-1. Starte den Daemon: `./run.sh loop://` — das Projekt `default` bekommt den
-   virtuellen Port.
+1. Starte den Daemon: `./run.sh loop://` bzw. `run.bat loop://` — das Projekt
+   `default` bekommt den virtuellen Port.
 2. Sende Text: `uv run dbgmon -p default send "hallo"`
 3. Lies mit: `uv run dbgmon -p default tail -n 5` — es erscheinen die
    `host`-Zeile („hallo“, vom PC gesendet) und eine `device`-Zeile mit demselben
@@ -181,9 +251,17 @@ Board-Zeit; das Zeilenformat steht in [[spec_protokoll]].
 
 ## Wenn etwas schiefgeht
 
-- **`run.sh` meldet „Daemon antwortet nach 15 s nicht“:** Schau in
+- **`run.sh`/`run.bat` meldet „Daemon antwortet nach 15 s nicht“:** Schau in
   `data/server.err.log`; häufig belegt ein anderes Programm den HTTP-Port
   (`DBGMON_HTTP_PORT` ändern).
+- **Start bricht mit „Das Element wurde bereits hinzugefügt … LANG … lang“
+  ab:** Git Bash kann Umgebungsvariablen liefern, die sich nur in der
+  Schreibweise unterscheiden (z. B. `LANG` und `lang`); Windows PowerShell 5.1
+  verträgt das beim Start des Daemons nicht. `run.sh` und `run.bat` entfernen
+  solche Doppel selbst (es bleibt die großgeschriebene Variable), der Fehler
+  tritt also nur auf, wenn du den Daemon auf anderem Weg aus einer solchen
+  Umgebung startest — dann die Doppel zuvor entfernen oder `run.sh`/`run.bat`
+  nutzen ([[decisions]]).
 - **Zustand bleibt `connecting` mit „Zugriff verweigert“:** Ein anderes
   Programm (Arduino-IDE, Flash-Werkzeug, Terminal) hält den COM-Port. Beende
   es oder gib den Port frei — der Daemon versucht es jede Sekunde neu.
@@ -192,8 +270,13 @@ Board-Zeit; das Zeilenformat steht in [[spec_protokoll]].
 - **`port_in_use` beim Anlegen oder Ändern eines Projekts:** Ein anderes
   Projekt hat denselben COM-Port konfiguriert (`dbgmon projects` zeigt es);
   ein Port gehört höchstens einem Projekt. `loop://`-Ports sind ausgenommen.
-- **Der CLI-Befehl meldet „kein Projekt angegeben“:** Gib `-p NAME` an oder
-  setze `DBGMON_PROJECT`; die Meldung listet die vorhandenen Projekte.
-- **`kill.sh` beendet nichts („kein dbgmon-Daemon“):** Prüfe mit
+- **Der CLI-Befehl meldet „kein Projekt angegeben“:** Gib `-p NAME` an,
+  setze `DBGMON_PROJECT` oder arbeite in einem Verzeichnis mit
+  `.dbgmon.json` (anlegen: `dbgmon init`, [[howto_esp32]]); die Meldung
+  listet die vorhandenen Projekte.
+- **`name_taken` oder `id_taken` bei `project add --id`/`project set --id`:**
+  Der Name gehört einem Projekt mit anderer `id` (dann `project set NAME --id
+  UUID`), bzw. die `id` hat schon ein anderes Projekt.
+- **`kill.sh`/`kill.bat` beendet nichts („kein dbgmon-Daemon“):** Prüfe mit
   `netstat -ano`, welches Programm auf dem Port lauscht, und beende es
   selbst, wenn es ein Altprozess ist.

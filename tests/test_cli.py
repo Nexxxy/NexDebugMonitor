@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import threading
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +19,7 @@ import pytest
 import uvicorn
 
 from conftest import FakeFactory, wait_until
-from dbgmon import cli
+from dbgmon import cli, projectfile
 from dbgmon import server as server_mod
 from dbgmon.projects import ProjectManager
 from dbgmon.server import create_app
@@ -34,10 +35,15 @@ def _free_port() -> int:
 
 
 @pytest.fixture(autouse=True)
-def _no_project_env(monkeypatch) -> None:
-    """Ein DBGMON_PROJECT/DBGMON_URL der Nutzer-Umgebung darf die Tests nicht beeinflussen."""
+def _no_project_env(monkeypatch, tmp_path) -> None:
+    """DBGMON_PROJECT/DBGMON_URL der Nutzer-Umgebung und eine .dbgmon.json im Arbeits-
+    verzeichnis dürfen die Tests nicht beeinflussen: Jeder Test läuft in einem leeren
+    Verzeichnis unter ``tmp_path``."""
     monkeypatch.delenv("DBGMON_PROJECT", raising=False)
     monkeypatch.delenv("DBGMON_URL", raising=False)
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
 
 
 @pytest.fixture
@@ -159,6 +165,10 @@ def test_command_required_exits_4(capsys) -> None:
         ["project", "add"],
         ["project", "add", "x", "--baud", "0"],
         ["project", "set", "x", "--baud", "-1"],
+        ["project", "add", "x", "--id", "kaputt"],
+        ["project", "set", "x", "--id", "6f1c0a528d3e4b7a9c215e0d4f7a1b33"],
+        ["init", "--baud", "0"],
+        ["init", "a", "b"],
         ["project", "rm"],
         ["release", "--timeout", "0"],
         ["flash", "--timeout", "4000", "--", "x"],
@@ -496,6 +506,266 @@ def test_project_rm_prompt(capsys, daemon, monkeypatch) -> None:
     rc, out, _ = _run(capsys, "project", "rm", "b")
     assert rc == 0 and "gelöscht" in out
     assert not daemon.manager.exists(daemon.b)
+
+
+ID_X = "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33"
+
+
+def test_project_add_with_id(capsys, daemon) -> None:
+    rc, out, err = _run(capsys, "project", "add", "fw", "--id", ID_X.upper(), "--port", "COM9", "--json")
+    assert rc == 0 and err == ""
+    st = _json_lines(out)[0]
+    assert (st["id"], st["name"], st["port"]) == (ID_X, "fw", "COM9")
+    rc, out, err = _run(capsys, "project", "add", "anders", "--id", ID_X, "--port", "COM8")
+    assert rc == 0
+    assert "Projekt gibt es schon" in err and ID_X in err
+    assert f"fw ({ID_X})" in out and "COM9" in out  # unverändert
+    assert daemon.manager.get(ID_X).port == "COM9"
+
+
+def test_project_add_with_new_id_name_taken(capsys, daemon) -> None:
+    rc, _, err = _run(capsys, "project", "add", "a", "--id", ID_X)
+    assert rc == cli.EXIT_ERROR and "name_taken" in err
+    assert f"dbgmon project set a --id {ID_X}" in err
+
+
+def test_project_set_id(capsys, daemon) -> None:
+    _inject(daemon, b"vorher\r\n", "vorher")
+    rc, out, _ = _run(capsys, "project", "set", "a", "--id", ID_X, "--json")
+    assert rc == 0 and _json_lines(out)[0]["id"] == ID_X
+    rc, out, _ = _run(capsys, "-p", ID_X, "lines", "--json", "--source", "device")
+    assert "vorher" in [x["text"] for x in _json_lines(out)]
+    rc, _, err = _run(capsys, "-p", daemon.a, "lines")
+    assert rc == cli.EXIT_ERROR and "not_found" in err
+    rc, _, err = _run(capsys, "project", "set", "b", "--id", ID_X)
+    assert rc == cli.EXIT_ERROR and "id_taken" in err
+
+
+# ---------------------------------------------------------------- Projekt-Datei .dbgmon.json
+
+
+def _write_file(directory: Path, project_id: str, name: str = "fw") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    return projectfile.write_project_file(directory / projectfile.PROJECT_FILE, project_id, name).path
+
+
+def test_project_file_write_format(tmp_path) -> None:
+    path = _write_file(tmp_path, ID_X.upper(), "Wetter ä")
+    raw = path.read_bytes()
+    assert raw.endswith(b"}\n") and b"\r\n" not in raw  # LF, Zeilenende am Schluss
+    assert raw.decode("utf-8") == f'{{\n  "id": "{ID_X}",\n  "name": "Wetter ä"\n}}\n'
+    pf = projectfile.read_project_file(path)
+    assert (pf.id, pf.name, pf.path) == (ID_X, "Wetter ä", path)
+
+
+def test_project_file_found_upwards(tmp_path) -> None:
+    top = _write_file(tmp_path / "repo", ID_X)
+    deep = tmp_path / "repo" / "src" / "lib"
+    deep.mkdir(parents=True)
+    assert projectfile.find_project_file(deep) == top
+    nearer = _write_file(tmp_path / "repo" / "src", "0b5e7a9c-1d2f-4a6b-8c3d-9e0f1a2b3c4d")
+    assert projectfile.find_project_file(deep) == nearer  # die erste gefundene gilt
+    assert projectfile.find_project_file(tmp_path) is None
+    (tmp_path / "leer" / projectfile.PROJECT_FILE).mkdir(parents=True)  # Verzeichnis zählt nicht
+    assert projectfile.find_project_file(tmp_path / "leer") is None
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{kaputt",
+        "[]",
+        '{"name": "fw"}',
+        '{"id": "keine-uuid", "name": "fw"}',
+        f'{{"id": "{ID_X}"}}',
+        f'{{"id": "{ID_X}", "name": "  "}}',
+        f'{{"id": "{ID_X}", "name": 5}}',
+    ],
+)
+def test_project_file_invalid(tmp_path, content) -> None:
+    path = tmp_path / projectfile.PROJECT_FILE
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(projectfile.ProjectFileError) as exc:
+        projectfile.read_project_file(path)
+    assert exc.value.path == path and str(path) in str(exc.value)
+
+
+def test_project_from_file_resolution_order(capsys, daemon, monkeypatch) -> None:
+    """-p > DBGMON_PROJECT > .dbgmon.json (gesucht ab dem aktuellen Verzeichnis aufwärts)."""
+    repo = Path.cwd() / "firmware"
+    _write_file(repo, daemon.b, "b")
+    deep = repo / "src" / "app"
+    deep.mkdir(parents=True)
+    monkeypatch.chdir(deep)
+
+    monkeypatch.delenv("DBGMON_PROJECT")
+    assert _run(capsys, "mark", "aus Datei")[0] == 0
+    monkeypatch.setenv("DBGMON_PROJECT", "a")
+    assert _run(capsys, "mark", "aus Umgebung")[0] == 0
+    monkeypatch.setenv("DBGMON_PROJECT", "b")
+    assert _run(capsys, "-p", "a", "mark", "aus Option")[0] == 0
+    assert _host_texts(daemon, "b") == ["aus Datei"]
+    assert _host_texts(daemon) == ["aus Umgebung", "aus Option"]
+
+    monkeypatch.delenv("DBGMON_PROJECT")
+    rc, out, _ = _run(capsys, "status", "--json")
+    assert rc == 0 and _json_lines(out)[0]["id"] == daemon.b  # status zeigt das Projekt der Datei
+
+
+def test_broken_project_file_exits_4(capsys, daemon, monkeypatch) -> None:
+    path = Path.cwd() / projectfile.PROJECT_FILE
+    path.write_text('{"id": "kaputt", "name": "fw"}', encoding="utf-8")
+    monkeypatch.delenv("DBGMON_PROJECT")
+    rc, out, err = _run(capsys, "lines")
+    assert rc == cli.EXIT_ERROR and out == ""
+    assert str(path) in err and "ungültig" in err
+    # mit -p oder DBGMON_PROJECT wird die Datei gar nicht gelesen
+    assert _run(capsys, "-p", "a", "lines")[0] == 0
+    monkeypatch.setenv("DBGMON_PROJECT", "a")
+    assert _run(capsys, "lines")[0] == 0
+    # flash ohne --port: Exit 4, BEFEHL läuft nicht
+    monkeypatch.delenv("DBGMON_PROJECT")
+    rc, _, err = _run(capsys, "flash", "--", sys.executable, "-c", "import sys; sys.exit(9)")
+    assert rc == cli.EXIT_ERROR and str(path) in err
+
+
+def test_project_file_unknown_id_hints_init(capsys, daemon, monkeypatch) -> None:
+    path = _write_file(Path.cwd(), ID_X)
+    monkeypatch.delenv("DBGMON_PROJECT")
+    rc, _, err = _run(capsys, "lines")
+    assert rc == cli.EXIT_ERROR and "not_found" in err
+    assert "dbgmon init" in err and str(path) in err
+    # andere not_found-Fehler (z. B. Sitzung) bekommen keinen init-Hinweis
+    rc, _, err = _run(capsys, "-p", "a", "session", "99")
+    assert rc == cli.EXIT_ERROR and "dbgmon init" not in err
+
+
+def test_missing_project_mentions_init(capsys, no_daemon) -> None:
+    rc, _, err = _run(capsys, "lines")
+    assert rc == cli.EXIT_ERROR and "dbgmon init" in err and ".dbgmon.json" in err
+
+
+def test_flash_uses_project_file(capsys, daemon, monkeypatch) -> None:
+    _write_file(Path.cwd(), daemon.b, "b")
+    monkeypatch.delenv("DBGMON_PROJECT")
+    rc, _, _ = _run(capsys, "flash", "--", sys.executable, "-c", _CHILD, "b")
+    assert rc == 3  # Port von b war während des Laufs freigegeben
+    assert _host_texts(daemon, "b") == ["flash start", "flash end rc=3"]
+
+
+# ---------------------------------------------------------------- init
+
+
+def _fw_dir(monkeypatch, name: str = "wetterstation") -> Path:
+    d = Path.cwd() / name
+    d.mkdir()
+    monkeypatch.chdir(d)
+    return d
+
+
+def test_init_new_file_and_project(capsys, daemon, monkeypatch) -> None:
+    d = _fw_dir(monkeypatch)
+    monkeypatch.delenv("DBGMON_PROJECT")
+    rc, out, err = _run(capsys, "init", "--port", "COM8", "--baud", "9600")
+    assert rc == 0, err
+    pf = projectfile.read_project_file(d / projectfile.PROJECT_FILE)
+    assert pf.name == "wetterstation" and uuid.UUID(pf.id).version == 4
+    assert "neu angelegt" in out and "Projekt angelegt" in out and f"wetterstation ({pf.id})" in out
+    mon = daemon.manager.get(pf.id)
+    assert mon.name == "wetterstation" and mon.port == "COM8" and mon.status()["baud"] == 9600
+    assert "port" not in json.loads((d / projectfile.PROJECT_FILE).read_text(encoding="utf-8"))
+    # danach wählt die Datei das Projekt
+    assert _run(capsys, "mark", "hallo")[0] == 0
+    assert _host_texts(daemon, "wetterstation") == ["hallo"]
+
+
+def test_init_existing_file_twice(capsys, daemon, monkeypatch) -> None:
+    d = _fw_dir(monkeypatch)
+    rc, out, _ = _run(capsys, "init", "Wetter", "--json")
+    assert rc == 0
+    first = _json_lines(out)[0]
+    assert first["file_created"] is True and first["project_created"] is True
+    assert first["file"] == str(d / projectfile.PROJECT_FILE) and first["project"]["name"] == "Wetter"
+    content = (d / projectfile.PROJECT_FILE).read_bytes()
+
+    sub = d / "src"
+    sub.mkdir()
+    monkeypatch.chdir(sub)  # die Datei wird aufwärts gefunden, nicht neu angelegt
+    rc, out, _ = _run(capsys, "init", "--json")
+    assert rc == 0
+    second = _json_lines(out)[0]
+    assert second["file_created"] is False and second["project_created"] is False
+    assert second["project"]["id"] == first["project"]["id"]
+    assert not (sub / projectfile.PROJECT_FILE).exists()
+    assert (d / projectfile.PROJECT_FILE).read_bytes() == content
+    rc, out, _ = _run(capsys, "init", "wetter")  # gleicher Name, andere Schreibweise: ok
+    assert rc == 0 and "vorhanden" in out and "Projekt gab es schon" in out
+    assert [m.name for m in daemon.manager.monitors].count("Wetter") == 1
+
+
+def test_init_name_differs_from_file(capsys, daemon, monkeypatch) -> None:
+    d = _fw_dir(monkeypatch)
+    path = _write_file(d, ID_X, "fw")
+    rc, out, err = _run(capsys, "init", "anders")
+    assert rc == cli.EXIT_ERROR and out == ""
+    assert "anders" in err and "fw" in err and str(path) in err
+    assert not daemon.manager.exists(ID_X)  # nichts beim Daemon angelegt
+    assert projectfile.read_project_file(path).name == "fw"
+
+
+def test_init_port_on_existing_project(capsys, daemon, monkeypatch) -> None:
+    d = _fw_dir(monkeypatch)
+    _write_file(d, ID_X, "fw")
+    daemon.manager.create("fw", None, None, ID_X)  # auf diesem Rechner schon angelegt, ohne Port
+    rc, out, _ = _run(capsys, "init", "--port", "COM8", "--json")
+    assert rc == 0
+    resp = _json_lines(out)[0]
+    assert resp["project_created"] is False and resp["project"]["port"] == "COM8"
+    wait_until(lambda: _state(daemon.manager, "fw") == "connected")
+    assert daemon.factory.port("COM8").baudrate == 115200
+
+
+def test_init_existing_project_with_other_name_hints(capsys, daemon, monkeypatch) -> None:
+    d = _fw_dir(monkeypatch)
+    _write_file(d, daemon.b, "fw")
+    rc, out, err = _run(capsys, "init")
+    assert rc == 0 and "Projekt gab es schon" in out
+    assert "heißt im Daemon b" in err
+
+
+def test_init_name_taken(capsys, daemon, monkeypatch) -> None:
+    d = _fw_dir(monkeypatch, "a")  # Verzeichnisname = Name eines Projekts mit anderer id
+    rc, _, err = _run(capsys, "init")
+    assert rc == cli.EXIT_ERROR and "name_taken" in err
+    pf = projectfile.read_project_file(d / projectfile.PROJECT_FILE)
+    assert f"dbgmon project set a --id {pf.id}" in err
+    # der Vorschlag funktioniert: danach findet init das Projekt
+    assert _run(capsys, "project", "set", "a", "--id", pf.id)[0] == 0
+    rc, out, _ = _run(capsys, "init", "--json")
+    assert rc == 0 and _json_lines(out)[0]["project"]["id"] == pf.id
+
+
+def test_init_without_daemon_writes_file(capsys, no_daemon, monkeypatch) -> None:
+    d = _fw_dir(monkeypatch)
+    rc, out, err = _run(capsys, "init")
+    assert rc == cli.EXIT_UNREACHABLE and out == ""
+    path = d / projectfile.PROJECT_FILE
+    assert path.is_file() and str(path) in err and "nicht erreichbar" in err
+    assert projectfile.read_project_file(path).name == "wetterstation"
+
+
+def test_init_invalid_default_name(capsys, no_daemon, monkeypatch) -> None:
+    d = _fw_dir(monkeypatch, "x" * 41)
+    rc, _, err = _run(capsys, "init")
+    assert rc == cli.EXIT_ERROR and "NAME angeben" in err
+    assert not (d / projectfile.PROJECT_FILE).exists()
+
+
+def test_init_broken_file(capsys, no_daemon, monkeypatch) -> None:
+    d = _fw_dir(monkeypatch)
+    (d / projectfile.PROJECT_FILE).write_text("nicht json", encoding="utf-8")
+    rc, _, err = _run(capsys, "init")
+    assert rc == cli.EXIT_ERROR and str(d / projectfile.PROJECT_FILE) in err
 
 
 # ---------------------------------------------------------------- clear

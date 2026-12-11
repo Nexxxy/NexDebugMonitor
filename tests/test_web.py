@@ -146,10 +146,12 @@ def test_index_has_clear_button(client: TestClient) -> None:
 def test_index_has_project_dialog_and_empty_state(client: TestClient) -> None:
     html = client.get("/").text
     assert '<dialog id="project-dialog"' in html and '<form id="project-form" method="dialog">' in html
-    ids = ("pd-title", "pd-name", "pd-port", "pd-port-list", "pd-baud", "pd-error", "pd-cancel", "pd-submit")
+    ids = ("pd-title", "pd-name", "pd-port", "pd-port-list", "pd-baud", "pd-id", "pd-id-copy",
+           "pd-error", "pd-cancel", "pd-submit")
     for elem_id in ids:
         assert f'id="{elem_id}"' in html, elem_id
     assert 'list="pd-port-list"' in html  # Port: Auswahl aus /api/ports plus freie Eingabe
+    assert "ID (optional, UUID)" in html
     assert 'id="no-project"' in html and 'id="btn-create-first"' in html and "Projekt anlegen" in html
 
 
@@ -195,7 +197,7 @@ def test_app_js_project_scoped_calls_use_pq(path: str) -> None:
 def test_app_js_uses_project_management_api() -> None:
     source = _app_js()
     assert "'/api/projects'" in source  # Liste (alle 3 s) und Anlegen
-    assert "api('POST', '/api/projects', body)" in source
+    assert "api('POST', '/api/projects', body, meta)" in source  # meta.status: 200 = gab es schon
     assert "api('PATCH', projectPath(" in source  # Ändern und „Übernehmen“
     assert "api('DELETE', projectPath(pid))" in source
     assert "projectPath(pid, '/clear')" in source
@@ -211,6 +213,21 @@ def test_app_js_handles_project_stream_messages() -> None:
     assert "msg.type === 'cleared'" in source and "onCleared()" in source
     assert "msg.type === 'project_deleted'" in source
     assert "err.code === 'not_found'" in source
+
+
+def test_app_js_project_id_handling() -> None:
+    source = _app_js()
+    # Anlegen: optionale id (geprüft, kleingeschrieben); 200 heißt „gab es schon“
+    assert "UUID_RE.test(idText)" in source and "body.id = idText.toLowerCase()" in source
+    assert "meta.status === 200" in source
+    # Ändern: id schreibgeschützt, kopierbar, kein Umschlüsseln über die UI
+    assert "dom.pdId.readOnly = Boolean(cur)" in source
+    assert "navigator.clipboard.writeText(id)" in source
+    code = _app_js_code()
+    assert "body.id = " in code and code.count("body.id = ") == 1  # nur im Anlege-Zweig
+    # project_deleted mit moved_to: auf dasselbe Projekt unter der neuen id wechseln
+    assert "if (msg.moved_to) projectMoved(pid, msg.moved_to)" in source
+    assert "function followMove(p)" in source and "selectProject(p.id, true)" in source
 
 
 def test_app_js_confirms_destructive_actions() -> None:
@@ -298,6 +315,30 @@ def test_ui_calls_against_daemon(two) -> None:
     with c.websocket_connect(f"/api/stream?project={a}") as ws:
         msg = ws.receive_json()
         assert msg["type"] == "error" and msg["error"]["code"] == "not_found"
+
+
+def test_ui_project_id_calls_against_daemon(two) -> None:
+    """Dialog „anlegen“ mit ID (201/200) und der WS-Ablauf beim Umschlüsseln (moved_to)."""
+    c, a, _b, _factory = two
+    pid = "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33"
+    r = c.post("/api/projects", json={"name": "fw", "id": pid})
+    assert r.status_code == 201 and r.json()["id"] == pid
+    r = c.post("/api/projects", json={"name": "fw", "id": pid})
+    assert r.status_code == 200 and r.json()["id"] == pid
+    err = c.post("/api/projects", json={"name": "x", "id": "kaputt"})
+    assert err.status_code == 400 and err.json()["error"]["code"] == "invalid_param"
+
+    # Umschlüsseln (z. B. per CLI): der Strom der alten id meldet moved_to, die Liste kennt die neue id
+    new = "0b5e7a9c-1d2f-4a6b-8c3d-9e0f1a2b3c4d"
+    with c.websocket_connect(f"/api/stream?project={a}") as ws:
+        assert ws.receive_json()["type"] == "status"
+        assert c.patch(f"/api/projects/{a}", json={"id": new}).json()["id"] == new
+        msg = ws.receive_json()
+        while msg["type"] != "project_deleted":
+            msg = ws.receive_json()
+        assert msg == {"type": "project_deleted", "moved_to": new}
+    projects = c.get("/api/projects").json()["projects"]
+    assert [p["name"] for p in projects if p["id"] == new] == ["a"]
 
 
 def test_status_without_projects(client: TestClient) -> None:

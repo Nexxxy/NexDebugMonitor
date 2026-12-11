@@ -363,9 +363,14 @@ class Store:
             row = conn.execute(f"SELECT {_PROJECT_COLS} FROM projects WHERE id = ?", (project,)).fetchone()
         return _row_to_project(row) if row else None
 
-    def create_project(self, name: str, port: str | None = None, baud: int = DEFAULT_BAUD) -> dict[str, Any]:
-        """Projekt anlegen (neue UUID); ``sqlite3.IntegrityError`` bei vergebenem Namen."""
-        project = {"id": str(uuid.uuid4()), "name": name, "port": port, "baud": baud,
+    def create_project(
+        self, name: str, port: str | None = None, baud: int = DEFAULT_BAUD, project_id: str | None = None
+    ) -> dict[str, Any]:
+        """Projekt anlegen; ``project_id`` vorgegeben (geprüft vom Aufrufer), sonst neue UUID4.
+
+        ``sqlite3.IntegrityError`` bei vergebenem Namen oder vergebener ``id``.
+        """
+        project = {"id": project_id or str(uuid.uuid4()), "name": name, "port": port, "baud": baud,
                    "created": iso(now_local())}
         with self._lock:
             self._db.execute(
@@ -387,6 +392,43 @@ class Store:
                 self._db.execute(f"UPDATE projects SET {assignments} WHERE id = ?", args)
                 self._db.commit()
         return self.get_project(project)
+
+    def rekey_project(
+        self,
+        project: str,
+        new_id: str,
+        name: str | None = None,
+        port: str | None = None,
+        baud: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Projekt samt Zeilen und Sitzungen auf ``new_id`` umstellen — eine Transaktion.
+
+        ``name``/``port``/``baud`` (sofern nicht ``None``) werden in derselben Transaktion
+        gespeichert. ``None``, wenn es das Projekt nicht gibt; ``sqlite3.IntegrityError``
+        (nichts geändert), wenn ``new_id`` oder ``name`` schon vergeben ist.
+        """
+        fields = {"id": new_id}
+        fields.update({k: v for k, v in (("name", name), ("port", port), ("baud", baud)) if v is not None})
+        assignments = ", ".join(f"{k} = ?" for k in fields)
+        db = self._db
+        with self._lock:
+            try:
+                found = db.execute(
+                    f"UPDATE projects SET {assignments} WHERE id = ?", (*fields.values(), project)
+                ).rowcount
+                if not found:
+                    db.rollback()
+                    return None
+                db.execute("UPDATE lines SET project = ? WHERE project = ?", (new_id, project))
+                db.execute("UPDATE sessions SET project = ? WHERE project = ?", (new_id, project))
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+            current = self._sessions.pop(project, None)
+            if current is not None:
+                self._sessions[new_id] = current
+        return self.get_project(new_id)
 
     def clear_project(self, project: str) -> tuple[int, int]:
         """Alle Zeilen und Sitzungen des Projekts löschen; liefert ``(zeilen, sitzungen)``."""

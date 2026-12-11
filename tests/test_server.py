@@ -325,6 +325,28 @@ def test_patch_port_and_baud(ctx) -> None:
     _assert_error(c.patch(f"/api/projects/{NAME}", json={"port": ""}), 400, "invalid_param")
 
 
+def test_project_id_create_ensure_and_rekey(ctx) -> None:
+    """POST mit id: 201/200; PATCH mit id: Zeilen und Sitzungen unter der neuen id."""
+    c = ctx.client
+    new_id = "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33"
+    other = "0b5e7a9c-1d2f-4a6b-8c3d-9e0f1a2b3c4d"
+    assert c.post("/api/projects", json={"name": "zwei", "id": other}).status_code == 201
+    assert c.post("/api/projects", json={"name": "zwei", "id": other}).status_code == 200
+    assert c.post("/api/projects", json={"name": "drei"}).status_code == 201
+
+    old_id = ctx.monitor.project_id
+    marker = c.post(q("/api/mark"), json={"text": "vorher"}).json()["line"]
+    _assert_error(c.patch(f"/api/projects/{NAME}", json={"id": other}), 409, "id_taken")
+    st = c.patch(f"/api/projects/{NAME}", json={"id": new_id}).json()
+    assert st["id"] == new_id and st["name"] == NAME
+    lines = c.get(q("/api/lines?last=10000", new_id)).json()["lines"]
+    assert marker in lines
+    assert c.get(q("/api/sessions/1", new_id)).json()["session"] == 1
+    _assert_error(c.get(q("/api/lines", old_id)), 404, "not_found")
+    _assert_error(c.post(q("/api/mark", old_id), json={"text": "x"}), 404, "not_found")
+    assert c.post(q("/api/mark"), json={"text": "per Name"}).status_code == 200
+
+
 def test_ports(ctx, monkeypatch) -> None:
     fake = [
         SimpleNamespace(device="COM3", description="CP210x", hwid="USB VID:PID=10C4:EA60"),

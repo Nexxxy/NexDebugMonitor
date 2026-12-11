@@ -47,7 +47,7 @@ Tests laufen ohne Hardware: pyserial bietet `loop://` als virtuellen Port.
 | M6 | CLI: alle Befehle und Exit-Codes aus [[spec_cli]], `--json`, `flash -- …` mit Zurückholen auch im Fehlerfall | erledigt | 2026-11-13, `51ca808` |
 | M7 | Web-UI: Live-Liste mit Level-Farben, Level-Filter, Suche, Sitzungswahl, Port-Zustand mit Freigeben/Zurückholen/Reset, Sendezeile, Auto-Scroll mit Pause; dazu die Betriebsskripte `run.sh`/`kill.sh` | erledigt | 2026-11-13, `51ca808` |
 | M8 | HowTos: Daemon starten ([[howto_betrieb]]); Baustein für die `CLAUDE.md` des ESP32-Projekts — erst `curl.exe -s http://127.0.0.1:3333/api/status` prüfen, ohne Antwort ohne Monitor weiterarbeiten, sonst Logs per curl oder `dbgmon` lesen/warten ([[howto_esp32]], Entwurf; Übernahme in die `CLAUDE.md` des ESP32-Projekts steht aus) | in Arbeit | |
-| M10 | Flash-Skript im ESP32-Projekt (`tools/esp/flash_monitor.py.tpl`) um den Flash-Hook aus [[spec_rest#Flash-Hook (Vertrag für Flash-Werkzeuge)]] erweitern — **erst nach Abschluss von M1–M8**, auf Freigabe des Nutzers | offen | |
+| M10 | Flash-Skript im ESP32-Projekt (`tools/esp/flash_monitor.py.tpl`) um den Flash-Hook aus [[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]] erweitern — **erst nach Abschluss von M1–M8**, auf Freigabe des Nutzers | offen | |
 | M9 | Lib NexLogMonitor: `setGlobalOutputDev()` schreibt als erste Zeile im `info`-Kanal `#NEXLOG BOOT reason=<esp_reset_reason>` (im Lib-Repo, vom Nutzer freigegeben); Parser erkennt die Zeile als Sitzungsbeginn `boot_marker` | offen | |
 
 Reihenfolge: M1 → M2/M3 parallel → M4 → M5 → M6/M7 parallel → M8. M9 ist

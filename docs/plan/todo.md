@@ -53,5 +53,4 @@ _(leer)_
 ## Aufräumen
 
 - `[Aufräumen]` Im Testlauf erscheint eine `StarletteDeprecationWarning` („httpx → httpx2“). Behebung braucht eine neue Abhängigkeit — vorher den Nutzer fragen. `pyproject.toml`
-- `[Aufräumen]` `spec_rest.md` liegt über der Größengrenze (rund 630 Zeilen, Richtwert 400, Warnung des Link-Checkers ab 600). Schnitt entlang der Abschnitte, z. B. Projektverwaltung und Stream auslagern (`docs/_hooks/split.py`). `docs/spec/spec_rest.md`
 - `[Aufräumen]` ruff schließt `docs/` aus (`extend-exclude`), weil `docs/_hooks/*.py` drei Befunde hat: SIM105 in `befunde.py` und `split.py`, B007 in `check_links.py`. Beheben und den Ausschluss entfernen. `pyproject.toml`, `docs/_hooks/`

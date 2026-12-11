@@ -198,6 +198,190 @@ def test_delete_project(two) -> None:
     assert c.post("/api/projects", json={"name": "c", "port": "COM3"}).status_code == 201
 
 
+# ---------------------------------------------------------------- vorgegebene id, Umschlüsseln
+
+ID_X = "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33"
+ID_Y = "0b5e7a9c-1d2f-4a6b-8c3d-9e0f1a2b3c4d"
+
+
+def test_create_with_given_id(two) -> None:
+    c = two.client
+    r = c.post("/api/projects", json={"name": "fw", "port": "COM9", "id": ID_X.upper()})
+    assert r.status_code == 201
+    st = r.json()
+    assert st["id"] == ID_X and st["name"] == "fw" and st["port"] == "COM9"  # kleingeschrieben
+    wait_until(lambda: c.get(f"/api/projects/{ID_X}").json()["state"] == "connected")
+    assert c.get(f"/api/projects/{ID_X.upper()}").json()["id"] == ID_X
+    n_lines = len(_texts(c, ID_X))
+
+    # wiederholt: 200, unverändert — name/port/baud des Requests zählen nicht
+    r = c.post("/api/projects", json={"name": "anders", "port": "COM8", "baud": 9600, "id": ID_X})
+    assert r.status_code == 200
+    again = r.json()
+    assert (again["id"], again["name"], again["port"], again["baud"]) == (ID_X, "fw", "COM9", 115200)
+    assert c.get("/api/projects/anders").status_code == 404
+    assert len(_texts(c, ID_X)) == n_lines  # keine Zeile, kein neuer Verbindungsaufbau
+    assert len(two.factory.opened) == 3
+    # auch mit einem Namen, den ein anderes Projekt hat: es zählt nur die id
+    assert c.post("/api/projects", json={"name": "a", "id": ID_X}).status_code == 200
+    assert [p["name"] for p in c.get("/api/projects").json()["projects"]] == ["a", "b", "fw"]
+
+
+def test_create_with_invalid_id(two) -> None:
+    c = two.client
+    for bad in (
+        "",
+        "kein-uuid",
+        ID_X.replace("-", ""),  # ohne Bindestriche
+        "{" + ID_X + "}",
+        " " + ID_X,
+        ID_X[:-1] + "g",
+        "urn:uuid:" + ID_X,
+        5,
+    ):
+        _assert_error(c.post("/api/projects", json={"name": "fw", "id": bad}), 400, "invalid_param")
+    c.post("/api/projects", json={"name": "fw", "id": ID_X})
+    # Felder werden auch geprüft, wenn es die id schon gibt
+    _assert_error(c.post("/api/projects", json={"name": "fw", "id": ID_X, "baud": 0}), 400, "invalid_param")
+    _assert_error(c.post("/api/projects", json={"name": "", "id": ID_X}), 400, "invalid_param")
+
+
+def test_create_with_new_id_name_taken(two) -> None:
+    r = two.client.post("/api/projects", json={"name": "A", "id": ID_X})
+    _assert_error(r, 409, "name_taken")
+    message = r.json()["error"]["message"]
+    assert two.a in message and "PATCH" in message and ID_X in message
+    assert two.client.get(f"/api/projects/{ID_X}").status_code == 404
+
+
+def test_rekey_moves_history_and_reopens_port(two) -> None:
+    c = two.client
+    boot = "rst:0x1 (POWERON_RESET)"
+    _inject(two, "COM3", "a", f"vor dem Umschluesseln\r\n{boot}\r\n".encode(), boot)
+    old_lines = c.get(f"/api/lines?project={two.a}&last=10000").json()["lines"]
+    old_sessions = c.get(f"/api/sessions?project={two.a}").json()["sessions"]
+    assert [s["session"] for s in old_sessions] == [2, 1]
+    ser = two.factory.port("COM3")
+
+    st = c.patch("/api/projects/a", json={"id": ID_X.upper()}).json()
+    assert st["id"] == ID_X and st["name"] == "a" and st["port"] == "COM3"
+    assert not ser.is_open  # Verbindung neu aufgebaut
+    wait_until(lambda: c.get(f"/api/projects/{ID_X}").json()["session"] == 3)
+    assert c.get(f"/api/projects/{ID_X}").json()["state"] == "connected"
+
+    lines = c.get(f"/api/lines?project={ID_X}&last=10000").json()["lines"]
+    assert lines[: len(old_lines)] == old_lines  # gleiche Zeilen, gleiche ids
+    texts = [x["text"] for x in lines]
+    assert f"Projekt-ID geändert (war {two.a}), Port COM3 mit 115200 Baud" in texts
+    sessions = c.get(f"/api/sessions?project={ID_X}").json()["sessions"]
+    assert [s["session"] for s in sessions] == [3, 2, 1]
+    assert sessions[0]["reason"] == "connect" and sessions[1]["end"] is not None
+    assert c.get(f"/api/sessions/1?project={ID_X}").json() == old_sessions[1]
+
+    # die alte id ist unbekannt, der Name gilt weiter
+    _assert_error(c.get(f"/api/projects/{two.a}"), 404, "not_found")
+    _assert_error(c.get(f"/api/lines?project={two.a}"), 404, "not_found")
+    assert c.get("/api/projects/a").json()["id"] == ID_X
+    assert two.store.query_lines(LineFilter(project=two.a))[0] == []
+    # Reihenfolge der Liste bleibt; das andere Projekt ist unberührt
+    assert [p["id"] for p in c.get("/api/projects").json()["projects"]] == [ID_X, two.b]
+    assert c.get("/api/projects/b").json()["state"] == "connected"
+    _inject(two, "COM3", "a", b"danach\r\n", "danach")
+
+
+def test_rekey_combined_with_name_port_baud(two) -> None:
+    c = two.client
+    body = {"id": ID_X, "name": "fw", "port": "COM7", "baud": 9600}
+    st = c.patch(f"/api/projects/{two.a}", json=body).json()
+    assert (st["id"], st["name"], st["port"], st["baud"]) == (ID_X, "fw", "COM7", 9600)
+    wait_until(lambda: c.get("/api/projects/fw").json()["state"] == "connected")
+    assert two.factory.port("COM7").baudrate == 9600
+    assert two.store.get_project(ID_X)["port"] == "COM7"  # type: ignore[index]
+    note = f"Projekt-ID geändert (war {two.a}), Port COM7 mit 9600 Baud"
+    assert note in _texts(c, "fw", "&source=system")
+    # der Port COM3 ist wieder frei
+    assert c.post("/api/projects", json={"name": "c", "port": "COM3"}).status_code == 201
+
+
+def test_rekey_conflicts_change_nothing(two) -> None:
+    c = two.client
+    before = c.get("/api/projects/a").json()
+    _assert_error(c.patch("/api/projects/a", json={"id": two.b}), 409, "id_taken")
+    _assert_error(c.patch("/api/projects/a", json={"id": two.b.upper()}), 409, "id_taken")
+    _assert_error(c.patch("/api/projects/a", json={"id": ID_X, "name": "B"}), 409, "name_taken")
+    _assert_error(c.patch("/api/projects/a", json={"id": ID_X, "port": "COM4"}), 409, "port_in_use")
+    _assert_error(c.patch("/api/projects/a", json={"id": "kaputt"}), 400, "invalid_param")
+    _assert_error(c.patch("/api/projects/zzz", json={"id": ID_X}), 404, "not_found")
+    after = c.get("/api/projects/a").json()
+    assert after["id"] == two.a and after["session"] == before["session"] and after["state"] == "connected"
+    assert c.get(f"/api/projects/{ID_X}").status_code == 404
+    assert len(two.factory.opened) == 2
+
+    # die eigene id (auch in Großbuchstaben) ändert nichts
+    st = c.patch("/api/projects/a", json={"id": two.a.upper()}).json()
+    assert st["id"] == two.a and st["session"] == before["session"]
+    assert len(two.factory.opened) == 2
+
+
+def test_stream_gets_moved_to(two) -> None:
+    with two.client.websocket_connect("/api/stream?project=a") as ws, \
+            two.client.websocket_connect("/api/stream?project=b") as ws_b:
+        assert ws.receive_json()["type"] == "status"
+        assert ws_b.receive_json()["type"] == "status"
+        two.client.patch("/api/projects/a", json={"id": ID_X})
+        msgs = []
+        while not msgs or msgs[-1]["type"] != "project_deleted":
+            msgs.append(ws.receive_json())
+        assert msgs[-1] == {"type": "project_deleted", "moved_to": ID_X}
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == 1000
+        # andere Projekte bekommen nichts davon
+        two.factory.port("COM4").inject(b"b lebt\r\n")
+        msg = ws_b.receive_json()
+        assert msg["type"] == "line" and msg["line"]["text"] == "b lebt"
+    # unter der neuen id geht der Strom weiter
+    with two.client.websocket_connect(f"/api/stream?project={ID_X}") as ws:
+        first = ws.receive_json()
+        assert first["type"] == "status" and first["status"]["id"] == ID_X
+
+
+def test_wait_ends_with_timeout_on_rekey(two) -> None:
+    result: dict = {}
+
+    def waiter() -> None:
+        result.update(two.client.get("/api/wait?project=a&pattern=never&timeout=30").json())
+
+    t = threading.Thread(target=waiter)
+    t.start()
+    time.sleep(0.3)
+    two.client.patch("/api/projects/a", json={"id": ID_X})
+    t.join(10)
+    assert not t.is_alive()
+    assert result["result"] == "timeout" and result["waited_s"] < 10
+
+
+def test_rekey_and_ensure_before_start(store: Store, factory: FakeFactory, manager: ProjectManager) -> None:
+    """Ohne laufenden Daemon: umschlüsseln ohne Zeile und Verbindung; Start übernimmt die neue id."""
+    a = manager.create("a", "COM3")["id"]
+    store.start_session(a, "connect", "COM3")
+    store.add_line(a, "device", "raw", "alt")
+    st = manager.update("a", project_id=ID_X, baud=9600)
+    assert st["id"] == ID_X and st["baud"] == 9600 and st["session"] == 1
+    assert factory.attempts == 0
+    assert [x["text"] for x in store.query_lines(LineFilter(project=ID_X))[0]] == ["alt"]
+    project, created = manager.ensure(ID_X, "egal")
+    assert created is False and project["name"] == "a"
+    project, created = manager.ensure(ID_Y.upper(), "b")
+    assert created is True and project["id"] == ID_Y
+    with pytest.raises(ProjectError) as exc:
+        manager.create("c", project_id=ID_Y)
+    assert exc.value.code == "id_taken"
+    manager.start()
+    wait_until(lambda: manager.get(ID_X).status()["state"] == "connected")
+    assert factory.port("COM3").baudrate == 9600
+
+
 # ---------------------------------------------------------------- Pflichtparameter
 
 

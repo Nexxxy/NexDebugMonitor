@@ -19,7 +19,8 @@ src/dbgmon/
   link.py      serielle Verbindung (Worker-Thread)
   store.py     SQLite: Projekte, Zeilen, Sitzungen
   monitor.py   verbindet Link, Parser und Store eines Projekts, verteilt Ereignisse
-  projects.py  ProjectManager: alle Projekte (je ein Monitor), Clear, Ereignisverteilung
+  projects.py  ProjectManager: alle Projekte (je ein Monitor), Clear, Umschlüsseln, Ereignisverteilung
+  projectfile.py  Projekt-id (UUID-Prüfung) und Projekt-Datei .dbgmon.json (nur Standardbibliothek)
   server.py    FastAPI-App: REST, WebSocket, Web-UI
   client.py    HTTP-Client der CLI (nur Standardbibliothek)
   cli.py       Kommandozeile dbgmon
@@ -27,6 +28,10 @@ src/dbgmon/
 tests/         pytest, ohne Hardware
 run.sh         Daemon vom Terminal gelöst starten (Git Bash)
 kill.sh        Daemon beenden (Git Bash)
+run.bat        Wrapper für run.ps1 (cmd, PowerShell, Doppelklick)
+run.ps1        Daemon vom Terminal gelöst starten (Windows PowerShell 5.1)
+kill.bat       Wrapper für kill.ps1
+kill.ps1       Daemon beenden (Windows PowerShell 5.1)
 ```
 
 ## Module
@@ -37,7 +42,8 @@ kill.sh        Daemon beenden (Git Bash)
 | `link.py` | besitzt den COM-Port: Öffnen, Lesen, Wiederverbinden, Freigabe-Lease, Senden, Reset | [[arch_verbindung]] |
 | `store.py` | SQLite-History: Projekte, Zeilen, Sitzungen, Abfragen mit Filtern, Clear | [[arch_history]] |
 | `monitor.py` | `Monitor` (einer je Projekt): verbindet Link, Parser und Store; schreibt `system`-, `host`- und `device`-Zeilen, legt Sitzungen an, führt Clear aus und verteilt Ereignisse an Listener | [[arch_protokoll#Sitzungen anlegen]], [[arch_verbindung#Ereignisse an den Monitor]] |
-| `projects.py` | `ProjectManager`: besitzt den gemeinsamen `Store` und je Projekt einen `Monitor`; legt Projekte an, ändert und löscht sie, prüft Namen und Port-Konflikte, führt Clear aus und verteilt die Ereignisse aller Monitore als `(project_id, kind, payload)` | [[arch_api#Projektverwaltung]] |
+| `projects.py` | `ProjectManager`: besitzt den gemeinsamen `Store` und je Projekt einen `Monitor`; legt Projekte an (auch mit vorgegebener `id`, idempotent über `ensure`), ändert und löscht sie, schlüsselt ein Projekt auf eine andere `id` um, prüft Namen, `id`s und Port-Konflikte, führt Clear aus und verteilt die Ereignisse aller Monitore als `(project_id, kind, payload)` | [[arch_api#Projektverwaltung]] |
+| `projectfile.py` | `canonical_uuid` (kanonische UUID prüfen, kleinschreiben), Suchen, Lesen und Schreiben der Projekt-Datei `.dbgmon.json`; kennt weder Daemon noch Netz | [[arch_api#CLI]] |
 | `server.py` | FastAPI-App: REST, `wait`, WebSocket-Strom, statische Web-UI | [[arch_api#Server]] |
 | `client.py` | HTTP-Client der CLI | [[arch_api#Client]] |
 | `cli.py` | Kommandozeile `dbgmon`, ein Handler je Befehl | [[arch_api#CLI]] |
@@ -52,9 +58,13 @@ kill.sh        Daemon beenden (Git Bash)
 - `projects` baut auf `monitor`, `link` und `store` auf.
 - `server` baut auf `projects` auf (und nutzt `monitor`, `LinkError`, die
   Level-Regeln des Parsers sowie `store`).
+- `projectfile` ist unabhängig vom Rest (nur Standardbibliothek); `projects`
+  nutzt es für die `id`-Prüfung, `cli` für die Projekt-Datei.
 - `client` ist unabhängig vom Rest (nur Standardbibliothek). `cli` nutzt
-  `client`; die Daemon-Module (`projects`, `server`, uvicorn) lädt es erst
-  beim Befehl `serve`, ein reiner Client-Aufruf bleibt also schlank.
+  `client` und `projectfile`; die Daemon-Module (`projects`, `server`,
+  uvicorn) lädt es erst beim Befehl `serve` — und für die Namensprüfung beim
+  Anlegen der Projekt-Datei in `init` —, ein reiner Client-Aufruf bleibt also
+  schlank.
 
 ## Datenfluss
 
@@ -137,6 +147,48 @@ Board <-> pyserial <-> Link (Worker-Thread je Projekt)
 
 Betrieb (Start, Stopp, Logs, Umgebungsvariablen): [[howto_betrieb]].
 
+## Betriebsskripte
+
+Start und Stopp gibt es als zwei gleichwertige Skript-Paare: `run.sh`/`kill.sh`
+für Git Bash und `run.bat`/`kill.bat` für cmd, PowerShell und Doppelklick.
+Beide lesen dieselben Umgebungsvariablen, schreiben dieselben Logdateien
+(`data/server.log`, `data/server.err.log`; bei anderem HTTP-Port
+`data/server-<port>.*`) und melden dieselben Texte und Exit-Codes.
+
+- **Wrapper und Logik:** Die `.bat`-Dateien sind dünne Wrapper
+  (`powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0run.ps1" %*`);
+  die Logik steht in `run.ps1`/`kill.ps1` (Windows PowerShell 5.1, UTF-8 mit
+  BOM, CRLF-Zeilenenden über `.gitattributes`). Sie laufen aus jedem
+  Arbeitsverzeichnis und setzen es selbst auf die Projektwurzel. HTTP geht
+  über `HttpWebRequest` mit UTF-8, damit Projektnamen mit Umlauten ankommen.
+- **Daemon gelöst starten:** Der Daemon bekommt eine eigene, versteckte
+  Konsole (`Start-Process` mit Umleitung nach `data/…`). Weil `Start-Process`
+  mit Umleitung alle vererbbaren Handles weiterreicht — auch die
+  Standard-Handles des Skripts —, startet bei beiden Paaren eine
+  Zwischen-PowerShell ohne Handle-Vererbung den Daemon und gibt die PID über
+  eine Datei (`data/.start-<port>.pid`) zurück. Sonst hielte der Daemon eine
+  umgeleitete Ausgabe offen, und `$(./run.bat)` kehrte nie zurück.
+- **Umgebung bereinigen:** Umgebungsvariablen, die sich nur in der
+  Schreibweise unterscheiden (Git Bash liefert z. B. `LANG` und `lang`),
+  bringen `Start-Process` mit Umleitung in Windows PowerShell 5.1 zum Absturz.
+  Vor dem Start bleibt je Gruppe eine Variable — die großgeschriebene, sonst
+  die alphabetisch erste (`run.sh` übergibt dazu `env -u NAME` an
+  PowerShell, `run.ps1` bereinigt die eigene Umgebung). `kill.*` ist nicht
+  betroffen.
+- **Quoting:** `Start-Process` fügt die Argumente in 5.1 nur mit Leerzeichen
+  zusammen. Die Skripte quoten jedes Argument nach den Regeln der
+  C-Laufzeit (`win_arg` bzw. `ConvertTo-WinArg`), damit ein Projektname mit
+  Leerzeichen (`DBGMON_PROJECT`) ein Argument bleibt.
+- **Doppelklick:** `run.ps1`/`kill.ps1` erkennen den Start aus dem Explorer
+  an der Prozesskette (ohne Argumente, Elternprozess `cmd.exe`, dessen
+  Elternprozess `explorer.exe`) und warten dann am Ende auf einen Tastendruck.
+- **Pfade und Ausgabe:** Ein relativer `DBGMON_DB` gilt bei `run.ps1`
+  relativ zur Projektwurzel (Windows-Pfade, kein `cygpath`); den Browser
+  öffnet `Start-Process`; die Ausgabe ist UTF-8.
+- **`kill.*`:** Beide ermitteln den lauschenden Prozess über `netstat`, gehen
+  die Kette `python` → `dbgmon.exe` → `uv.exe` hoch und beenden sie mit
+  `taskkill /T /F`; ein fremdes Programm auf dem Port bleibt unberührt.
+
 ## Konfiguration
 
 | Größe | Wirkung |
@@ -145,8 +197,8 @@ Betrieb (Start, Stopp, Logs, Umgebungsvariablen): [[howto_betrieb]].
 | `--http-port` | HTTP-Port auf `127.0.0.1` (Standard 3333) |
 | `--db`, `DBGMON_DB` | Pfad der History-Datenbank ([[arch_history#Datenbankpfad]]) |
 | `DBGMON_URL` | Adresse des Daemons für Client und Flash-Hook; `off` schaltet den Client ab |
-| `DBGMON_PROJECT` | Projekt für die projektbezogenen CLI-Befehle (Vorgabe von `-p`); `run.sh` nutzt es als Projekt für COM-Port und Baudrate (Standard `default`) |
-| `DBGMON_HTTP_PORT`, `DBGMON_NO_BROWSER` | nur für `run.sh`/`kill.sh` |
+| `DBGMON_PROJECT` | Projekt für die projektbezogenen CLI-Befehle (Vorgabe von `-p`; fehlen beide, gilt die `id` der Projekt-Datei `.dbgmon.json`); `run.sh`/`run.bat` nutzen es als Projekt für COM-Port und Baudrate (Standard `default`) |
+| `DBGMON_HTTP_PORT`, `DBGMON_NO_BROWSER` | nur für `run.sh`/`kill.sh` bzw. `run.bat`/`kill.bat` |
 
 ## Tests
 

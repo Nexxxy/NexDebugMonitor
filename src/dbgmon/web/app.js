@@ -14,7 +14,10 @@
  * Bricht der WebSocket ab, wird mit after=<letzte gesehene id> neu verbunden – so gibt
  * es weder Lücken noch Doppelte. Filter (Level, Quelle, Regex) wirken clientseitig.
  * Die WS-Nachricht {"type":"cleared"} (nach Clear, auch aus anderen Browsern) leert die
- * Ansicht; {"type":"project_deleted"} wechselt auf ein anderes Projekt.
+ * Ansicht; {"type":"project_deleted"} wechselt auf ein anderes Projekt – trägt sie
+ * "moved_to" (Projekt hat per PATCH eine neue id bekommen), auf dasselbe Projekt unter
+ * der neuen id. Die id lässt sich im Dialog nur beim Anlegen vorgeben (POST mit id ist
+ * idempotent: 200 = gab es schon); beim Ändern ist sie schreibgeschützt und kopierbar.
  *
  * Beenden: „Daemon beenden“ sendet POST /api/shutdown. Nach der Antwort oder der
  * WebSocket-Nachricht {"type":"shutdown"} gilt der Daemon als beendet: kein
@@ -50,8 +53,9 @@
     clear: 'Verlauf gelöscht',
   };
   const EOL = { crlf: '\r\n', lf: '\n', none: '' };
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i; // kanonische Form
   const SHUTDOWN_CONFIRM =
-    'Daemon beenden? Alle COM-Ports werden freigegeben, die Web-UI ist danach nicht mehr erreichbar. Neustart mit ./run.sh';
+    'Daemon beenden? Alle COM-Ports werden freigegeben, die Web-UI ist danach nicht mehr erreichbar. Neustart mit ./run.sh bzw. run.bat';
 
   const $ = (id) => document.getElementById(id);
 
@@ -101,6 +105,7 @@
     noProject: false, // Leerzustand: es gibt kein Projekt
     gen: 0, // wird bei jedem Projektwechsel erhöht; ältere Antworten werden verworfen
     listEpoch: 0, // wird bei eigenen Änderungen der Liste erhöht; ältere Abfragen werden verworfen
+    movedTo: null, // neue id des gewählten Projekts aus project_deleted.moved_to, bis die Liste sie kennt
     projectSig: null, // Signatur der gerenderten Projektauswahl
     status: null, // Project-Objekt des gewählten Projekts
     leaseDeadline: null, // performance.now()-Zeitpunkt, an dem die Freigabe endet
@@ -182,6 +187,9 @@
     pdPort: $('pd-port'),
     pdPortList: $('pd-port-list'),
     pdBaud: $('pd-baud'),
+    pdIdLabel: $('pd-id-label'),
+    pdId: $('pd-id'),
+    pdIdCopy: $('pd-id-copy'),
     pdError: $('pd-error'),
     pdCancel: $('pd-cancel'),
     pdSubmit: $('pd-submit'),
@@ -207,7 +215,8 @@
     }
   }
 
-  async function api(method, path, body) {
+  /** REST-Aufruf; liefert den Body. ``meta`` (optional) bekommt ``status`` (z. B. 200 vs. 201). */
+  async function api(method, path, body, meta) {
     const opts = { method, headers: { Accept: 'application/json' } };
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
@@ -230,6 +239,7 @@
       if (err && err.message) throw new ApiFailure(err.message, err.code);
       throw new ApiFailure(`HTTP ${resp.status} bei ${method} ${path}`, 'http');
     }
+    if (meta) meta.status = resp.status;
     return data;
   }
 
@@ -804,6 +814,35 @@
     refreshProjects();
   }
 
+  /** Das gewählte Projekt hat eine neue id (WS project_deleted mit moved_to): dorthin wechseln. */
+  function projectMoved(pid, newId) {
+    if (pid !== S.projectId) return;
+    S.movedTo = newId;
+    const p = S.projects.find((x) => x.id === newId);
+    if (p) {
+      followMove(p);
+      return;
+    }
+    resetProjectView(); // Socket der alten id schließen, kein Neuverbinden dorthin
+    refreshProjects(); // die Liste kennt die neue id noch nicht: laden, dann followMove
+  }
+
+  function followMove(p) {
+    S.movedTo = null;
+    toast(`Projekt ${p.name} hat jetzt die ID ${p.id}.`, 'info');
+    S.listEpoch += 1;
+    S.projects = S.projects.filter((x) => x.id !== S.projectId);
+    selectProject(p.id, true);
+  }
+
+  /** Nachfolger des verschwundenen gewählten Projekts: neue id aus moved_to, sonst gleicher Name. */
+  function movedProject() {
+    const byId = S.movedTo ? S.projects.find((p) => p.id === S.movedTo) : null;
+    if (byId) return byId;
+    const key = (S.projectName || '').toLowerCase();
+    return key ? S.projects.find((p) => p.name.toLowerCase() === key) || null : null;
+  }
+
   /** Projektliste neu laden (alle 3 s): Zustandspunkte, Umbenennen, Löschen, neue Projekte. */
   async function refreshProjects() {
     if (S.stopped || S.stopping) return;
@@ -825,7 +864,9 @@
         if (p) selectProject(p.id, true);
       }
     } else if (S.projectId && !S.projects.some((p) => p.id === S.projectId)) {
-      projectGone(S.projectId, S.projectName);
+      const moved = movedProject(); // umgeschlüsselt (auch per CLI, ohne offenen Live-Strom)
+      if (moved) followMove(moved);
+      else projectGone(S.projectId, S.projectName);
     }
   }
 
@@ -863,6 +904,12 @@
     dom.pdPort.value = cur && cur.port ? cur.port : '';
     dom.pdPort.placeholder = cur ? 'leer = unverändert' : 'z. B. COM3 – leer = später setzen';
     dom.pdBaud.value = String(cur ? cur.baud : DEFAULT_BAUD);
+    // ID: beim Anlegen optional vorgebbar, beim Ändern nur anzeigen und kopieren
+    dom.pdIdLabel.textContent = cur ? 'ID' : 'ID (optional, UUID)';
+    dom.pdId.value = cur ? cur.id : '';
+    dom.pdId.readOnly = Boolean(cur);
+    dom.pdId.placeholder = cur ? '' : 'leer = neue UUID erzeugen';
+    dom.pdIdCopy.hidden = !cur;
     dom.pdSubmit.disabled = false;
     setDialogError('');
     loadDialogPorts();
@@ -877,9 +924,14 @@
     const name = dom.pdName.value.trim();
     const port = dom.pdPort.value.trim();
     const baudText = dom.pdBaud.value.trim();
+    const idText = create ? dom.pdId.value.trim() : '';
     let baud = null;
     if (!name) {
       setDialogError('Bitte einen Namen eingeben.');
+      return;
+    }
+    if (idText && !UUID_RE.test(idText)) {
+      setDialogError('Die ID muss eine UUID sein (8-4-4-4-12 Hex-Ziffern, z. B. aus .dbgmon.json) – oder leer bleiben.');
       return;
     }
     if (baudText) {
@@ -890,11 +942,13 @@
       }
     }
     let request;
+    const meta = {}; // HTTP-Status: POST mit id liefert 200, wenn es das Projekt schon gab
     if (create) {
       const body = { name };
       if (port) body.port = port;
       if (baud !== null) body.baud = baud;
-      request = () => api('POST', '/api/projects', body);
+      if (idText) body.id = idText.toLowerCase();
+      request = () => api('POST', '/api/projects', body, meta);
     } else {
       const cur = currentProject();
       if (!cur) {
@@ -926,7 +980,8 @@
     dom.dialog.close();
     S.listEpoch += 1; // laufende Listen-Abfragen kennen die Änderung noch nicht
     if (create) {
-      toast(`Projekt ${p.name} angelegt`, 'ok');
+      if (meta.status === 200) toast(`Projekt ${p.name} mit dieser ID gibt es schon – unverändert`, 'info');
+      else toast(`Projekt ${p.name} angelegt`, 'ok');
       updateProjectEntry(p);
       selectProject(p.id, true);
     } else {
@@ -940,6 +995,29 @@
       }
     }
     refreshProjects();
+  }
+
+  /** ID aus dem Bearbeiten-Dialog in die Zwischenablage (Fallback: Auswahl + execCommand). */
+  async function copyProjectId() {
+    const id = dom.pdId.value;
+    if (!id) return;
+    try {
+      await navigator.clipboard.writeText(id);
+    } catch {
+      dom.pdId.focus();
+      dom.pdId.select();
+      let ok = false;
+      try {
+        ok = document.execCommand('copy');
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        toast('Kopieren nicht möglich – die ID ist markiert (Strg+C).', 'info');
+        return;
+      }
+    }
+    toast('ID kopiert', 'ok');
   }
 
   async function deleteProject() {
@@ -1216,7 +1294,7 @@
     try {
       st = await api('GET', '/api/status');
     } catch {
-      toast('Daemon nicht erreichbar – zuerst mit ./run.sh starten.');
+      toast('Daemon nicht erreichbar – zuerst mit ./run.sh bzw. run.bat starten.');
       return;
     } finally {
       dom.btnReconnect.disabled = false;
@@ -1439,7 +1517,8 @@
       } else if (msg.type === 'cleared') {
         onCleared();
       } else if (msg.type === 'project_deleted') {
-        projectGone(pid, S.projectName);
+        if (msg.moved_to) projectMoved(pid, msg.moved_to); // neue id: dasselbe Projekt weiter zeigen
+        else projectGone(pid, S.projectName);
       } else if (msg.type === 'error') {
         const err = msg.error || {};
         if (err.code === 'not_found') {
@@ -1519,6 +1598,7 @@
     dom.btnProjectDelete.addEventListener('click', deleteProject);
     dom.pdForm.addEventListener('submit', submitProjectDialog);
     dom.pdCancel.addEventListener('click', () => dom.dialog.close());
+    dom.pdIdCopy.addEventListener('click', copyProjectId);
     window.addEventListener('hashchange', () => {
       if (S.stopped) return;
       const ref = hashProject();

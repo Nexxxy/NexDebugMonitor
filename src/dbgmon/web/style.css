@@ -306,6 +306,9 @@ dialog form {
 dialog h2 { grid-column: 1 / -1; margin: 0 0 4px; font-size: 15px; }
 dialog form > input { width: 100%; }
 #pd-port { font-family: var(--mono); }
+.pd-id-row { display: flex; gap: 6px; }
+.pd-id-row input { flex: 1; min-width: 36ch; font-family: var(--mono); }
+#pd-id[readonly] { color: var(--muted); background: var(--bg-bar); }
 
 .dialog-error {
   grid-column: 1 / -1;

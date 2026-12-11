@@ -44,7 +44,8 @@ tragen `?project=<id>` ([[#Projekte]]).
    (Zustandspunkte, Umbenennungen, neue und gelöschte Projekte); der Status
    des gewählten Projekts kommt zusätzlich über den Strom.
 6. Nachrichten im Strom: `cleared` leert die Ansicht ([[#Clear]]),
-   `project_deleted` wechselt auf ein anderes Projekt, `error` mit Code
+   `project_deleted` wechselt auf ein anderes Projekt — trägt es `moved_to`,
+   auf dasselbe Projekt unter der neuen `id` ([[#Projekte]]), `error` mit Code
    `not_found` (Projekt gibt es nicht mehr) ebenso; jede andere `error`-
    Nachricht erscheint als Hinweis.
 
@@ -68,10 +69,25 @@ hält die UI höchstens 20000 Zeilen; ältere werden entfernt.
   Generationszahl verwirft Antworten, die noch zum alten Projekt gehören.
 - **Dialog:** Anlegen und Ändern teilen sich einen `<dialog>` mit Name, Port
   (freie Eingabe mit Vorschlägen aus `/api/ports`, belegte Ports mit dem
-  Projektnamen) und Baudrate. Anlegen sendet `POST /api/projects` und wählt
+  Projektnamen), Baudrate und ID. Anlegen sendet `POST /api/projects` und wählt
   das neue Projekt; Ändern sendet nur die geänderten Felder per `PATCH` (ein
   leeres Port-Feld heißt „unverändert“). Fehler wie `name_taken` oder
   `port_in_use` erscheinen im Dialog.
+- **ID:** Beim Anlegen ist das Feld „ID (optional, UUID)“ frei; die UI prüft
+  die kanonische UUID-Form vor dem Senden (leer: der Daemon erzeugt eine) und
+  schickt sie kleingeschrieben als `id`. Antwortet `POST` mit 200, gab es das
+  Projekt mit dieser `id` schon: ein Hinweis „unverändert“ statt „angelegt“,
+  das Projekt wird trotzdem gewählt. Beim Ändern ist das Feld schreibgeschützt
+  und hat einen Knopf „Kopieren“ (Zwischenablage, Ausweichen auf Markieren
+  und `execCommand('copy')`); die `id` lässt sich nur per CLI oder API ändern.
+- **Umschlüsseln:** Bekommt das gewählte Projekt eine neue `id`
+  (`project_deleted` mit `moved_to` im Strom), wechselt die UI auf die neue
+  `id` desselben Projekts (`projectMoved`, `followMove`) und zeigt einen
+  Hinweis. Kennt die Projektliste die neue `id` noch nicht, lädt die UI sie
+  nach. Ohne offenen Strom — z. B. beim Umschlüsseln per CLI — erkennt die
+  3-s-Abfrage das Verschwinden der alten `id` und folgt dem Projekt über
+  `moved_to` oder, falls das fehlt, über den Namen (`movedProject`); nur ohne
+  Nachfolger gilt das Projekt als gelöscht.
 - **Löschen:** Nach Rückfrage `DELETE /api/projects/<id>`; danach wechselt die
   UI auf das nächste Projekt.
 - **Leerzustand:** Gibt es kein Projekt, zeigt die UI statt der Zeilen den
@@ -156,7 +172,7 @@ Dasselbe tritt ein, wenn `shutdown` ohne eigenen Knopfdruck eintrifft
 
 Im Zustand „beendet“ ist der WebSocket geschlossen, der Verbindungszustand
 lautet „Daemon: beendet“, das Zustandsabzeichen „beendet“, und ein Banner
-nennt den Neustart mit `./run.sh`. Alle Bedienelemente, die die API brauchen
+nennt den Neustart mit `./run.sh` bzw. `run.bat`. Alle Bedienelemente, die die API brauchen
 (Projektwahl und -verwaltung, Portwahl, Freigeben, Zurückholen, Reset,
 Übernehmen, Clear, Senden, Marker, Sitzungsauswahl, Daemon beenden), sind
 gesperrt, die Projektliste lädt nicht mehr nach. „Erneut verbinden“ prüft

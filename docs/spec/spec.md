@@ -39,6 +39,10 @@ Zum Scope gehören:
   Projekte in einer Datenbank.
 - Löschen des Verlaufs je Projekt (Clear) sowie Anlegen, Umbenennen und
   Löschen von Projekten.
+- Dasselbe Firmware-Projekt auf **mehreren Rechnern** (je eigener Daemon,
+  eigene History): Die Projekt-`id` lässt sich beim Anlegen vorgeben und
+  nachträglich ändern; die Projekt-Datei `.dbgmon.json` im Firmware-Repo trägt
+  sie auf alle Rechner ([[spec_cli#Projekt-Datei]]).
 - Jede Ausgabe des Boards — Zeilen der Lib NexLogMonitor ebenso wie
   einfaches `Serial.print` und Ausgaben des ROM-Bootloaders.
 - Level-Erkennung für Zeilen der NexLogMonitor-Lib, Filter nach Level.
@@ -54,12 +58,15 @@ Ausdrücklich **nicht** im Scope:
 - Flashen selbst — debugMonitor gibt nur den Port frei, der Flash-Befehl
   kommt vom Aufrufer.
 - Zugriff von anderen Rechnern: API und UI lauschen nur auf `127.0.0.1`.
+- Abgleich der Histories zwischen Rechnern: Jeder Daemon führt seine eigene
+  History; gemeinsam ist nur die Projekt-`id`.
 
 Die Verträge im Einzelnen:
 
 - [[spec_protokoll]] — Zeilenformat, Level-Erkennung, Sitzungen
-- [[spec_rest]] — **vollständige REST-API-Referenz** (alle Endpunkte,
-  Datenobjekte, Fehlercodes, Beispiele)
+- [[spec_rest]] — **vollständige REST-API-Referenz** (Hub mit Allgemeinem,
+  Datenobjekten, Fehlercodes; die Endpunkte stehen in [[spec_rest_projekte]],
+  [[spec_rest_zeilen]], [[spec_rest_port]] und [[spec_rest_stream]])
 - [[spec_cli]] — Kommandozeile `dbgmon` und ihre Exit-Codes
 
 ## Grundannahmen

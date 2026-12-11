@@ -23,7 +23,7 @@ Einstieg über die Note des jeweiligen Subsystems. Wächst eine Note über rund
 | [[arch_protokoll]] | Parser, Teilzeilen, Lib-Erkennung, Boot-Erkennung, Sitzungsbildung |
 | [[arch_verbindung]] | Link: Worker-Thread, Zustände, Lease, Wiederverbinden, Reset |
 | [[arch_history]] | Store: SQLite-Schema, Migration, Projekte, Abfragen, Clear, DB-Pfad |
-| [[arch_api]] | REST-Server, Projektverwaltung, Hub und Wartende, HTTP-Client, CLI |
+| [[arch_api]] | REST-Server, Projektverwaltung (Projekt-`id`, Umschlüsseln), Hub und Wartende, HTTP-Client, CLI mit Projekt-Datei |
 | [[arch_ui]] | Web-UI: Datenfluss, Ansichten, Filter, Steuerung |
 
 ## Bestand
@@ -51,6 +51,7 @@ Board -- Link -- Monitor -- Parser      (je Projekt)
   `store` daneben, `monitor` verbindet sie, `projects` verwaltet die
   Monitore, `server` setzt darauf auf; `client` und `cli` hängen nur an HTTP.
 - **Einstiegspunkte:** `dbgmon serve` (Daemon), die übrigen `dbgmon`-Befehle
-  (Client), `run.sh`/`kill.sh` (Start und Stopp unter Git Bash,
-  [[howto_betrieb]]).
+  (Client), `run.sh`/`kill.sh` (Start und Stopp unter Git Bash) bzw.
+  `run.bat`/`kill.bat` (cmd, PowerShell, Doppelklick;
+  [[arch_system#Betriebsskripte]], [[howto_betrieb]]).
 - Details und Threading: [[arch_system]].

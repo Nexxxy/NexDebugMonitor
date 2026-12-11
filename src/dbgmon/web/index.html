@@ -22,7 +22,7 @@
       <span id="version" class="muted"></span>
       <span class="divider"></span>
       <button id="btn-shutdown" type="button" class="danger shutdown"
-              title="Daemon beenden – gibt alle COM-Ports frei (Neustart mit ./run.sh)">Daemon beenden</button>
+              title="Daemon beenden – gibt alle COM-Ports frei (Neustart mit ./run.sh bzw. run.bat)">Daemon beenden</button>
     </div>
 
     <div class="bar controls">
@@ -98,7 +98,7 @@
   <div id="daemon-down" class="daemon-down" role="alert" hidden>
     <strong>Daemon beendet.</strong>
     <span>Alle COM-Ports sind freigegeben, die Web-UI hat keine Verbindung mehr. Neustart mit
-      <code>./run.sh</code>, danach „Erneut verbinden“.</span>
+      <code>./run.sh</code> bzw. <code>run.bat</code>, danach „Erneut verbinden“.</span>
     <button id="btn-reconnect" type="button">Erneut verbinden</button>
   </div>
 
@@ -149,6 +149,12 @@
       <datalist id="pd-port-list"></datalist>
       <label for="pd-baud">Baud</label>
       <input id="pd-baud" type="number" min="1" step="1" list="baud-list" class="num-wide">
+      <label id="pd-id-label" for="pd-id">ID (optional, UUID)</label>
+      <div class="pd-id-row">
+        <input id="pd-id" type="text" maxlength="36" spellcheck="false" autocomplete="off"
+               placeholder="leer = neue UUID erzeugen">
+        <button id="pd-id-copy" type="button" class="icon" title="ID in die Zwischenablage kopieren" hidden>Kopieren</button>
+      </div>
       <p id="pd-error" class="dialog-error" role="alert" hidden></p>
       <div class="dialog-buttons">
         <button id="pd-cancel" type="button">Abbrechen</button>
