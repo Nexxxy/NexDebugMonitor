@@ -39,6 +39,7 @@ REASON_CONNECT = "connect"
 REASON_ROM_RESET = "rom_reset"
 REASON_MILLIS_JUMP = "millis_jump"
 REASON_BOOT_MARKER = "boot_marker"
+REASON_CLEAR = "clear"
 
 
 @dataclass(frozen=True)
@@ -101,14 +102,14 @@ class LineParser:
         """True, wenn eine angefangene Zeile im Puffer liegt."""
         return bool(self._buf)
 
-    def reset(self) -> None:
-        """Port wurde (wieder) geöffnet: Puffer und Boot-Zustand verwerfen.
+    def reset(self, session_kind: str = REASON_CONNECT) -> None:
+        """Port wurde (wieder) geöffnet bzw. Verlauf gelöscht: Puffer und Boot-Zustand verwerfen.
 
-        Die Sitzung ``connect`` legt der Aufrufer an.
+        Die Sitzung (``connect`` bzw. ``clear``) legt der Aufrufer an.
         """
         self._buf.clear()
         self._last_device_ms = None
-        self._session_kind = REASON_CONNECT
+        self._session_kind = session_kind
         self._lib_seen = False
 
     def feed(self, data: bytes) -> list[ParsedLine]:

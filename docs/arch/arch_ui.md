@@ -8,14 +8,15 @@ status: aktuell
 
 Ist-Stand: wie die Web-UI im Browser gebaut ist. Sie ist statisch (HTML, JS,
 CSS ohne Build-Schritt, ohne externe Ressourcen) und wird vom Daemon unter
-`/` und `/ui/…` ausgeliefert. Sie spricht ausschließlich die API aus
+`/` und `/ui/…` ausgeliefert, mit `Cache-Control: no-cache` (der Browser
+revalidiert per ETag, s. [[arch_api]]). Sie spricht ausschließlich die API aus
 [[spec_rest]]; Überblick über die Module in [[arch_system]].
 
 ## Dateien
 
 | Datei | Inhalt |
 |---|---|
-| `web/index.html` | Gerüst: Kopfzeile (Status, Port-Steuerung, Filter), Protokollbereich, Sendezeile |
+| `web/index.html` | Gerüst: Kopfzeile (Status, Projektwahl, Port-Steuerung, Filter), Leerzustand „Kein Projekt“, Protokollbereich, Sendezeile, Projekt-Dialog |
 | `web/app.js` | gesamte Logik in einer Funktion ohne Abhängigkeiten |
 | `web/style.css` | Layout und Farben als CSS-Variablen, helles und dunkles Schema (folgt der Systemeinstellung) |
 
@@ -24,10 +25,14 @@ HTML.
 
 ## Datenfluss
 
-1. Beim Start lädt die UI `/api/status`, `/api/sessions` und
-   `/api/lines?last=500`; `last_id` der Antwort wird zum Cursor.
-2. Danach verbindet sie `WS /api/stream?after=<letzte gesehene id>`. Neue
-   Zeilen und Status-Nachrichten kommen von dort.
+Die UI zeigt immer genau **ein** Projekt; alle projektbezogenen Aufrufe
+tragen `?project=<id>` ([[#Projekte]]).
+
+1. Beim Start lädt die UI `/api/status` (Version, Projektliste), wählt das
+   Projekt und lädt dessen `/api/sessions` und `/api/lines?last=500`;
+   `last_id` der Antwort wird zum Cursor.
+2. Danach verbindet sie `WS /api/stream?project=<id>&after=<letzte gesehene
+   id>`. Neue Zeilen und Status-Nachrichten kommen von dort.
 3. Bricht der WebSocket ab, verbindet die UI mit Backoff neu (1 s,
    verdoppelt bis 10 s) und setzt mit `after=<letzte gesehene id>` fort —
    ohne Lücke und ohne Doppelte (Zeilen mit bereits gesehener `id` werden
@@ -35,9 +40,56 @@ HTML.
 4. Ist die `last_id` der ersten Status-Nachricht nach einem Neuverbinden
    kleiner als die zuletzt gesehene `id`, hat der Daemon eine andere History;
    die UI baut die Ansicht dann komplett neu auf.
+5. Die Projektliste lädt die UI alle 3 s über `GET /api/projects` neu
+   (Zustandspunkte, Umbenennungen, neue und gelöschte Projekte); der Status
+   des gewählten Projekts kommt zusätzlich über den Strom.
+6. Nachrichten im Strom: `cleared` leert die Ansicht ([[#Clear]]),
+   `project_deleted` wechselt auf ein anderes Projekt, `error` mit Code
+   `not_found` (Projekt gibt es nicht mehr) ebenso; jede andere `error`-
+   Nachricht erscheint als Hinweis.
 
 Zeilen werden gebündelt (alle 40 ms) ins DOM geschrieben. Im Live-Modus
 hält die UI höchstens 20000 Zeilen; ältere werden entfernt.
+
+## Projekte
+
+- **Auswahl:** Die Kopfzeile zeigt links ein Dropdown mit allen Projekten
+  (Zustandssymbol und Name; ein Zustandspunkt zeigt den Zustand des
+  gewählten, grün/gelb/grau für `connected`/`connecting`/`released`).
+  Daneben stehen Knöpfe zum Anlegen, Ändern und Löschen.
+- **Welches Projekt:** Reihenfolge ist das bereits gewählte, dann der URL-Hash
+  `#project=<name>` (**hat Vorrang** vor dem Speicher), dann `localStorage`
+  (`project` = `id`, `projectName` = Name), sonst das erste Projekt. Die UI
+  schreibt Hash und `localStorage` bei jeder Wahl und beim Umbenennen. Ein
+  Hash auf ein unbekanntes Projekt meldet einen Hinweis und lässt die
+  Auswahl stehen; ein späterer Hashwechsel wechselt das Projekt.
+- **Wechsel:** Ein Projektwechsel verwirft alles Projektbezogene —
+  WebSocket, Cursor, Zeilen, Sitzungsliste, Ansicht — und lädt neu. Eine
+  Generationszahl verwirft Antworten, die noch zum alten Projekt gehören.
+- **Dialog:** Anlegen und Ändern teilen sich einen `<dialog>` mit Name, Port
+  (freie Eingabe mit Vorschlägen aus `/api/ports`, belegte Ports mit dem
+  Projektnamen) und Baudrate. Anlegen sendet `POST /api/projects` und wählt
+  das neue Projekt; Ändern sendet nur die geänderten Felder per `PATCH` (ein
+  leeres Port-Feld heißt „unverändert“). Fehler wie `name_taken` oder
+  `port_in_use` erscheinen im Dialog.
+- **Löschen:** Nach Rückfrage `DELETE /api/projects/<id>`; danach wechselt die
+  UI auf das nächste Projekt.
+- **Leerzustand:** Gibt es kein Projekt, zeigt die UI statt der Zeilen den
+  Hinweis „Kein Projekt“ mit dem Knopf „Projekt anlegen“; alle projektbezogenen
+  Bedienelemente sind gesperrt. Die 3-s-Abfrage der Projektliste ist dann auch
+  die Daemon-Prüfung und wählt ein Projekt, sobald eines entsteht (auch per
+  CLI).
+
+### Clear
+
+Der Knopf „Clear“ (Stil `danger`, in der Steuerleiste) fragt nach und sendet
+`POST /api/projects/<id>/clear`. Die Ansicht leert nicht der Knopf, sondern die
+WebSocket-Nachricht `cleared` — so reagieren auch andere Browser und Clear per
+CLI: Die UI verwirft ausstehende und angezeigte Zeilen und die Sitzungsliste,
+kehrt aus einer Sitzungsansicht zur Live-Ansicht zurück und zeigt einen
+Hinweis „Verlauf gelöscht“. Der Cursor bleibt, weil die Zeilen-`id`s global
+weiter steigen; die Zeilen der neuen Sitzung folgen über den Strom. Ohne
+offenen Strom lädt die UI das Projekt neu.
 
 ## Ansichten
 
@@ -70,14 +122,17 @@ eine ungültige Regex wird gemeldet und filtert nicht.
 
 ## Steuerung
 
-Die Knöpfe folgen dem Zustand aus dem Status:
+Die Knöpfe wirken auf das gewählte Projekt und folgen dem Zustand aus dessen
+Status:
 
 | Knopf | Aktiv, wenn | Aufruf |
 |---|---|---|
-| Freigeben | ein Port konfiguriert ist | `POST /api/port/release` mit dem Timeout-Feld (1–3600 s) |
-| Zurückholen | Zustand `released` | `POST /api/port/acquire` |
-| Reset | Zustand `connected` (mit Rückfrage) | `POST /api/reset` |
-| Übernehmen | immer | `PUT /api/config` mit gewähltem Port und Baudrate |
+| Freigeben | ein Port konfiguriert ist | `POST /api/port/release?project=<id>` mit dem Timeout-Feld (1–3600 s) |
+| Zurückholen | Zustand `released` | `POST /api/port/acquire?project=<id>` |
+| Reset | Zustand `connected` (mit Rückfrage) | `POST /api/reset?project=<id>` |
+| Übernehmen | ein Projekt gewählt ist | `PATCH /api/projects/<id>` mit gewähltem Port und Baudrate (nur gesetzte Felder) |
+| Clear | ein Projekt gewählt ist (mit Rückfrage) | `POST /api/projects/<id>/clear` |
+| Projekt anlegen / ändern / löschen | anlegen immer, die anderen mit gewähltem Projekt (Löschen mit Rückfrage) | `POST`, `PATCH`, `DELETE /api/projects` |
 | Daemon beenden | solange der Daemon nicht beendet ist (mit Rückfrage) | `POST /api/shutdown` mit Anlass `Web-UI` |
 
 Die Portliste kommt von `/api/ports` und lässt sich neu laden. Im Zustand
@@ -85,9 +140,10 @@ Die Portliste kommt von `/api/ports` und lässt sich neu laden. Im Zustand
 der letzte Fehler und der Verbindungszustand zum Daemon stehen daneben. Fehler
 von Aktionen erscheinen als Hinweis-Einblendung.
 
-Die Sendezeile schickt Text per `POST /api/send` mit gewähltem Zeilenende
-(CRLF, LF oder keins) und blättert mit ↑/↓ im Verlauf der letzten 50
-Eingaben. „Marker“ schreibt den Text per `POST /api/mark` in die History.
+Die Sendezeile schickt Text per `POST /api/send?project=<id>` mit gewähltem
+Zeilenende (CRLF, LF oder keins) und blättert mit ↑/↓ im Verlauf der letzten
+50 Eingaben. „Marker“ schreibt den Text per `POST /api/mark?project=<id>` in
+die History des Projekts.
 
 ### Zustand „beendet“
 
@@ -101,15 +157,18 @@ Dasselbe tritt ein, wenn `shutdown` ohne eigenen Knopfdruck eintrifft
 Im Zustand „beendet“ ist der WebSocket geschlossen, der Verbindungszustand
 lautet „Daemon: beendet“, das Zustandsabzeichen „beendet“, und ein Banner
 nennt den Neustart mit `./run.sh`. Alle Bedienelemente, die die API brauchen
-(Portwahl, Freigeben, Zurückholen, Reset, Übernehmen, Senden, Marker,
-Sitzungsauswahl, Daemon beenden), sind gesperrt. „Erneut verbinden“ prüft
+(Projektwahl und -verwaltung, Portwahl, Freigeben, Zurückholen, Reset,
+Übernehmen, Clear, Senden, Marker, Sitzungsauswahl, Daemon beenden), sind
+gesperrt, die Projektliste lädt nicht mehr nach. „Erneut verbinden“ prüft
 `/api/status`; nur bei einer Antwort kehrt die UI in die Live-Ansicht
-zurück (Status, Sitzungen und Ports neu laden, WebSocket neu verbinden),
-sonst erscheint ein Hinweis.
+zurück (Projektliste übernehmen, Status, Sitzungen und Ports neu laden,
+WebSocket neu verbinden; ist das Projekt weg, wählt sie ein anderes bzw.
+zeigt den Leerzustand), sonst erscheint ein Hinweis.
 
 ## Einstellungen im Browser
 
-Level- und Quellenfilter, Zeilenende und Freigabe-Timeout liegen in
-`localStorage` (ein Schlüssel). Fehlt der Speicher, funktioniert die UI
-ohne diese Merkhilfe. Alles andere (Suche, Ansicht) beginnt bei jedem Laden
-neu.
+Level- und Quellenfilter, Zeilenende, Freigabe-Timeout und die Projektwahl
+(`project`, `projectName`) liegen in `localStorage` (ein Schlüssel). Fehlt der
+Speicher, funktioniert die UI ohne diese Merkhilfe. Die Projektwahl steht
+zusätzlich im URL-Hash ([[#Projekte]]). Alles andere (Suche, Ansicht) beginnt
+bei jedem Laden neu.

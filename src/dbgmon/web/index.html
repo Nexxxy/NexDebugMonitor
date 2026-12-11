@@ -22,10 +22,19 @@
       <span id="version" class="muted"></span>
       <span class="divider"></span>
       <button id="btn-shutdown" type="button" class="danger shutdown"
-              title="Daemon beenden – gibt den COM-Port frei (Neustart mit ./run.sh)">Daemon beenden</button>
+              title="Daemon beenden – gibt alle COM-Ports frei (Neustart mit ./run.sh)">Daemon beenden</button>
     </div>
 
     <div class="bar controls">
+      <span class="project-pick">
+        <label for="project-select">Projekt</label>
+        <span id="project-dot" class="dot state-unknown" aria-hidden="true"></span>
+        <select id="project-select" title="Projekt wählen"></select>
+      </span>
+      <button id="btn-project-add" type="button" class="icon" title="Projekt anlegen" aria-label="Projekt anlegen">&#xFF0B;</button>
+      <button id="btn-project-edit" type="button" class="icon" title="Projekt ändern (Name, Port, Baudrate)" aria-label="Projekt ändern">&#x270E;</button>
+      <button id="btn-project-delete" type="button" class="icon danger" title="Projekt samt Zeilen und Sitzungen löschen" aria-label="Projekt löschen">&#x1F5D1;</button>
+      <span class="divider"></span>
       <label>Port
         <select id="port-select"></select>
       </label>
@@ -44,7 +53,7 @@
         <option value="460800"></option>
         <option value="921600"></option>
       </datalist>
-      <button id="config-apply" type="button" title="Port und Baudrate setzen (PUT /api/config)">Übernehmen</button>
+      <button id="config-apply" type="button" title="Port und Baudrate des Projekts setzen (öffnet den Port neu)">Übernehmen</button>
       <span class="divider"></span>
       <label title="Dauer der Freigabe in Sekunden (1–3600)">Timeout (s)
         <input id="release-timeout" type="number" min="1" max="3600" step="1" value="120" class="num">
@@ -53,6 +62,9 @@
       <button id="btn-acquire" type="button" title="Freigabe beenden, Port wieder öffnen">Zurückholen</button>
       <span class="divider"></span>
       <button id="btn-reset" type="button" class="danger" title="Board über RTS zurücksetzen">Reset</button>
+      <span class="divider"></span>
+      <button id="btn-clear" type="button" class="danger"
+              title="Alle Zeilen und Sitzungen des Projekts endgültig löschen">Clear</button>
     </div>
 
     <div class="bar filters">
@@ -85,9 +97,16 @@
 
   <div id="daemon-down" class="daemon-down" role="alert" hidden>
     <strong>Daemon beendet.</strong>
-    <span>Der COM-Port ist freigegeben, die Web-UI hat keine Verbindung mehr. Neustart mit
+    <span>Alle COM-Ports sind freigegeben, die Web-UI hat keine Verbindung mehr. Neustart mit
       <code>./run.sh</code>, danach „Erneut verbinden“.</span>
     <button id="btn-reconnect" type="button">Erneut verbinden</button>
+  </div>
+
+  <div id="no-project" class="no-project" role="status" hidden>
+    <strong>Kein Projekt.</strong>
+    <span>Ein Projekt bündelt eine serielle Verbindung mit ihren Zeilen und Sitzungen. Anlegen hier
+      oder per CLI mit <code>dbgmon project add NAME --port COMx</code>.</span>
+    <button id="btn-create-first" type="button">Projekt anlegen</button>
   </div>
 
   <div id="view-banner" class="view-banner" hidden>
@@ -118,6 +137,25 @@
     <button id="btn-send" type="button">Senden</button>
     <button id="btn-mark" type="button" title="Text als Marker in die History schreiben (wird nicht gesendet)">Marker</button>
   </footer>
+
+  <dialog id="project-dialog" aria-labelledby="pd-title">
+    <form id="project-form" method="dialog">
+      <h2 id="pd-title">Projekt anlegen</h2>
+      <label for="pd-name">Name</label>
+      <input id="pd-name" type="text" maxlength="40" required spellcheck="false" autocomplete="off"
+             placeholder="z. B. wetterstation">
+      <label for="pd-port">Port</label>
+      <input id="pd-port" type="text" list="pd-port-list" spellcheck="false" autocomplete="off">
+      <datalist id="pd-port-list"></datalist>
+      <label for="pd-baud">Baud</label>
+      <input id="pd-baud" type="number" min="1" step="1" list="baud-list" class="num-wide">
+      <p id="pd-error" class="dialog-error" role="alert" hidden></p>
+      <div class="dialog-buttons">
+        <button id="pd-cancel" type="button">Abbrechen</button>
+        <button id="pd-submit" type="submit">Anlegen</button>
+      </div>
+    </form>
+  </dialog>
 
   <div id="toasts" aria-live="polite"></div>
 </body>

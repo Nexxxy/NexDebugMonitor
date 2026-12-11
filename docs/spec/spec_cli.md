@@ -15,6 +15,15 @@ ein dünner Client der REST-API — jeder Befehl entspricht einem Endpunkt aus
 
 - Die CLI findet den Daemon über die Umgebungsvariable `DBGMON_URL`, sonst
   über `http://127.0.0.1:3333`.
+- Das Projekt wählt die globale Option `-p/--project NAME|UUID`, Vorgabe aus
+  der Umgebungsvariable `DBGMON_PROJECT`. Sie ist für alle projektbezogenen
+  Befehle **Pflicht**; fehlt sie, endet der Befehl mit Exit 4 und einer
+  Fehlermeldung, die `-p` und `DBGMON_PROJECT` nennt und die vorhandenen
+  Projekte auflistet. Projektbezogen sind `lines`, `tail`, `wait`, `sessions`,
+  `session`, `send`, `mark`, `release`, `acquire`, `reset`, `clear` und
+  `flash`; bei `release` und `flash` genügt `--port` statt Projekt. Bei
+  `status` ist die Projektangabe optional (s. u.). `-p` steht vor oder nach
+  dem Befehl.
 - Ausgabe standardmäßig als lesbarer Text, mit `--json` als JSON (eine
   Zeile je Datensatz, Felder wie in [[spec_rest#Datenobjekte]]). `--json`
   steht vor oder nach dem Befehl (`dbgmon --json status`,
@@ -39,7 +48,7 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 - Das Level ist nur dann farbig, wenn stdout ein Terminal ist und die
   Umgebungsvariable `NO_COLOR` nicht gesetzt ist; in Pipes und Dateien steht
   nie ein Escape-Code.
-- Zustand, Ports und Sitzungen erscheinen als Textzeilen; `session` und
+- Zustand, Ports, Projekte und Sitzungen erscheinen als Textzeilen; `session` und
   `sessions` zeigen Zeitraum, Grund, Port, Zeilen-IDs und Zähler je Sitzung.
 
 ## Vertrag
@@ -48,10 +57,14 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 
 | Befehl | Endpunkt |
 |---|---|
-| `dbgmon serve [--port COM3] [--baud 115200] [--http-port 3333] [--db PATH]` | startet Daemon und Web-UI |
-| `dbgmon status` | `GET /api/status` |
+| `dbgmon serve [--project NAME] [--port COM3] [--baud 115200] [--http-port 3333] [--db PATH]` | startet Daemon und Web-UI |
+| `dbgmon status` | ohne Projekt `GET /api/status` (alle Projekte tabellarisch), mit Projekt `GET /api/projects/{p}` |
 | `dbgmon ports` | `GET /api/ports` |
-| `dbgmon config [--port COM5] [--baud B]` | `PUT /api/config` |
+| `dbgmon projects` | `GET /api/projects` |
+| `dbgmon project add NAME [--port COM3] [--baud B]` | `POST /api/projects` |
+| `dbgmon project set PROJEKT [--name N] [--port COM5] [--baud B]` | `PATCH /api/projects/{p}` |
+| `dbgmon project rm PROJEKT [--yes]` | `DELETE /api/projects/{p}` |
+| `dbgmon clear [--yes]` | `POST /api/projects/{p}/clear` |
 | `dbgmon lines [--last N] [--after ID] [--before ID] [--since T] [--until T] [--session S] [--level L] [--source S] [--grep RE]` | `GET /api/lines` |
 | `dbgmon tail [-f] [-n N] [--level L] [--grep RE]` | `GET /api/lines`, mit `-f` danach `WS /api/stream` |
 | `dbgmon wait PATTERN [--timeout S] [--fail RE] [--fail-on-error] [--after ID]` | `GET /api/wait` |
@@ -66,17 +79,44 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 | `dbgmon flash [--timeout S] [--port COMn] -- BEFEHL …` | Flash-Hook nach [[spec_rest#Flash-Hook (Vertrag für Flash-Werkzeuge)]] um BEFEHL |
 
 `dbgmon serve` startet den Daemon im Vordergrund und lauscht auf
-`127.0.0.1:<http-port>`. Ohne `--port` und `--baud` übernimmt es die zuletzt
-gespeicherte Konfiguration (Standard-Baudrate 115200); `--port`/`--baud`
-werden gespeichert. Die History-Datenbank liegt unter `--db`, sonst unter
+`127.0.0.1:<http-port>`. Ohne `--port` und `--baud` übernimmt jedes Projekt
+seine gespeicherte Konfiguration (Standard-Baudrate 115200), und **alle**
+Projekte starten ihre Verbindung. `--port` und `--baud` gelten für das
+Projekt `--project NAME` (es wird angelegt, falls es fehlt) und werden
+gespeichert. Ohne `--project` gilt: Ist keins vorhanden, wird `default`
+angelegt (mit `--port`/`--baud`, falls angegeben); ist genau ein Projekt
+vorhanden, gelten `--port`/`--baud` für dieses; sind mehrere vorhanden, endet
+`serve` nur dann mit einem Fehler (Exit 4, der die Projekte auflistet), wenn
+`--port` oder `--baud` ohne `--project` kommen — ohne beide starten alle
+Projekte unverändert. Die History-Datenbank liegt unter `--db`, sonst unter
 `DBGMON_DB`, sonst unter `%LOCALAPPDATA%\dbgmon\history.db` (ohne
 `LOCALAPPDATA`: `~/.local/share/dbgmon/history.db`).
+
+`dbgmon status` ohne Projekt (weder `-p` noch `DBGMON_PROJECT`) zeigt alle
+Projekte als Tabelle und die Version des Daemons; mit Projekt zeigt es die
+Felder dieses Projekts (Name, UUID, Zustand, Port, Baudrate, Sitzung, letzte
+ID, Lease, letzter Fehler).
+
+`dbgmon project add` legt das Projekt an und startet seine Verbindung;
+`project set` ändert Name, Port oder Baudrate (die Projektangabe ist hier das
+Positionsargument, nicht `-p`). Ohne `--name`, `--port` und `--baud` endet
+`project set` mit Exit 4 („nichts zu ändern“).
+
+`project rm` und `clear` fragen vor dem Löschen nach: Die Frage steht auf
+stderr, die Vorgabe ist „nein“, als Ja gelten `j`, `ja`, `y` und `yes`
+(ohne Beachtung der Schreibweise). `--yes` überspringt die Rückfrage. Ohne
+Bestätigung passiert nichts (Exit 4); läuft der Befehl ohne Terminal und
+ohne `--yes`, gibt er einen Hinweis auf `--yes` aus und endet mit Exit 4.
+`clear` löscht **alle** Zeilen und Sitzungen des Projekts.
 
 `dbgmon tail` zeigt die letzten `-n`/`--last` Zeilen (Standard 20); mit `-f`
 liest es danach live weiter, bis Strg+C (Exit 0) oder der Daemon wegfällt
 (Exit 3). Beendet der Daemon sich über `POST /api/shutdown` (Nachricht
 `shutdown`), endet `tail -f` mit Exit 3 und der Meldung „Daemon wurde
-beendet“.
+beendet“. Wird der Verlauf des Projekts gelöscht (Nachricht `cleared`),
+gibt `tail -f` einen Hinweis auf stderr aus und liest weiter; wird das
+Projekt gelöscht (Nachricht `project_deleted`), endet es mit Exit 4 und der
+Meldung „Projekt wurde gelöscht“.
 
 `dbgmon shutdown` beendet den Daemon und endet mit Exit 0, sobald er die
 Anforderung angenommen hat; ist er nicht erreichbar, mit Exit 3.
@@ -87,16 +127,27 @@ Prozess danach länger als 15 s, beendet ihn eine Notbremse hart mit Exit 4.
 Fehlschlag und Timeout melden sich als Hinweis auf stderr. `--timeout` ist
 eine positive Zahl; der Wertebereich 0,1–600 gilt serverseitig.
 
-`dbgmon release` meldet bei `released: false` (der `--port` passt nicht zum
-konfigurierten Port) einen Hinweis und endet mit Exit 0.
+`dbgmon release` gibt das Projekt per `-p` oder, über `--port`, per Port an
+(Endpunkt `POST /api/port/release` in [[spec_rest]]). **`--port` gewinnt:** Ist
+es gegeben, wird ein Projekt aus `-p` bzw. `DBGMON_PROJECT` nicht mitgeschickt.
+Es meldet bei `released: false` (kein Projekt hat diesen Port) einen Hinweis
+und endet mit Exit 0.
 
-`dbgmon flash` folgt dem Flash-Hook-Vertrag: Ist der Daemon nicht
-erreichbar, läuft BEFEHL trotzdem (mit Hinweiszeile). Hat der Daemon
+`dbgmon flash` folgt dem Flash-Hook-Vertrag. Der Flash-Port ist `--port`;
+fehlt er, ist es der konfigurierte Port des Projekts aus `-p` bzw.
+`DBGMON_PROJECT` (das Projekt wird per `GET /api/projects/{p}` gelesen, hat es
+keinen Port, läuft BEFEHL ohne Monitor weiter). Mit `--port` schickt `flash`
+nur den Port (ein `-p` gilt dann nicht); mit `-p` ohne `--port` schickt es
+Projekt und Port. Fehlen beide, endet `flash` mit Exit 4. Den Port holt
+`flash` über die Projekt-`id` aus der `release`-Antwort zurück. Ist der Daemon
+nicht erreichbar, läuft BEFEHL trotzdem (mit Hinweiszeile). Hat der Daemon
 freigegeben, holt `flash` den Port **immer** zurück — auch wenn BEFEHL
-fehlschlägt oder abgebrochen wird. Bei erreichbarem Daemon schreibt es vor
-und nach BEFEHL einen Marker (`flash start` / `flash end rc=<code>`) in die
-History; hat BEFEHL keinen Exit-Code geliefert (Abbruch), lautet der Marker
-`flash end rc=?`.
+fehlschlägt oder abgebrochen wird. Marker schreibt es nur, wenn der Daemon
+freigegeben hat: `flash start` nach der erfolgreichen Freigabe und
+`flash end rc=<code>` nach BEFEHL, jeweils vor dem `acquire`, in die History
+des freigegebenen Projekts; hat BEFEHL keinen Exit-Code geliefert (Abbruch),
+lautet der Marker `flash end rc=?`. Ohne Freigabe (kein Monitor, Port
+unbekannt) entstehen keine Marker.
 
 - `--timeout` (Lease, 1–3600 s) wird lokal geprüft, ein Wert außerhalb ist
   ein Parameterfehler (Exit 4). Fehlt BEFEHL, endet `flash` mit Exit 4.

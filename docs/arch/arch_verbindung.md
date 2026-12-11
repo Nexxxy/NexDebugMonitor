@@ -10,6 +10,14 @@ Ist-Stand: wie `link.py` den COM-Port besitzt, öffnet, liest, freigibt und
 wieder verbindet. Die verbindlichen Zustände und Endpunkte stehen in
 [[spec_rest#Port-Zustände]]; Überblick über die Module in [[arch_system]].
 
+Jedes Projekt besitzt genau **einen** `Link` mit eigenem Worker-Thread,
+Zustand und Lease; mehrere COM-Ports laufen so parallel und unabhängig
+voneinander. Der `Monitor` des Projekts ist der `LinkListener` seines Links
+(`Monitor(store, project, serial_factory, retry_interval, clock)`, `project` ist
+der Datensatz mit `id`, `name`, `port`, `baud`, `created`); die
+Port-Konflikt-Prüfung zwischen Projekten liegt nicht im Link, sondern im
+`ProjectManager` ([[arch_api#Projektverwaltung]]).
+
 ## Module
 
 | Teil | Aufgabe |
@@ -87,7 +95,11 @@ nicht zurück. Ein Port-Name mit `://` (z. B. `loop://`) geht über
 
 ## Ereignisse an den Monitor
 
-Der Link ruft den `LinkListener` (der `Monitor`) im Worker-Thread:
+Der Link ruft den `LinkListener` (der `Monitor` des Projekts) im
+Worker-Thread. Jeder Rückruf, der Zeilen oder Sitzungen erzeugt, läuft unter
+der Sperre des Monitors; dieselbe Sperre hält `clear`, sodass Clear, ein
+Sitzungswechsel und eine Zeile nie ineinandergreifen
+([[arch_protokoll#Clear]]).
 
 | Rückruf | Wirkung im Monitor |
 |---|---|

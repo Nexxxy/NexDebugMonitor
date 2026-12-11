@@ -20,6 +20,7 @@ from typing import Any
 DEFAULT_URL = "http://127.0.0.1:3333"
 URL_ENV = "DBGMON_URL"
 URL_OFF = "off"
+PROJECT_ENV = "DBGMON_PROJECT"
 
 CONNECT_TIMEOUT_S = 5.0
 READ_TIMEOUT_S = 30.0
@@ -121,11 +122,20 @@ class Client:
     def get(self, path: str, query: dict[str, Any] | None = None, timeout: float = READ_TIMEOUT_S) -> Any:
         return self.request("GET", path, query=query, timeout=timeout)
 
-    def post(self, path: str, body: dict[str, Any] | None = None, timeout: float = READ_TIMEOUT_S) -> Any:
-        return self.request("POST", path, body=body, timeout=timeout)
+    def post(
+        self,
+        path: str,
+        body: dict[str, Any] | None = None,
+        query: dict[str, Any] | None = None,
+        timeout: float = READ_TIMEOUT_S,
+    ) -> Any:
+        return self.request("POST", path, query=query, body=body, timeout=timeout)
 
-    def put(self, path: str, body: dict[str, Any] | None = None, timeout: float = READ_TIMEOUT_S) -> Any:
-        return self.request("PUT", path, body=body, timeout=timeout)
+    def patch(self, path: str, body: dict[str, Any], timeout: float = READ_TIMEOUT_S) -> Any:
+        return self.request("PATCH", path, body=body, timeout=timeout)
+
+    def delete(self, path: str, timeout: float = READ_TIMEOUT_S) -> Any:
+        return self.request("DELETE", path, timeout=timeout)
 
     # ------------------------------------------------------------------ WebSocket
 
@@ -135,6 +145,11 @@ class Client:
         return urllib.parse.urlunsplit(
             (scheme, parts.netloc, parts.path + "/api/stream", _query_string(query), "")
         )
+
+
+def project_path(ref: str, suffix: str = "") -> str:
+    """``/api/projects/{p}`` mit URL-kodierter Projektangabe (Name oder ``id``)."""
+    return f"/api/projects/{urllib.parse.quote(ref, safe='')}{suffix}"
 
 
 def _query_string(query: dict[str, Any]) -> str:

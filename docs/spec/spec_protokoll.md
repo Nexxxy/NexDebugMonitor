@@ -12,7 +12,9 @@ Die Umsetzung steht in [[arch]], die Begründung in [[decisions]].
 
 ## Geltungsbereich
 
-Jeder Byte-Strom, der über die serielle Verbindung ankommt. Der Parser
+Jeder Byte-Strom, der über die serielle Verbindung eines Projekts ankommt;
+jedes Projekt hat eine eigene Verbindung mit eigenem Parser (s. [[spec_rest]]).
+Der Parser
 setzt kein bestimmtes Format voraus: Was er nicht erkennt, wird als
 Rohtext ohne Level gespeichert, nie verworfen.
 
@@ -58,7 +60,7 @@ Die Farbe `<c>` bestimmt das Level:
 
 | Feld | Inhalt |
 |---|---|
-| `id` | fortlaufende Nummer, über alle Sitzungen eindeutig und steigend |
+| `id` | fortlaufende Nummer, über alle Sitzungen und alle Projekte eindeutig und steigend |
 | `ts` | Empfangszeit auf dem PC (ISO 8601, lokale Zeit mit Offset) |
 | `session` | Nummer der Sitzung (s. u.) |
 | `source` | `device` (vom Board), `host` (Marker/Gesendetes vom PC), `system` (Ereignisse des Monitors: verbunden, freigegeben, Boot erkannt) |
@@ -80,9 +82,11 @@ Sitzung beginnt (Grund in Klammern, Feld `reason` der Sitzung), wenn
 3. der Boot-Marker der Lib ankommt (`boot_marker`): eine Lib-Zeile mit Level
    `info` und dem Text `#NEXLOG BOOT reason=<grund>`, wobei `<grund>` der
    Wert von `esp_reset_reason()` ist. Der Grund wird als `boot_reason` an
-   der Sitzung gespeichert, oder
+   der Sitzung gespeichert,
 4. `device_ms` gegenüber der vorigen Lib-Zeile um **mehr als 1000 ms**
-   zurückspringt (`millis_jump`).
+   zurückspringt (`millis_jump`), oder
+5. der Verlauf des Projekts bei offener Verbindung gelöscht wird (`clear`,
+   s. `POST /api/projects/{p}/clear` in [[spec_rest]]).
 
 Besonderheiten:
 
@@ -95,6 +99,9 @@ Besonderheiten:
 - Mit jedem Sitzungsbeginn wird die Referenz für den Zeitsprung
   zurückgesetzt; die erste Lib-Zeile einer Sitzung löst nie einen
   Rücksprung aus.
+- `clear` verwirft alle Sitzungen des Projekts; die neue Sitzung ist dann
+  Nummer 1. Ist die Verbindung beim Löschen nicht offen, beginnt Sitzung 1
+  mit dem nächsten Verbindungsaufbau (`connect`).
 
 Jeder Sitzungsbeginn erzeugt eine `system`-Zeile
 `Sitzung <nr> beginnt (<grund>[, reason=<boot_reason>])`; sie ist die erste
@@ -106,8 +113,8 @@ Zeile der neuen Sitzung.
   die eine Sitzung auslöst (`rst:0x…`, Boot-Marker, Zeile mit Zeitsprung),
   ist deren erste Gerätezeile. Zeilen vor der ersten Sitzung (leere
   History) haben `session: null`.
-- Sitzungsnummern beginnen bei 1 und steigen fortlaufend. `current` ist die
-  höchste Sitzungsnummer.
+- Sitzungsnummern gelten je Projekt: Sie beginnen bei 1 und steigen
+  fortlaufend. `current` ist die höchste Sitzungsnummer des Projekts.
 - `end` einer Sitzung wird gesetzt, wenn die nächste Sitzung beginnt; die
   laufende (höchste) hat `end: null`.
 - Die `counts` der Sitzung zählen nur `device`-Zeilen, je Level (einschließlich

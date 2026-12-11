@@ -1,15 +1,22 @@
 """FastAPI-App: REST-Endpunkte, ``/api/wait`` (Long-Poll), ``WS /api/stream``, Web-UI.
 
-Vertrag: docs/spec/spec_rest.md. Ereignisse aus dem Lese-Thread gelangen über
-``loop.call_soon_threadsafe`` in die asyncio-Welt (``Hub``). Wartende (``wait``,
-WebSocket) werden nur geweckt und lesen die neuen Zeilen dann aus dem Store — so ist
-die Reihenfolge immer die der ``id`` und es geht nichts verloren.
+Vertrag: docs/spec/spec_rest.md. Der Daemon verwaltet mehrere Projekte
+(``ProjectManager``); projektbezogene Endpunkte verlangen den Query-Parameter
+``project`` (``id`` oder ``name``).
 
-Beenden (``POST /api/shutdown``): system-Zeile schreiben, antworten, danach als
-Hintergrund-Aufgabe der Antwort ``Hub.close()`` (offene ``wait`` enden mit
+Ereignisse der Monitore gelangen über den ``Hub`` in die asyncio-Welt: Er verteilt je
+Projekt an die Subscriber dieses Projekts. Wartende (``wait``, WebSocket) werden nur
+geweckt und lesen neue Zeilen dann aus dem Store — so ist die Reihenfolge immer die der
+``id`` und es geht nichts verloren. Nicht-Zeilen-Ereignisse (``status``, ``cleared``,
+``project_deleted``) legt der Hub im veröffentlichenden Thread zusammen mit der
+damaligen ``last_id`` ab; der WebSocket sendet erst die Zeilen bis zu dieser Grenze,
+dann das Ereignis. Damit kommt ``cleared`` vor allen Zeilen der neuen Sitzung.
+
+Beenden (``POST /api/shutdown``): je Projekt eine system-Zeile schreiben, antworten,
+danach als Hintergrund-Aufgabe der Antwort ``Hub.close()`` (offene ``wait`` enden mit
 ``timeout``, WebSocket-Clients bekommen ``{"type": "shutdown"}`` und werden
-geschlossen), kurz auf das Ende dieser Wartenden warten, Monitor stoppen (Port zu)
-und zuletzt ``on_shutdown`` aufrufen — ``dbgmon serve`` beendet damit uvicorn; den
+geschlossen), kurz auf das Ende dieser Wartenden warten, alle Monitore stoppen (Ports
+zu) und zuletzt ``on_shutdown`` aufrufen — ``dbgmon serve`` beendet damit uvicorn; den
 Store schließt ``serve`` nach dem Ende von uvicorn.
 """
 
@@ -18,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
@@ -25,7 +33,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -35,9 +43,11 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import __version__
 from .link import LinkError
 from .monitor import Monitor
 from .parser import ALL_LEVELS, levels_at_least
+from .projects import ProjectError, ProjectManager
 from .store import SOURCES, LineFilter, epoch_of
 
 WEB_DIR = Path(__file__).parent / "web"
@@ -46,13 +56,38 @@ WAIT_LINES_MAX = 10000
 WAIT_DEFAULT_SOURCES = ("device", "host")
 SHUTDOWN_DEFAULT_REASON = "API"
 SHUTDOWN_DRAIN_S = 3.0  # so lange auf das Ende offener wait-/WebSocket-Aufrufe warten
+WS_CLOSE_NORMAL = 1000
 WS_CLOSE_GOING_AWAY = 1001
+WS_CLOSE_POLICY = 1008
+PENDING_EVENTS_MAX = 100  # je Subscriber; darüber fallen die ältesten status-Ereignisse weg
 
 log = logging.getLogger(__name__)
 
 ShutdownHook = Callable[[], None]
 
-_LINK_ERROR_STATUS = {"port_not_connected": 409, "no_port_configured": 409, "internal": 500}
+_ERROR_STATUS = {
+    "invalid_param": 400,
+    "not_found": 404,
+    "port_not_connected": 409,
+    "no_port_configured": 409,
+    "port_in_use": 409,
+    "name_taken": 409,
+    "internal": 500,
+}
+
+MISSING_PROJECT = "Parameter project fehlt (id oder name des Projekts)"
+
+
+_NO_CACHE = {"Cache-Control": "no-cache"}
+
+
+class _NoCacheStaticFiles(StaticFiles):
+    """Statische Dateien der Web-UI mit ``Cache-Control: no-cache`` (Revalidierung per ETag)."""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Any:
+        response = super().file_response(*args, **kwargs)
+        response.headers.update(_NO_CACHE)
+        return response
 
 
 class ApiError(Exception):
@@ -69,19 +104,49 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
 
 # ---------------------------------------------------------------------- Hub
 
+Event = tuple[int, str, dict[str, Any]]  # (last_id beim Veröffentlichen, kind, payload)
+
 
 class Subscriber:
-    def __init__(self) -> None:
+    """Ein Wartender auf die Ereignisse eines Projekts."""
+
+    def __init__(self, project_id: str, keep_events: bool) -> None:
+        self.project_id = project_id
+        self.keep_events = keep_events
         self.event = asyncio.Event()
-        self.statuses: deque[dict[str, Any]] = deque(maxlen=100)
+        self.deleted = False  # Projekt wurde gelöscht
+        self._events: deque[Event] = deque()
+        self._lock = threading.Lock()
+
+    def push(self, boundary: int, kind: str, payload: dict[str, Any]) -> None:
+        """Ereignis ablegen (beliebiger Thread)."""
+        if kind == "project_deleted":
+            self.deleted = True
+        if not self.keep_events:
+            return
+        with self._lock:
+            if kind == "status" and len(self._events) >= PENDING_EVENTS_MAX:
+                for i, (_, old_kind, _) in enumerate(self._events):
+                    if old_kind == "status":
+                        del self._events[i]
+                        break
+            self._events.append((boundary, kind, payload))
+
+    def take(self) -> list[Event]:
+        with self._lock:
+            events = list(self._events)
+            self._events.clear()
+        return events
 
 
 class Hub:
-    """Brücke vom Lese-Thread in die Event-Loop."""
+    """Brücke von den Lese-/API-Threads in die Event-Loop, je Projekt verteilt."""
 
-    def __init__(self) -> None:
+    def __init__(self, last_id: Callable[[], int]) -> None:
+        self._last_id = last_id
         self._loop: asyncio.AbstractEventLoop | None = None
         self._subs: set[Subscriber] = set()
+        self._lock = threading.Lock()
         self.closing = False  # Daemon wird beendet: Wartende sollen aufhören
 
     def attach(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -93,7 +158,9 @@ class Hub:
     def close(self) -> None:
         """Alle Wartenden wecken; sie sehen ``closing`` und beenden sich (nur im Loop-Thread)."""
         self.closing = True
-        for sub in self._subs:
+        with self._lock:
+            subs = list(self._subs)
+        for sub in subs:
             sub.event.set()
 
     async def drained(self, timeout: float) -> bool:
@@ -105,33 +172,50 @@ class Hub:
             await asyncio.sleep(0.02)
         return True
 
-    def publish_threadsafe(self, kind: str, payload: dict[str, Any]) -> None:
+    def publish(self, project_id: str, kind: str, payload: dict[str, Any]) -> None:
+        """Listener des ``ProjectManager`` (beliebiger Thread)."""
+        with self._lock:
+            subs = [s for s in self._subs if s.project_id == project_id]
+        if not subs:
+            return
+        if kind != "line":
+            boundary = self._last_id()
+            for sub in subs:
+                sub.push(boundary, kind, payload)
         loop = self._loop
         if loop is None:
             return
         with suppress(RuntimeError):  # Loop bereits geschlossen
-            loop.call_soon_threadsafe(self._dispatch, kind, payload)
+            loop.call_soon_threadsafe(self._wake, subs)
 
-    def _dispatch(self, kind: str, payload: dict[str, Any]) -> None:
-        for sub in self._subs:
-            if kind == "status":
-                sub.statuses.append(payload)
+    @staticmethod
+    def _wake(subs: list[Subscriber]) -> None:
+        for sub in subs:
             sub.event.set()
 
     @asynccontextmanager
-    async def subscription(self) -> AsyncIterator[Subscriber]:
-        sub = Subscriber()
-        self._subs.add(sub)
+    async def subscription(self, project_id: str, keep_events: bool = False) -> AsyncIterator[Subscriber]:
+        sub = Subscriber(project_id, keep_events)
+        with self._lock:
+            self._subs.add(sub)
         try:
             yield sub
         finally:
-            self._subs.discard(sub)
+            with self._lock:
+                self._subs.discard(sub)
 
 
 # ---------------------------------------------------------------------- Request-Bodies
 
 
-class ConfigBody(BaseModel):
+class ProjectCreateBody(BaseModel):
+    name: str
+    port: Annotated[str, Field(min_length=1)] | None = None
+    baud: Annotated[int, Field(gt=0)] | None = None
+
+
+class ProjectPatchBody(BaseModel):
+    name: str | None = None
     port: Annotated[str, Field(min_length=1)] | None = None
     baud: Annotated[int, Field(gt=0)] | None = None
 
@@ -199,6 +283,20 @@ def _int_param(name: str, value: str | None) -> int | None:
         raise ApiError(400, "invalid_param", f"{name} muss eine Ganzzahl sein") from exc
 
 
+def _resolve_project(manager: ProjectManager, ref: str | None) -> Monitor:
+    if not ref:
+        raise ApiError(400, "invalid_param", MISSING_PROJECT)
+    return manager.get(ref)
+
+
+def _project_param(request: Request, project: str | None = None) -> Monitor:
+    """Pflichtparameter ``project`` (Query) → Monitor des Projekts."""
+    return _resolve_project(request.app.state.manager, project)
+
+
+ProjectDep = Annotated[Monitor, Depends(_project_param)]
+
+
 def _validation_message(exc: RequestValidationError) -> str:
     parts = []
     for err in exc.errors():
@@ -212,39 +310,39 @@ def _validation_message(exc: RequestValidationError) -> str:
 
 
 def create_app(
-    monitor: Monitor, web_dir: Path = WEB_DIR, on_shutdown: ShutdownHook | None = None
+    manager: ProjectManager, web_dir: Path = WEB_DIR, on_shutdown: ShutdownHook | None = None
 ) -> FastAPI:
     """App bauen; ``on_shutdown`` beendet nach ``POST /api/shutdown`` den HTTP-Server.
 
     ``on_shutdown`` wird im Event-Loop aufgerufen, nachdem die Antwort gesendet, alle
-    Wartenden beendet und der Monitor gestoppt ist (``dbgmon serve``: uvicorn
+    Wartenden beendet und alle Monitore gestoppt sind (``dbgmon serve``: uvicorn
     ``should_exit``). Ohne Hook bleibt der HTTP-Server stehen (Tests).
     """
-    hub = Hub()
-    store = monitor.store
+    store = manager.store
+    hub = Hub(lambda: store.last_id)
 
     async def shutdown_daemon() -> None:
         hub.close()
         if not await hub.drained(SHUTDOWN_DRAIN_S):
             log.warning("Beenden: offene wait-/WebSocket-Aufrufe enden nicht rechtzeitig")
-        await run_in_threadpool(monitor.stop)
+        await run_in_threadpool(manager.stop)
         if on_shutdown is not None:
             on_shutdown()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         hub.attach(asyncio.get_running_loop())
-        monitor.add_listener(hub.publish_threadsafe)
-        await run_in_threadpool(monitor.start)
+        manager.add_listener(hub.publish)
+        await run_in_threadpool(manager.start)
         try:
             yield
         finally:
-            monitor.remove_listener(hub.publish_threadsafe)
+            manager.remove_listener(hub.publish)
             hub.detach()
-            await run_in_threadpool(monitor.stop)
+            await run_in_threadpool(manager.stop)
 
-    app = FastAPI(title="debugMonitor", version=monitor.status()["version"], lifespan=lifespan)
-    app.state.monitor = monitor
+    app = FastAPI(title="debugMonitor", version=__version__, lifespan=lifespan)
+    app.state.manager = manager
     app.state.hub = hub
     app.state.shutting_down = False
 
@@ -254,9 +352,13 @@ def create_app(
     async def _api_error(_req: Request, exc: ApiError) -> JSONResponse:
         return _error(exc.status, exc.code, exc.message)
 
+    @app.exception_handler(ProjectError)
+    async def _project_error(_req: Request, exc: ProjectError) -> JSONResponse:
+        return _error(_ERROR_STATUS.get(exc.code, 500), exc.code, exc.message)
+
     @app.exception_handler(LinkError)
     async def _link_error(_req: Request, exc: LinkError) -> JSONResponse:
-        return _error(_LINK_ERROR_STATUS.get(exc.code, 500), exc.code, exc.message)
+        return _error(_ERROR_STATUS.get(exc.code, 500), exc.code, exc.message)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(_req: Request, exc: RequestValidationError) -> JSONResponse:
@@ -278,46 +380,74 @@ def create_app(
 
     # ------------------------------------------------------------------ Hilfen
 
-    def resolve_session(value: str | None) -> int | None:
+    def resolve_session(mon: Monitor, value: str | None) -> int | None:
         if value is None:
             return None
         if value == "current":
-            nr = store.current_session
+            nr = store.current_session(mon.project_id)
             if nr is None:
                 raise ApiError(404, "not_found", "es gibt noch keine Sitzung")
             return nr
         nr = _int_param("session", value)
-        if nr is None or store.get_session(nr) is None:
+        if nr is None or store.get_session(mon.project_id, nr) is None:
             raise ApiError(404, "not_found", f"Sitzung {value} gibt es nicht")
         return nr
 
-    # ------------------------------------------------------------------ REST
+    # ------------------------------------------------------------------ daemonweit
 
     @app.get("/api/status")
     def get_status() -> dict[str, Any]:
-        return monitor.status()
+        return {"version": __version__, "projects": manager.projects()}
 
     @app.get("/api/ports")
     def get_ports() -> dict[str, Any]:
-        open_port = monitor.open_port
+        users = manager.port_users()
         ports = []
         for p in sorted(list_ports.comports(), key=lambda p: p.device):
+            used_by = users.get(p.device.casefold())
             ports.append(
                 {
                     "port": p.device,
                     "description": p.description,
                     "hwid": p.hwid,
-                    "in_use": open_port is not None and p.device.casefold() == open_port.casefold(),
+                    "in_use": used_by is not None,
+                    "used_by": used_by,
                 }
             )
         return {"ports": ports}
 
-    @app.put("/api/config")
-    def put_config(body: ConfigBody) -> dict[str, Any]:
-        return monitor.configure(body.port, body.baud)
+    # ------------------------------------------------------------------ Projektverwaltung
+
+    @app.get("/api/projects")
+    def get_projects() -> dict[str, Any]:
+        return {"projects": manager.projects()}
+
+    @app.post("/api/projects", status_code=201)
+    def post_project(body: ProjectCreateBody) -> dict[str, Any]:
+        return manager.create(body.name, body.port, body.baud)
+
+    @app.get("/api/projects/{p}")
+    def get_project(p: str) -> dict[str, Any]:
+        return manager.get(p).status()
+
+    @app.patch("/api/projects/{p}")
+    def patch_project(p: str, body: ProjectPatchBody) -> dict[str, Any]:
+        return manager.update(p, body.name, body.port, body.baud)
+
+    @app.delete("/api/projects/{p}")
+    def delete_project(p: str) -> dict[str, Any]:
+        manager.delete(p)
+        return {"deleted": True}
+
+    @app.post("/api/projects/{p}/clear")
+    def post_clear(p: str) -> dict[str, Any]:
+        return manager.clear(p)
+
+    # ------------------------------------------------------------------ Zeilen, Sitzungen
 
     @app.get("/api/lines")
     def get_lines(
+        mon: ProjectDep,
         last: Annotated[int, Query(ge=1, le=10000)] = 100,
         after: int | None = None,
         before: int | None = None,
@@ -333,11 +463,12 @@ def create_app(
         last_id = store.last_id
         bound = last_id + 1 if before is None else min(before, last_id + 1)
         flt = LineFilter(
+            project=mon.project_id,
             after=after,
             before=bound,
             since=_epoch("since", since),
             until=_epoch("until", until),
-            session=resolve_session(session),
+            session=resolve_session(mon, session),
             levels=_levels(level),
             sources=_sources(source),
             grep=grep,
@@ -347,6 +478,7 @@ def create_app(
 
     @app.get("/api/wait")
     async def get_wait(
+        mon: ProjectDep,
         pattern: str,
         timeout: Annotated[float, Query(ge=0.1, le=600)] = 10,
         fail: str | None = None,
@@ -357,13 +489,16 @@ def create_app(
     ) -> dict[str, Any]:
         pat = _compile("pattern", pattern)
         fail_re = _compile("fail", fail) if fail is not None else None
-        flt = LineFilter(levels=_levels(level), sources=_sources(source) or WAIT_DEFAULT_SOURCES)
+        pid = mon.project_id
+        flt = LineFilter(project=pid, levels=_levels(level), sources=_sources(source) or WAIT_DEFAULT_SOURCES)
         t0 = time.monotonic()
         deadline = t0 + timeout
         result = "timeout"
         hit: dict[str, Any] | None = None
 
-        async with hub.subscription() as sub:
+        async with hub.subscription(pid) as sub:
+            if not manager.exists(pid):  # zwischen Auflösen und Abonnieren gelöscht
+                sub.deleted = True
             start = store.last_id if after is None else after
             cursor = start
             upto = start
@@ -383,7 +518,8 @@ def create_app(
                             result, hit = "match", line
                             break
                     cursor = batch[-1]["id"] if len(batch) == SCAN_BATCH else upto
-                if hit is not None or hub.closing:  # Daemon wird beendet: Antwort timeout
+                # Daemon wird beendet bzw. Projekt gelöscht: Antwort timeout
+                if hit is not None or hub.closing or sub.deleted:
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -393,7 +529,7 @@ def create_app(
 
         end_id = hit["id"] if hit is not None else upto
         lines, _ = await run_in_threadpool(
-            store.query_lines, LineFilter(after=start, before=end_id + 1), WAIT_LINES_MAX
+            store.query_lines, LineFilter(project=pid, after=start, before=end_id + 1), WAIT_LINES_MAX
         )
         return {
             "result": result,
@@ -404,40 +540,50 @@ def create_app(
         }
 
     @app.get("/api/sessions")
-    def get_sessions(last: Annotated[int, Query(ge=1, le=1000)] = 20) -> dict[str, Any]:
-        return {"sessions": store.list_sessions(last)}
+    def get_sessions(mon: ProjectDep, last: Annotated[int, Query(ge=1, le=1000)] = 20) -> dict[str, Any]:
+        return {"sessions": store.list_sessions(mon.project_id, last)}
 
     @app.get("/api/sessions/{nr}")
-    def get_session(nr: str) -> dict[str, Any]:
-        number = resolve_session(nr)
+    def get_session(mon: ProjectDep, nr: str) -> dict[str, Any]:
+        number = resolve_session(mon, nr)
         assert number is not None
-        sess = store.get_session(number)
+        sess = store.get_session(mon.project_id, number)
         if sess is None:
             raise ApiError(404, "not_found", f"Sitzung {nr} gibt es nicht")
         return sess
 
+    # ------------------------------------------------------------------ Port, Board
+
     @app.post("/api/send")
-    def post_send(body: SendBody) -> dict[str, Any]:
-        n, line = monitor.send(body.text, body.eol)
+    def post_send(mon: ProjectDep, body: SendBody) -> dict[str, Any]:
+        n, line = mon.send(body.text, body.eol)
         return {"sent_bytes": n, "line": line}
 
     @app.post("/api/mark")
-    def post_mark(body: MarkBody) -> dict[str, Any]:
-        return {"line": monitor.mark(body.text)}
+    def post_mark(mon: ProjectDep, body: MarkBody) -> dict[str, Any]:
+        return {"line": mon.mark(body.text)}
 
     @app.post("/api/port/release")
-    def post_release(body: ReleaseBody | None = None) -> dict[str, Any]:
+    def post_release(project: str | None = None, body: ReleaseBody | None = None) -> dict[str, Any]:
         body = body or ReleaseBody()
-        released = monitor.release(body.timeout_s, body.port)
-        return {"released": released, "status": monitor.status()}
+        not_released: dict[str, Any] = {"released": False, "project": None, "status": None}
+        if project:
+            mon: Monitor | None = manager.get(project)
+        elif body.port:
+            mon = manager.find_by_port(body.port)
+        else:
+            raise ApiError(400, "invalid_param", "project (Query) oder port (Body) fehlt")
+        if mon is None or not mon.release(body.timeout_s, body.port):
+            return not_released
+        return {"released": True, "project": mon.project_id, "status": mon.status()}
 
     @app.post("/api/port/acquire")
-    def post_acquire() -> dict[str, Any]:
-        return monitor.acquire()
+    def post_acquire(mon: ProjectDep) -> dict[str, Any]:
+        return mon.acquire()
 
     @app.post("/api/reset")
-    def post_reset() -> dict[str, Any]:
-        return monitor.reset()
+    def post_reset(mon: ProjectDep) -> dict[str, Any]:
+        return mon.reset()
 
     @app.post("/api/shutdown")
     async def post_shutdown(body: ShutdownBody | None = None) -> JSONResponse:
@@ -446,7 +592,7 @@ def create_app(
         if app.state.shutting_down:  # läuft schon
             return JSONResponse(content)
         app.state.shutting_down = True
-        await run_in_threadpool(monitor.announce_shutdown, reason)
+        await run_in_threadpool(manager.announce_shutdown, reason)
         # die Hintergrund-Aufgabe läuft erst, nachdem die Antwort gesendet ist
         return JSONResponse(content, background=BackgroundTask(shutdown_daemon))
 
@@ -457,33 +603,55 @@ def create_app(
         await ws.accept()
         qp = ws.query_params
         try:
+            mon = _resolve_project(manager, qp.get("project"))
             after = _int_param("after", qp.get("after"))
             grep = qp.get("grep")
             if grep is not None:
                 _compile("grep", grep)
             flt = LineFilter(
-                levels=_levels(qp.get("level")), sources=_sources(qp.getlist("source")), grep=grep
+                project=mon.project_id,
+                levels=_levels(qp.get("level")),
+                sources=_sources(qp.getlist("source")),
+                grep=grep,
             )
-        except ApiError as exc:
+        except (ApiError, ProjectError) as exc:
             await ws.send_json({"type": "error", "error": {"code": exc.code, "message": exc.message}})
-            await ws.close(code=1008)
+            await ws.close(code=WS_CLOSE_POLICY)
             return
 
-        async with hub.subscription() as sub:
+        pid = mon.project_id
+
+        async def send_lines(cursor: int, upto: int) -> int:
+            while cursor < upto:
+                batch = await run_in_threadpool(store.scan_lines, flt, cursor, upto, SCAN_BATCH)
+                for line in batch:
+                    await ws.send_json({"type": "line", "line": line})
+                cursor = batch[-1]["id"] if len(batch) == SCAN_BATCH else upto
+            return cursor
+
+        async with hub.subscription(pid, keep_events=True) as sub:
             receiver: asyncio.Task[Any] = asyncio.create_task(ws.receive())
             try:
-                await ws.send_json({"type": "status", "status": monitor.status()})
+                if not manager.exists(pid):  # zwischen Auflösen und Abonnieren gelöscht
+                    sub.push(store.last_id, "project_deleted", {})
+                await ws.send_json({"type": "status", "status": mon.status()})
                 cursor = store.last_id if after is None else after
                 while True:
                     sub.event.clear()
+                    # erst die Grenze lesen, dann die Ereignisse holen: jede Zeile bis
+                    # ``upto``, die nach einem Ereignis entstand, findet es in ``events``
                     upto = store.last_id
-                    while cursor < upto:
-                        batch = await run_in_threadpool(store.scan_lines, flt, cursor, upto, SCAN_BATCH)
-                        for line in batch:
-                            await ws.send_json({"type": "line", "line": line})
-                        cursor = batch[-1]["id"] if len(batch) == SCAN_BATCH else upto
-                    while sub.statuses:
-                        await ws.send_json({"type": "status", "status": sub.statuses.popleft()})
+                    for boundary, kind, payload in sub.take():
+                        cursor = await send_lines(cursor, boundary)
+                        if kind == "status":
+                            await ws.send_json({"type": "status", "status": payload})
+                        elif kind == "cleared":
+                            await ws.send_json({"type": "cleared"})
+                        elif kind == "project_deleted":
+                            await ws.send_json({"type": "project_deleted"})
+                            await ws.close(code=WS_CLOSE_NORMAL)
+                            return
+                    cursor = await send_lines(cursor, upto)
                     if hub.closing:  # Daemon wird beendet: Bescheid geben, Verbindung schließen
                         await ws.send_json({"type": "shutdown"})
                         await ws.close(code=WS_CLOSE_GOING_AWAY)
@@ -503,10 +671,11 @@ def create_app(
 
     # ------------------------------------------------------------------ Web-UI
 
+    # no-cache: der Browser fragt bei jedem Laden per ETag nach (kein veraltetes app.js nach Updates)
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
-        return FileResponse(web_dir / "index.html")
+        return FileResponse(web_dir / "index.html", headers=_NO_CACHE)
 
-    app.mount("/ui", StaticFiles(directory=web_dir, check_dir=False), name="ui")
+    app.mount("/ui", _NoCacheStaticFiles(directory=web_dir, check_dir=False), name="ui")
 
     return app

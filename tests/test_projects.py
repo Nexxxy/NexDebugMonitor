@@ -1,0 +1,583 @@
+"""Mehrere Projekte: Verwaltung, Trennung, Clear, Löschen, Migration v1 → v2."""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from conftest import FakeFactory, wait_until
+from dbgmon import cli
+from dbgmon import store as store_mod
+from dbgmon.projects import ProjectError, ProjectManager, validate_name
+from dbgmon.server import create_app
+from dbgmon.store import LineFilter, Store
+
+# Schema des Stands vor den Projekten (Git 066f5ae, src/dbgmon/store.py)
+V1_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lines (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        TEXT    NOT NULL,
+    ts_epoch  REAL    NOT NULL,
+    session   INTEGER,
+    source    TEXT    NOT NULL,
+    level     TEXT    NOT NULL,
+    device_ms INTEGER,
+    text      TEXT    NOT NULL,
+    raw       TEXT    NOT NULL,
+    partial   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS lines_session ON lines(session, id);
+CREATE INDEX IF NOT EXISTS lines_ts ON lines(ts_epoch);
+CREATE TABLE IF NOT EXISTS sessions (
+    session     INTEGER PRIMARY KEY,
+    start       TEXT NOT NULL,
+    "end"       TEXT,
+    reason      TEXT NOT NULL,
+    boot_reason TEXT,
+    port        TEXT,
+    first_id    INTEGER,
+    last_id     INTEGER,
+    n_debug     INTEGER NOT NULL DEFAULT 0,
+    n_info      INTEGER NOT NULL DEFAULT 0,
+    n_warn      INTEGER NOT NULL DEFAULT 0,
+    n_error     INTEGER NOT NULL DEFAULT 0,
+    n_raw       INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS config (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+"""
+
+
+def _assert_error(resp, status: int, code: str) -> None:
+    assert resp.status_code == status, resp.text
+    body = resp.json()
+    assert set(body) == {"error"} and body["error"]["code"] == code and body["error"]["message"]
+
+
+def _texts(client: TestClient, project: str, query: str = "") -> list[str]:
+    lines = client.get(f"/api/lines?project={project}&last=10000{query}").json()["lines"]
+    return [x["text"] for x in lines]
+
+
+def _later(delay: float, fn) -> threading.Timer:
+    t = threading.Timer(delay, fn)
+    t.start()
+    return t
+
+
+@pytest.fixture
+def two(store: Store, factory: FakeFactory, manager: ProjectManager):
+    """Zwei Projekte ``a`` (COM3) und ``b`` (COM4) mit Fake-Serial."""
+    a = manager.create("a", "COM3")
+    b = manager.create("b", "COM4")
+    with TestClient(create_app(manager)) as client:
+        for name in ("a", "b"):
+            mon = manager.get(name)
+            wait_until(lambda mon=mon: mon.status()["state"] == "connected")
+        yield SimpleNamespace(
+            client=client, manager=manager, store=store, factory=factory, a=a["id"], b=b["id"]
+        )
+
+
+def _inject(ctx, port: str, project: str, data: bytes, expect: str) -> None:
+    ctx.factory.port(port).inject(data)
+    wait_until(lambda: expect in _texts(ctx.client, project))
+
+
+# ---------------------------------------------------------------- Verwaltung
+
+
+def test_status_and_project_list(two) -> None:
+    c = two.client
+    body = c.get("/api/status").json()
+    assert [p["name"] for p in body["projects"]] == ["a", "b"]
+    assert [p["port"] for p in body["projects"]] == ["COM3", "COM4"]
+    listed = c.get("/api/projects").json()
+    assert set(listed) == {"projects"}
+    assert [p["id"] for p in listed["projects"]] == [two.a, two.b]
+    assert c.get(f"/api/projects/{two.a}").json()["name"] == "a"
+    assert c.get("/api/projects/B").json()["id"] == two.b  # Name ohne Beachtung der Schreibweise
+    _assert_error(c.get("/api/projects/zzz"), 404, "not_found")
+
+
+def test_create_starts_connection_immediately(two) -> None:
+    c = two.client
+    r = c.post("/api/projects", json={"name": "neu", "port": "COM9", "baud": 9600})
+    assert r.status_code == 201
+    st = r.json()
+    assert st["name"] == "neu" and st["port"] == "COM9" and st["baud"] == 9600 and st["created"]
+    wait_until(lambda: c.get("/api/projects/neu").json()["state"] == "connected")
+    texts = _texts(c, "neu", "&source=system")
+    assert texts[0] == "Projekt angelegt, Port COM9 mit 9600 Baud"
+    assert "Sitzung 1 beginnt (connect)" in texts
+
+    r = c.post("/api/projects", json={"name": "ohne"})
+    assert r.status_code == 201
+    st = r.json()
+    assert st["port"] is None and st["baud"] == 115200 and st["state"] == "connecting"
+    assert st["last_error"] == "kein Port konfiguriert"
+
+
+def test_create_validation(two) -> None:
+    c = two.client
+    for body in (
+        {},
+        {"name": ""},
+        {"name": "   "},
+        {"name": "x" * 41},
+        {"name": "mit\ttab"},
+        {"name": "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33"},
+        {"name": 5},
+        {"name": "ok", "baud": 0},
+        {"name": "ok", "baud": "schnell"},
+        {"name": "ok", "port": ""},
+    ):
+        _assert_error(c.post("/api/projects", json=body), 400, "invalid_param")
+    assert c.post("/api/projects", json={"name": "x" * 40}).status_code == 201
+
+
+def test_validate_name_strips_whitespace() -> None:
+    assert validate_name("  wetter ") == "wetter"
+    with pytest.raises(ProjectError):
+        validate_name("6F1C0A528D3E4B7A9C215E0D4F7A1B33")  # UUID ohne Bindestriche
+
+
+def test_name_taken(two) -> None:
+    c = two.client
+    _assert_error(c.post("/api/projects", json={"name": "A"}), 409, "name_taken")
+    _assert_error(c.patch("/api/projects/b", json={"name": "A"}), 409, "name_taken")
+    # eigener Name in anderer Schreibweise ist erlaubt
+    st = c.patch("/api/projects/a", json={"name": "A"}).json()
+    assert st["name"] == "A" and st["id"] == two.a
+    assert two.store.get_project(two.a)["name"] == "A"
+
+
+def test_port_in_use(two) -> None:
+    c = two.client
+    _assert_error(c.post("/api/projects", json={"name": "c", "port": "com3"}), 409, "port_in_use")
+    _assert_error(c.patch("/api/projects/b", json={"port": "COM3"}), 409, "port_in_use")
+    assert c.get("/api/projects/b").json()["port"] == "COM4"  # nichts geändert
+    # der eigene Port ist kein Konflikt; URL-Ports sind ausgenommen
+    assert c.patch("/api/projects/a", json={"port": "COM3"}).status_code == 200
+    assert c.post("/api/projects", json={"name": "l1", "port": "loop://"}).status_code == 201
+    assert c.post("/api/projects", json={"name": "l2", "port": "loop://"}).status_code == 201
+
+
+def test_rename_keeps_connection(two) -> None:
+    c = two.client
+    before = c.get("/api/projects/a").json()
+    st = c.patch("/api/projects/a", json={"name": "wetterstation"}).json()
+    assert st["name"] == "wetterstation" and st["session"] == before["session"]
+    assert st["state"] == "connected" and len(two.factory.opened) == 2
+    _assert_error(c.get("/api/lines?project=a"), 404, "not_found")
+    assert c.get("/api/lines?project=wetterstation").status_code == 200
+
+
+def test_delete_project(two) -> None:
+    c = two.client
+    ser = two.factory.port("COM3")
+    b_before = _texts(c, "b")
+    assert c.delete("/api/projects/a").json() == {"deleted": True}
+    assert not ser.is_open
+    _assert_error(c.get("/api/projects/a"), 404, "not_found")
+    _assert_error(c.get("/api/lines?project=a"), 404, "not_found")
+    _assert_error(c.delete("/api/projects/a"), 404, "not_found")
+    assert [p["name"] for p in c.get("/api/projects").json()["projects"]] == ["b"]
+    assert two.store.query_lines(LineFilter(project=two.a))[0] == []
+    assert two.store.list_sessions(two.a) == []
+    assert _texts(c, "b")[: len(b_before)] == b_before
+    # der Port ist wieder frei
+    assert c.post("/api/projects", json={"name": "c", "port": "COM3"}).status_code == 201
+
+
+# ---------------------------------------------------------------- Pflichtparameter
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("get", "/api/lines", None),
+        ("get", "/api/wait?pattern=x&timeout=0.1", None),
+        ("get", "/api/sessions", None),
+        ("get", "/api/sessions/current", None),
+        ("post", "/api/send", {"text": "x"}),
+        ("post", "/api/mark", {"text": "x"}),
+        ("post", "/api/port/acquire", None),
+        ("post", "/api/reset", None),
+    ],
+)
+def test_project_param_required(two, method: str, path: str, body) -> None:
+    c = two.client
+    kw = {"json": body} if body is not None else {}
+    _assert_error(getattr(c, method)(path, **kw), 400, "invalid_param")
+    sep = "&" if "?" in path else "?"
+    _assert_error(getattr(c, method)(f"{path}{sep}project=", **kw), 400, "invalid_param")
+    _assert_error(getattr(c, method)(f"{path}{sep}project=zzz", **kw), 404, "not_found")
+    assert getattr(c, method)(f"{path}{sep}project=a", **kw).status_code == 200
+
+
+def test_stream_requires_known_project(two) -> None:
+    for query, code in (("", "invalid_param"), ("?project=zzz", "not_found")):
+        with two.client.websocket_connect(f"/api/stream{query}") as ws:
+            msg = ws.receive_json()
+            assert msg["type"] == "error" and msg["error"]["code"] == code
+            with pytest.raises(WebSocketDisconnect) as exc:
+                ws.receive_json()
+            assert exc.value.code == 1008
+
+
+# ---------------------------------------------------------------- Trennung
+
+
+def test_lines_sessions_are_separate(two) -> None:
+    c = two.client
+    _inject(two, "COM3", "a", b"nur a\r\nrst:0x1 (POWERON_RESET)\r\n", "rst:0x1 (POWERON_RESET)")
+    _inject(two, "COM4", "b", b"nur b\r\n", "nur b")
+    assert "nur b" not in _texts(c, "a") and "nur a" not in _texts(c, "b")
+    assert [s["session"] for s in c.get("/api/sessions?project=a").json()["sessions"]] == [2, 1]
+    assert [s["session"] for s in c.get("/api/sessions?project=b").json()["sessions"]] == [1]
+    assert c.get("/api/sessions/current?project=b").json()["session"] == 1
+    _assert_error(c.get("/api/sessions/2?project=b"), 404, "not_found")
+    ra = c.get("/api/lines?project=a").json()
+    rb = c.get("/api/lines?project=b").json()
+    assert ra["last_id"] == rb["last_id"]  # last_id ist daemonweit
+    ids = [x["id"] for x in ra["lines"]] + [x["id"] for x in rb["lines"]]
+    assert len(ids) == len(set(ids))  # globale ids
+    assert c.post("/api/send?project=b", json={"text": "hi"}).json()["sent_bytes"] == 4
+    assert bytes(two.factory.port("COM4").written) == b"hi\r\n"
+    assert bytes(two.factory.port("COM3").written) == b""
+
+
+def test_wait_is_separate(two) -> None:
+    _later(0.2, lambda: two.factory.port("COM4").inject(b"READY\r\n"))
+    r = two.client.get("/api/wait?project=a&pattern=READY&timeout=0.8").json()
+    assert r["result"] == "timeout"
+    assert all(x["text"] != "READY" for x in r["lines"])
+    _later(0.2, lambda: two.factory.port("COM4").inject(b"READY\r\n"))
+    r = two.client.get("/api/wait?project=b&pattern=READY&timeout=5").json()
+    assert r["result"] == "match"
+
+
+def test_stream_is_separate(two) -> None:
+    with two.client.websocket_connect("/api/stream?project=a&source=device") as ws:
+        first = ws.receive_json()
+        assert first["type"] == "status" and first["status"]["id"] == two.a
+        two.factory.port("COM4").inject(b"von b\r\n")
+        two.factory.port("COM3").inject(b"von a\r\n")
+        msg = ws.receive_json()
+        assert msg["type"] == "line" and msg["line"]["text"] == "von a"
+
+
+def test_two_loop_projects_in_parallel(tmp_path) -> None:
+    """Zwei Projekte an echten ``loop://``-Ports: Echo landet nur im eigenen Projekt."""
+    store = Store(tmp_path / "loop.db")
+    manager = ProjectManager(store, retry_interval=0.05)
+    try:
+        manager.create("l1", "loop://")
+        manager.create("l2", "loop://")
+        with TestClient(create_app(manager)) as c:
+            for name in ("l1", "l2"):
+                wait_until(lambda name=name: c.get(f"/api/projects/{name}").json()["state"] == "connected")
+            _later(0.2, lambda: c.post("/api/send?project=l1", json={"text": "ping"}))
+            r = c.get("/api/wait?project=l1&pattern=^ping$&source=device&timeout=5").json()
+            assert r["result"] == "match"
+            c.post("/api/send?project=l2", json={"text": "pong"})
+            wait_until(lambda: "pong" in _texts(c, "l2", "&source=device"))
+            assert _texts(c, "l1", "&source=device") == ["ping"]
+            assert _texts(c, "l2", "&source=device") == ["pong"]
+    finally:
+        manager.stop()
+        store.close()
+
+
+# ---------------------------------------------------------------- Clear
+
+
+def test_clear_only_selected_project(two) -> None:
+    c = two.client
+    _inject(two, "COM3", "a", b"rst:0x1 (POWERON_RESET)\r\nalt a\r\n", "alt a")
+    _inject(two, "COM4", "b", b"alt b\r\n", "alt b")
+    n_a = len(_texts(c, "a"))
+    b_before = c.get("/api/lines?project=b&last=10000").json()["lines"]
+    last_id = c.get("/api/status").json()["projects"][0]["last_id"]
+
+    r = c.post("/api/projects/a/clear").json()
+    assert r["cleared"] == {"lines": n_a, "sessions": 2}
+    assert r["project"]["id"] == two.a and r["project"]["session"] == 1
+    assert _texts(c, "a") == ["Sitzung 1 beginnt (clear)", "Verlauf gelöscht"]
+    [sess] = c.get("/api/sessions?project=a").json()["sessions"]
+    assert sess["session"] == 1 and sess["reason"] == "clear" and sess["end"] is None
+    lines = c.get("/api/lines?project=a").json()["lines"]
+    assert min(x["id"] for x in lines) > last_id  # globale id-Folge läuft weiter
+    assert c.get("/api/lines?project=b&last=10000").json()["lines"] == b_before
+    assert [s["session"] for s in c.get("/api/sessions?project=b").json()["sessions"]] == [1]
+
+    _inject(two, "COM3", "a", b"neu a\r\n", "neu a")
+    assert c.get("/api/sessions/current?project=a").json()["counts"]["raw"] == 1
+    _assert_error(c.post("/api/projects/zzz/clear"), 404, "not_found")
+
+
+def test_clear_while_released(two) -> None:
+    c = two.client
+    c.post("/api/port/release?project=a", json={"timeout_s": 60})
+    r = c.post("/api/projects/a/clear").json()
+    assert r["project"]["session"] is None and r["project"]["state"] == "released"
+    assert _texts(c, "a") == []
+    c.post("/api/port/acquire?project=a")
+    wait_until(lambda: c.get("/api/projects/a").json()["session"] == 1)
+    assert c.get("/api/sessions/1?project=a").json()["reason"] == "connect"
+
+
+def test_stream_gets_cleared_before_new_session(two) -> None:
+    c = two.client
+    with c.websocket_connect("/api/stream?project=a") as ws, \
+            c.websocket_connect("/api/stream?project=b") as ws_b:
+        assert ws.receive_json()["type"] == "status"
+        assert ws_b.receive_json()["type"] == "status"
+        c.post("/api/projects/a/clear")
+        msgs = []
+        while not (msgs and msgs[-1].get("line", {}).get("text") == "Verlauf gelöscht"):
+            msgs.append(ws.receive_json())
+        kinds = [m["type"] for m in msgs]
+        assert kinds.index("cleared") < kinds.index("line")
+        texts = [m["line"]["text"] for m in msgs if m["type"] == "line"]
+        assert texts == ["Sitzung 1 beginnt (clear)", "Verlauf gelöscht"]
+        # Projekt b bekommt kein cleared
+        two.factory.port("COM4").inject(b"b lebt\r\n")
+        msg = ws_b.receive_json()
+        assert msg == {"type": "line", "line": msg["line"]} and msg["line"]["text"] == "b lebt"
+
+
+# ---------------------------------------------------------------- Löschen: Stream, wait
+
+
+def test_stream_gets_project_deleted(two) -> None:
+    with two.client.websocket_connect("/api/stream?project=a") as ws:
+        assert ws.receive_json()["type"] == "status"
+        two.client.delete("/api/projects/a")
+        msgs = []
+        while not msgs or msgs[-1]["type"] != "project_deleted":
+            msgs.append(ws.receive_json())
+        assert msgs[-1] == {"type": "project_deleted"}
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == 1000
+
+
+def test_wait_ends_with_timeout_on_delete(two) -> None:
+    result: dict = {}
+
+    def waiter() -> None:
+        result.update(two.client.get("/api/wait?project=a&pattern=never&timeout=30").json())
+
+    t = threading.Thread(target=waiter)
+    t.start()
+    time.sleep(0.3)
+    two.client.delete("/api/projects/a")
+    t.join(10)
+    assert not t.is_alive()
+    assert result["result"] == "timeout" and result["line"] is None and result["waited_s"] < 10
+
+
+def test_operations_on_deleted_monitor_are_404(two) -> None:
+    mon = two.manager.get("a")
+    two.client.delete("/api/projects/a")
+    with pytest.raises(Exception) as exc:
+        mon.mark("zu spät")
+    assert getattr(exc.value, "code", None) == "not_found"
+
+
+# ---------------------------------------------------------------- release per Port, ports
+
+
+def test_release_by_port_and_acquire_by_id(two) -> None:
+    c = two.client
+    r = c.post("/api/port/release", json={"port": "com4", "timeout_s": 60}).json()
+    assert r["released"] is True and r["project"] == two.b
+    assert r["status"]["name"] == "b" and r["status"]["state"] == "released"
+    assert not two.factory.port("COM4").is_open
+    assert c.get("/api/projects/a").json()["state"] == "connected"
+
+    st = c.post(f"/api/port/acquire?project={r['project']}").json()
+    assert st["state"] == "connected" and st["id"] == two.b
+
+    assert c.post("/api/port/release", json={"port": "COM9"}).json() == {
+        "released": False, "project": None, "status": None,
+    }
+    # project und port zusammen: nur freigeben, wenn der Port passt
+    r = c.post("/api/port/release?project=a", json={"port": "COM4"}).json()
+    assert r == {"released": False, "project": None, "status": None}
+    assert c.get("/api/projects/a").json()["state"] == "connected"
+    _assert_error(c.post("/api/port/release"), 400, "invalid_param")
+    _assert_error(c.post("/api/port/release", json={"timeout_s": 60}), 400, "invalid_param")
+    _assert_error(c.post("/api/port/release?project=zzz"), 404, "not_found")
+
+
+def test_ports_used_by(two, monkeypatch) -> None:
+    from types import SimpleNamespace as NS
+
+    from dbgmon import server as server_mod
+
+    fake = [NS(device=p, description="x", hwid="y") for p in ("COM3", "COM4", "COM5")]
+    monkeypatch.setattr(server_mod.list_ports, "comports", lambda: fake)
+    two.client.post("/api/port/release?project=b")
+    ports = two.client.get("/api/ports").json()["ports"]
+    assert [(p["port"], p["in_use"], p["used_by"]) for p in ports] == [
+        ("COM3", True, "a"), ("COM4", False, None), ("COM5", False, None),
+    ]
+
+
+def test_shutdown_writes_line_per_project(two) -> None:
+    two.client.post("/api/shutdown", json={"reason": "Test"})
+    for name in ("a", "b"):
+        assert _texts(two.client, name, "&source=system")[-1] == "Daemon wird beendet (Test)"
+
+
+# ---------------------------------------------------------------- Migration v1 → v2
+
+
+def _make_v1(path) -> list[int]:
+    conn = sqlite3.connect(path)
+    conn.executescript(V1_SCHEMA)
+    conn.execute("INSERT INTO config (key, value) VALUES ('port', 'COM7'), ('baud', '921600')")
+    conn.execute("INSERT INTO sessions (session, start, reason, port, first_id, last_id, n_raw)"
+                 " VALUES (1, '2026-11-01T10:00:00.000+01:00', 'connect', 'COM7', 1, 3, 2)")
+    ids = []
+    for i, (src, lvl) in enumerate((("system", "info"), ("device", "raw"), ("device", "raw"))):
+        cur = conn.execute(
+            "INSERT INTO lines (ts, ts_epoch, session, source, level, text, raw)"
+            " VALUES ('2026-11-01T10:00:00.000+01:00', 0, 1, ?, ?, ?, ?)",
+            (src, lvl, f"v1-{i}", f"v1-{i}"),
+        )
+        ids.append(cur.lastrowid)
+    # die höchste je vergebene id fehlt schon (gelöschte Zeile): die Folge muss weiterlaufen
+    cur = conn.execute("INSERT INTO lines (ts, ts_epoch, source, level, text, raw)"
+                       " VALUES ('x', 0, 'system', 'info', 'weg', 'weg')")
+    conn.execute("DELETE FROM lines WHERE id = ?", (cur.lastrowid,))
+    conn.commit()
+    conn.close()
+    return [*ids, cur.lastrowid]
+
+
+def test_migration_v1_to_v2(tmp_path) -> None:
+    path = tmp_path / "v1.db"
+    ids = _make_v1(path)
+    s = Store(path)
+    try:
+        [proj] = s.list_projects()
+        assert proj["name"] == "default" and proj["port"] == "COM7" and proj["baud"] == 921600
+        pid = proj["id"]
+        lines = s.query_lines(LineFilter(project=pid))[0]
+        assert [x["id"] for x in lines] == ids[:3] and [x["text"] for x in lines] == ["v1-0", "v1-1", "v1-2"]
+        sess = s.get_session(pid, 1)
+        assert sess is not None and sess["counts"]["raw"] == 2 and sess["first_id"] == 1
+        assert s.current_session(pid) == 1
+        assert s.last_id == ids[3]
+        assert s.add_line(pid, "host", "info", "neu")["id"] == ids[3] + 1
+    finally:
+        s.close()
+
+    conn = sqlite3.connect(path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert {"projects", "lines", "sessions"} <= tables
+        assert not tables & {"config", "lines_v1", "sessions_v1"}
+        indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+        assert {"lines_project", "lines_session", "lines_ts"} <= indexes
+    finally:
+        conn.close()
+
+    # idempotent: erneutes Öffnen ändert nichts
+    s = Store(path)
+    try:
+        [again] = s.list_projects()
+        assert again["id"] == pid
+        assert len(s.query_lines(LineFilter(project=pid))[0]) == 4
+    finally:
+        s.close()
+
+
+def test_migration_rolls_back_on_error(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "v1.db"
+    _make_v1(path)
+
+    def boom():
+        raise RuntimeError("Abbruch mitten in der Migration")
+
+    monkeypatch.setattr(store_mod.uuid, "uuid4", boom)
+    with pytest.raises(RuntimeError):
+        Store(path)
+    conn = sqlite3.connect(path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert {"lines", "sessions", "config"} <= tables and "projects" not in tables
+        assert conn.execute("SELECT COUNT(*) FROM lines").fetchone()[0] == 3
+    finally:
+        conn.close()
+    monkeypatch.undo()
+    s = Store(path)  # danach klappt sie
+    try:
+        assert [p["name"] for p in s.list_projects()] == ["default"]
+    finally:
+        s.close()
+
+
+def test_migrated_db_runs_as_project_default(tmp_path, factory: FakeFactory) -> None:
+    path = tmp_path / "v1.db"
+    _make_v1(path)
+    store = Store(path)
+    manager = ProjectManager(store, serial_factory=factory, retry_interval=0.05)
+    try:
+        with TestClient(create_app(manager)) as c:
+            wait_until(lambda: c.get("/api/projects/default").json()["state"] == "connected")
+            st = c.get("/api/projects/default").json()
+            assert st["port"] == "COM7" and st["baud"] == 921600 and st["session"] == 2
+            assert _texts(c, "default")[:3] == ["v1-0", "v1-1", "v1-2"]
+            assert factory.current.baudrate == 921600
+    finally:
+        manager.stop()
+        store.close()
+
+
+# ---------------------------------------------------------------- dbgmon serve: Projektauswahl
+
+
+def test_serve_prepare_creates_default(manager: ProjectManager) -> None:
+    cli._prepare_projects(manager, None, "COM3", None)
+    [mon] = manager.monitors
+    assert mon.name == "default" and mon.port == "COM3"
+
+
+def test_serve_prepare_single_project_gets_port(manager: ProjectManager) -> None:
+    manager.create("einzig", "COM3")
+    cli._prepare_projects(manager, None, None, 9600)
+    [mon] = manager.monitors
+    assert mon.port == "COM3" and mon.status()["baud"] == 9600
+    assert manager.store.get_project(mon.project_id)["baud"] == 9600
+
+
+def test_serve_prepare_named_project(manager: ProjectManager) -> None:
+    manager.create("a", "COM3")
+    manager.create("b", "COM4")
+    cli._prepare_projects(manager, None, None, None)  # nichts zu tun, alle starten
+    assert [m.name for m in manager.monitors] == ["a", "b"]
+    with pytest.raises(ProjectError) as exc:
+        cli._prepare_projects(manager, None, "COM5", None)
+    assert "a, b" in exc.value.message
+    cli._prepare_projects(manager, "B", "COM5", None)
+    assert manager.get("b").port == "COM5"
+    cli._prepare_projects(manager, "c", "COM6", 9600)  # wird angelegt
+    assert manager.get("c").port == "COM6"
+    with pytest.raises(ProjectError) as exc:
+        cli._prepare_projects(manager, "d", "COM6", None)
+    assert exc.value.code == "port_in_use"

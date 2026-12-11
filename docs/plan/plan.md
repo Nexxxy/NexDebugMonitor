@@ -39,8 +39,6 @@ Ideen und bewusst offene Folge-Tasks, noch nicht eingeplant:
 
 - **LAN/Telnet-Verbindung** — Gegenstück in der Lib (ein `LogOutInterface`
   für TCP) fehlt noch; Port-Freigabe entfällt dort.
-- **Mehrere Boards gleichzeitig** — je Board eine Verbindung und eigene
-  Sitzungen.
 - **MCP-Wrapper** als dünne Schicht auf die REST-API, falls ein Modell
   ihn direkt nutzen soll.
 - **Lib-Fehler beheben** — u. a. fortgesetzte Zeilen nach Unterbrechung

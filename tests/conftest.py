@@ -9,6 +9,7 @@ from collections.abc import Callable
 import pytest
 import serial
 
+from dbgmon.projects import ProjectManager
 from dbgmon.store import Store
 
 
@@ -116,6 +117,10 @@ class FakeFactory:
     def current(self) -> FakeSerial:
         return self.opened[-1]
 
+    def port(self, name: str) -> FakeSerial:
+        """Zuletzt geöffnetes Serial für diesen Port (mehrere Projekte)."""
+        return next(s for s in reversed(self.opened) if s.port == name)
+
 
 @pytest.fixture
 def store(tmp_path):
@@ -127,3 +132,11 @@ def store(tmp_path):
 @pytest.fixture
 def factory() -> FakeFactory:
     return FakeFactory()
+
+
+@pytest.fixture
+def manager(store: Store, factory: FakeFactory):
+    """ProjectManager mit Fake-Serial; noch nicht gestartet (das macht z. B. die App)."""
+    m = ProjectManager(store, serial_factory=factory, retry_interval=0.05)
+    yield m
+    m.stop()

@@ -6,10 +6,16 @@
 # Umgebung:
 #   DBGMON_HTTP_PORT   HTTP-Port des Daemons (Standard 3333)
 #   DBGMON_DB          Pfad der History-Datenbank (optional, sonst %LOCALAPPDATA%)
+#   DBGMON_PROJECT     Projekt, für das COM-Port und Baudrate gelten (Standard: default)
 #   DBGMON_NO_BROWSER  =1: Browser nicht öffnen
 #
+# COM-Port und Baudrate gelten für das Projekt aus DBGMON_PROJECT, sonst für das
+# Projekt „default“; es wird angelegt, falls es fehlt. Ohne Argumente übernimmt jedes
+# Projekt seine gespeicherte Konfiguration (weitere Projekte: dbgmon project add).
 # Läuft auf dem Port schon ein Daemon, wird er nicht neu gestartet; ein übergebener
-# COM-Port (und Baudrate) wird dann per PUT /api/config gesetzt.
+# COM-Port bzw. eine Baudrate wird dann per PATCH /api/projects/<projekt> gesetzt
+# (fehlt das Projekt, legt POST /api/projects es an).
+# Am Ende zeigt das Skript den Zustand aller Projekte (GET /api/status).
 # Logs des gestarteten Daemons: data/server.log, data/server.err.log
 # (bei anderem HTTP-Port als 3333: data/server-<port>.log, data/server-<port>.err.log)
 
@@ -21,6 +27,7 @@ ROOT="$(pwd)"
 HTTP_PORT="${DBGMON_HTTP_PORT:-3333}"
 SERIAL_PORT="${1:-}"
 BAUD="${2:-}"
+PROJECT="${DBGMON_PROJECT:-default}"
 WAIT_S=15
 
 usage() {
@@ -57,19 +64,50 @@ status_json() {
     curl -fsS --max-time 2 "$STATUS_URL" 2>/dev/null
 }
 
-# Feld aus dem Status-JSON: String-Wert ohne Anführungszeichen, sonst roh (z. B. null)
+# Feld aus einem JSON-Objekt ohne verschachtelte Objekte: String-Wert ohne
+# Anführungszeichen, sonst roh (z. B. null)
 json_field() {
     sed -nE 's/.*"'"$2"'":[[:space:]]*("([^"]*)"|([^,}]*)).*/\2\3/p' <<<"$1"
 }
 
+# Zustand aller Projekte aus GET /api/status ({"version": …, "projects": [Project, …]}).
+# Ein Project-Objekt enthält keine verschachtelten Objekte; grep -o liefert sie einzeln.
 print_status() {
-    local json="$1"
-    echo "Status: $(json_field "$json" state), Port: $(json_field "$json" port), Baud: $(json_field "$json" baud)"
-    local err
-    err="$(json_field "$json" last_error)"
-    if [[ -n "$err" && "$err" != "null" ]]; then
-        echo "Letzter Fehler: $err"
+    local json="$1" obj err n=0
+    while IFS= read -r obj; do
+        [[ -n "$obj" ]] || continue
+        n=$((n + 1))
+        echo "Projekt $(json_field "$obj" name): $(json_field "$obj" state)," \
+            "Port: $(json_field "$obj" port), Baud: $(json_field "$obj" baud)"
+        err="$(json_field "$obj" last_error)"
+        if [[ -n "$err" && "$err" != "null" ]]; then
+            echo "  Letzter Fehler: $err"
+        fi
+    done < <(grep -oE '\{[^{}]*\}' <<<"$json" || true)
+    if (( n == 0 )); then
+        echo "Keine Projekte (anlegen: uv run dbgmon project add NAME)."
     fi
+}
+
+# Text für einen URL-Pfadabschnitt: jedes Byte als %XX (auch Umlaute, Leerzeichen, /)
+urlencode() {
+    local hex out="" i
+    hex="$(printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n\r')"
+    for (( i = 0; i < ${#hex}; i += 2 )); do
+        out+="%${hex:i:2}"
+    done
+    printf '%s' "$out"
+}
+
+# HTTP-Anfrage mit JSON-Body; setzt http_code und http_body. Der Body geht über stdin,
+# damit er UTF-8 bleibt (Argumente wandelt das Windows-curl in die ANSI-Codepage).
+http_json() {
+    local method="$1" url="$2" body="$3" response
+    response="$(printf '%s' "$body" | curl -sS --max-time 15 -X "$method" \
+        -H 'Content-Type: application/json; charset=utf-8' \
+        --data-binary @- -w $'\n%{http_code}' "$url" 2>&1)" || true
+    http_code="${response##*$'\n'}"
+    http_body="${response%$'\n'*}"
 }
 
 open_browser() {
@@ -93,21 +131,23 @@ json_escape() {
 
 if json="$(status_json)"; then
     echo "Daemon läuft bereits auf Port $HTTP_PORT — kein Neustart."
-    if [[ -n "$SERIAL_PORT" ]]; then
-        body="{\"port\":\"$(json_escape "$SERIAL_PORT")\""
-        [[ -n "$BAUD" ]] && body+=",\"baud\":$BAUD"
-        body+="}"
-        echo "Setze Konfiguration: $body"
-        response="$(curl -sS --max-time 15 -X PUT -H 'Content-Type: application/json' \
-            -d "$body" -w $'\n%{http_code}' "${URL}api/config" 2>&1)" || true
-        code="${response##*$'\n'}"
-        if [[ "$code" != "200" ]]; then
-            echo "Fehler: PUT /api/config fehlgeschlagen (HTTP $code): ${response%$'\n'*}" >&2
+    if [[ -n "$SERIAL_PORT" || -n "$BAUD" ]]; then
+        fields=""
+        [[ -n "$SERIAL_PORT" ]] && fields+=",\"port\":\"$(json_escape "$SERIAL_PORT")\""
+        [[ -n "$BAUD" ]] && fields+=",\"baud\":$BAUD"
+        body="{${fields#,}}"
+        echo "Setze Konfiguration von Projekt $PROJECT: $body"
+        http_json PATCH "${URL}api/projects/$(urlencode "$PROJECT")" "$body"
+        if [[ "$http_code" == "404" ]]; then
+            body="{\"name\":\"$(json_escape "$PROJECT")\"$fields}"
+            echo "Projekt $PROJECT gibt es nicht — lege es an: $body"
+            http_json POST "${URL}api/projects" "$body"
+        fi
+        if [[ "$http_code" != "200" && "$http_code" != "201" ]]; then
+            echo "Fehler: Konfiguration von Projekt $PROJECT fehlgeschlagen (HTTP $http_code): $http_body" >&2
             exit 1
         fi
-        json="${response%$'\n'*}"
-    elif [[ -n "$BAUD" ]]; then
-        echo "Hinweis: Baudrate ohne Port wird ignoriert."
+        json="$(status_json)" || json="{\"projects\":[$http_body]}"
     fi
     print_status "$json"
     open_browser
@@ -120,6 +160,11 @@ UV="$(command -v uv)" || { echo "Fehler: uv nicht gefunden (PATH)." >&2; exit 1;
 mkdir -p data
 
 args=(run dbgmon serve --http-port "$HTTP_PORT")
+# --port/--baud gelten für das Projekt (serve legt es an, falls es fehlt); ohne sie
+# entscheidet serve selbst (ein Projekt: dieses, keins: default anlegen)
+if [[ -n "$SERIAL_PORT" || -n "$BAUD" ]]; then
+    args+=(--project "$PROJECT")
+fi
 [[ -n "$SERIAL_PORT" ]] && args+=(--port "$SERIAL_PORT")
 [[ -n "$BAUD" ]] && args+=(--baud "$BAUD")
 

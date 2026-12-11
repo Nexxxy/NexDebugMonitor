@@ -1,27 +1,70 @@
-"""Web-UI: ``GET /`` und die statischen Dateien unter ``/ui/…`` werden ausgeliefert."""
+"""Web-UI: ``GET /`` und die statischen Dateien unter ``/ui/…`` werden ausgeliefert.
+
+Die UI ist statisches HTML/JS ohne Build-Schritt; geprüft werden Auslieferung, Struktur
+von ``index.html`` und ``app.js`` (Projekt-Auswahl, Clear, Dialog, API-Pfade), die
+JS-Syntax (``node --check``, falls node vorhanden) und dass die Aufrufe, die ``app.js``
+macht, gegen den Daemon so funktionieren.
+"""
 
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import FakeFactory
-from dbgmon.monitor import Monitor
+from conftest import FakeFactory, wait_until
+from dbgmon.projects import ProjectManager
 from dbgmon.server import WEB_DIR, create_app
-from dbgmon.store import Store
+
+APP_JS = WEB_DIR / "app.js"
+
+# projektbezogene Endpunkte: app.js ruft sie nur über pq(…) mit ?project=<id> auf
+PROJECT_SCOPED = (
+    "/api/lines",
+    "/api/sessions",
+    "/api/stream",
+    "/api/send",
+    "/api/mark",
+    "/api/port/release",
+    "/api/port/acquire",
+    "/api/reset",
+)
 
 
 @pytest.fixture
-def client(store: Store, factory: FakeFactory):
-    monitor = Monitor(store, port=None, serial_factory=factory, retry_interval=0.05)
-    with TestClient(create_app(monitor)) as c:
+def client(manager: ProjectManager):
+    with TestClient(create_app(manager)) as c:
         yield c
+
+
+@pytest.fixture
+def two(manager: ProjectManager, factory: FakeFactory):
+    """Zwei Projekte mit Fake-Serial, laufende App."""
+    a = manager.create("a", "COM3")
+    b = manager.create("b", "COM4")
+    with TestClient(create_app(manager)) as c:
+        wait_until(lambda: len(factory.opened) == 2)
+        yield c, a["id"], b["id"], factory
 
 
 def _assets(html: str) -> list[str]:
     return re.findall(r'(?:src|href)="(/ui/[^"]+)"', html)
+
+
+def _app_js() -> str:
+    return APP_JS.read_text(encoding="utf-8")
+
+
+def _app_js_code() -> str:
+    """app.js ohne Kommentare (Block- und Zeilenkommentare nach Leerraum)."""
+    code = re.sub(r"/\*.*?\*/", "", _app_js(), flags=re.S)
+    return re.sub(r"(?<=\s)//[^\n]*", "", code)
+
+
+# ---------------------------------------------------------------- Auslieferung
 
 
 def test_index_is_html(client: TestClient) -> None:
@@ -54,6 +97,12 @@ def test_static_files(client: TestClient, path: str, mime: str) -> None:
     assert resp.content
 
 
+@pytest.mark.parametrize("path", ["/", "/ui/app.js", "/ui/style.css"])
+def test_ui_is_served_with_no_cache(client: TestClient, path: str) -> None:
+    # sonst nutzt der Browser nach einem Update ein veraltetes app.js
+    assert client.get(path).headers["cache-control"] == "no-cache"
+
+
 def test_all_referenced_assets_exist(client: TestClient) -> None:
     for path in _assets(client.get("/").text):
         assert client.get(path).status_code == 200, path
@@ -65,6 +114,9 @@ def test_unknown_asset_is_404(client: TestClient) -> None:
     assert resp.json()["error"]["code"] == "not_found"
 
 
+# ---------------------------------------------------------------- Struktur index.html
+
+
 def test_index_has_shutdown_controls(client: TestClient) -> None:
     html = client.get("/").text
     assert 'id="btn-shutdown"' in html and "Daemon beenden" in html
@@ -72,8 +124,48 @@ def test_index_has_shutdown_controls(client: TestClient) -> None:
     assert "./run.sh" in html
 
 
+def test_index_has_project_controls(client: TestClient) -> None:
+    html = client.get("/").text
+    ids = ("project-select", "project-dot", "btn-project-add", "btn-project-edit", "btn-project-delete")
+    for elem_id in ids:
+        assert f'id="{elem_id}"' in html, elem_id
+    # Projekt-Auswahl steht vor dem Port-Feld
+    assert html.index('id="project-select"') < html.index('id="port-select"')
+
+
+def test_index_has_clear_button(client: TestClient) -> None:
+    html = client.get("/").text
+    m = re.search(r'<button id="btn-clear"[^>]*>', html)
+    assert m and 'class="danger"' in m.group(0)
+    assert ">Clear</button>" in html
+    # in der Steuerleiste
+    controls = html[html.index('class="bar controls"') : html.index('class="bar filters"')]
+    assert 'id="btn-clear"' in controls
+
+
+def test_index_has_project_dialog_and_empty_state(client: TestClient) -> None:
+    html = client.get("/").text
+    assert '<dialog id="project-dialog"' in html and '<form id="project-form" method="dialog">' in html
+    ids = ("pd-title", "pd-name", "pd-port", "pd-port-list", "pd-baud", "pd-error", "pd-cancel", "pd-submit")
+    for elem_id in ids:
+        assert f'id="{elem_id}"' in html, elem_id
+    assert 'list="pd-port-list"' in html  # Port: Auswahl aus /api/ports plus freie Eingabe
+    assert 'id="no-project"' in html and 'id="btn-create-first"' in html and "Projekt anlegen" in html
+
+
+def test_index_ids_used_by_app_js_exist(client: TestClient) -> None:
+    html = client.get("/").text
+    ids = set(re.findall(r"\$\('([\w-]+)'\)", _app_js()))
+    assert ids
+    missing = sorted(i for i in ids if f'id="{i}"' not in html)
+    assert not missing
+
+
+# ---------------------------------------------------------------- Struktur app.js
+
+
 def test_app_js_handles_shutdown() -> None:
-    source = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    source = _app_js()
     assert "'/api/shutdown'" in source and "reason: 'Web-UI'" in source
     assert "msg.type === 'shutdown'" in source  # WebSocket-Nachricht beendet die Live-Ansicht
     assert "window.confirm(SHUTDOWN_CONFIRM)" in source
@@ -83,6 +175,132 @@ def test_app_js_handles_shutdown() -> None:
 
 def test_app_js_uses_no_inner_html() -> None:
     # Log-Text kann beliebige Zeichen enthalten – nur textContent verwenden.
-    source = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    source = _app_js()
     assert "innerHTML" not in source
     assert "insertAdjacentHTML" not in source
+
+
+@pytest.mark.parametrize("path", PROJECT_SCOPED)
+def test_app_js_project_scoped_calls_use_pq(path: str) -> None:
+    source = _app_js_code()
+    hits = [m.start() for m in re.finditer(re.escape(path) + r"(?![\w/-])", source)]
+    assert hits, f"{path} wird nicht aufgerufen"
+    for pos in hits:
+        before = source[max(0, pos - 4) : pos]
+        assert before in ("pq('", "pq(`"), f"{path} ohne pq(…) an Position {pos}: {before!r}"
+    # pq hängt project=<id> an
+    assert "project=${encodeURIComponent(pid)}" in source
+
+
+def test_app_js_uses_project_management_api() -> None:
+    source = _app_js()
+    assert "'/api/projects'" in source  # Liste (alle 3 s) und Anlegen
+    assert "api('POST', '/api/projects', body)" in source
+    assert "api('PATCH', projectPath(" in source  # Ändern und „Übernehmen“
+    assert "api('DELETE', projectPath(pid))" in source
+    assert "projectPath(pid, '/clear')" in source
+    assert "`/api/projects/${encodeURIComponent(pid)}${suffix}`" in source
+    assert "PROJECTS_POLL_MS = 3000" in source
+    # PUT /api/config gibt es nicht mehr
+    code = _app_js_code()
+    assert "/api/config" not in code and "'PUT'" not in code
+
+
+def test_app_js_handles_project_stream_messages() -> None:
+    source = _app_js()
+    assert "msg.type === 'cleared'" in source and "onCleared()" in source
+    assert "msg.type === 'project_deleted'" in source
+    assert "err.code === 'not_found'" in source
+
+
+def test_app_js_confirms_destructive_actions() -> None:
+    source = _app_js()
+    assert "window.confirm(`Alle Zeilen und Sitzungen von ${name} löschen?`)" in source
+    assert "window.confirm(`Projekt ${name} samt allen Zeilen und Sitzungen endgültig löschen?`)" in source
+
+
+def test_app_js_remembers_selection() -> None:
+    source = _app_js()
+    assert "'dbgmon.ui.prefs'" in source  # bestehender localStorage-Schlüssel
+    assert "prefs.project = p.id" in source
+    assert "#project=${encodeURIComponent(name)}" in source
+    assert "'hashchange'" in source
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node nicht installiert")
+def test_app_js_syntax() -> None:
+    node = shutil.which("node")
+    assert node is not None
+    result = subprocess.run([node, "--check", str(APP_JS)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+# ---------------------------------------------------------------- Aufrufe der UI gegen den Daemon
+
+
+def test_ui_calls_against_daemon(two) -> None:
+    """Die Abfolge, die app.js beim Laden, Wechseln, Clear und Löschen nutzt."""
+    c, a, b, factory = two
+    factory.port("COM3").inject(b"hallo a\r\n")
+    factory.port("COM4").inject(b"hallo b\r\n")
+
+    def texts(pid: str) -> list[str]:
+        return [x["text"] for x in c.get(f"/api/lines?last=500&project={pid}").json()["lines"]]
+
+    wait_until(lambda: "hallo a" in texts(a) and "hallo b" in texts(b))
+
+    # Start: /api/status mit version und projects (id, name, state …)
+    st = c.get("/api/status").json()
+    assert st["version"] and [p["name"] for p in st["projects"]] == ["a", "b"]
+    used_fields = {"id", "name", "state", "port", "baud", "session", "last_id", "lease_remaining_s"}
+    assert used_fields <= set(st["projects"][0])
+    assert c.get("/api/projects").json()["projects"] == st["projects"]
+
+    # Sitzungen und Zeilen je Projekt getrennt
+    assert c.get(f"/api/sessions?last=100&project={a}").json()["sessions"]
+    data = c.get(f"/api/lines?last=500&project={a}").json()
+    assert "hallo b" not in [x["text"] for x in data["lines"]]
+
+    # Live-Strom des Projekts: status trägt das Projekt-Objekt; cleared nach Clear
+    with c.websocket_connect(f"/api/stream?project={a}&after={data['last_id']}") as ws:
+        first = ws.receive_json()
+        assert first["type"] == "status" and first["status"]["id"] == a and first["status"]["name"] == "a"
+        r = c.post(f"/api/projects/{a}/clear").json()
+        assert r["cleared"]["lines"] >= 1 and r["project"]["id"] == a
+        kinds = []
+        while "cleared" not in kinds:
+            kinds.append(ws.receive_json()["type"])
+    assert "hallo a" not in texts(a) and "hallo b" in texts(b)
+
+    # Port-Aktionen mit ?project=
+    assert c.post(f"/api/mark?project={a}", json={"text": "m"}).status_code == 200
+    rel = c.post(f"/api/port/release?project={a}", json={"timeout_s": 5}).json()
+    assert rel["released"] and rel["status"]["state"] == "released"
+    assert c.post(f"/api/port/acquire?project={a}").json()["id"] == a
+
+    # „Übernehmen“ / Dialog „ändern“: PATCH; Fehler kommen im Fehlerformat (Toast)
+    assert c.patch(f"/api/projects/{a}", json={"baud": 9600}).json()["baud"] == 9600
+    err = c.patch(f"/api/projects/{a}", json={"name": "b"})
+    assert err.status_code == 409 and err.json()["error"]["code"] == "name_taken"
+    err = c.post("/api/projects", json={"name": "c", "port": "COM4"})
+    assert err.status_code == 409 and err.json()["error"]["code"] == "port_in_use"
+
+    # Löschen: Stream bekommt project_deleted, Liste enthält das Projekt nicht mehr
+    with c.websocket_connect(f"/api/stream?project={a}") as ws:
+        assert ws.receive_json()["type"] == "status"
+        assert c.delete(f"/api/projects/{a}").json() == {"deleted": True}
+        kinds = []
+        while "project_deleted" not in kinds:
+            kinds.append(ws.receive_json()["type"])
+    assert [p["id"] for p in c.get("/api/projects").json()["projects"]] == [b]
+
+    # Stream für ein unbekanntes Projekt: error not_found (UI wechselt dann das Projekt)
+    with c.websocket_connect(f"/api/stream?project={a}") as ws:
+        msg = ws.receive_json()
+        assert msg["type"] == "error" and msg["error"]["code"] == "not_found"
+
+
+def test_status_without_projects(client: TestClient) -> None:
+    """Leerzustand: /api/status liefert eine leere Projektliste."""
+    st = client.get("/api/status").json()
+    assert st["projects"] == [] and st["version"]

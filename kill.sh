@@ -8,7 +8,9 @@
 #
 # Ermittelt den Prozess, der auf 127.0.0.1:<port> lauscht (netstat), geht dessen
 # Elternkette hoch (python -> dbgmon.exe -> uv.exe, wie von `uv run` erzeugt) und
-# beendet den obersten Prozess samt Kindern per taskkill //T //F.
+# beendet den obersten Prozess samt Kindern per taskkill //T //F — alle Projekte des
+# Daemons zugleich. Beendet wird nur ein dbgmon-Prozess: erkannt an der Kommandozeile
+# oder daran, dass der Port auf GET /api/status mit {"version", "projects": […]} antwortet.
 
 set -euo pipefail
 
@@ -68,7 +70,7 @@ fi
 
 # Antwortet der Port als dbgmon? (Fallback, falls die Kommandozeile kein „dbgmon“ enthält)
 status_ok=0
-if curl -fsS --max-time 2 "http://127.0.0.1:${HTTP_PORT}/api/status" 2>/dev/null | grep -q '"state"'; then
+if curl -fsS --max-time 2 "http://127.0.0.1:${HTTP_PORT}/api/status" 2>/dev/null | grep -q '"projects"'; then
     status_ok=1
 fi
 

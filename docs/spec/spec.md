@@ -19,11 +19,13 @@ Präsens und datumsfrei — das WIE steht in [[arch]], das WARUM in
 
 debugMonitor ist die **PC-Gegenseite zum Debuggen von Arduino- und
 ESP32-Programmen**. Ein Hintergrunddienst (Daemon) hält als einziger
-Prozess die Verbindung zum Board, zerlegt jede eingehende Zeile, speichert
-sie dauerhaft und stellt sie zwei Abnehmern bereit:
+Prozess die Verbindungen zu den Boards, zerlegt jede eingehende Zeile,
+speichert sie dauerhaft und stellt sie zwei Abnehmern bereit. Die Verbindungen
+sind in **Projekten** organisiert (je Projekt ein Board an einem COM-Port,
+eigene History); mehrere Projekte laufen gleichzeitig:
 
 - **Menschen** über eine Web-UI im Browser (Live-Ansicht, Filter, Suche,
-  Senden, Port-Steuerung).
+  Senden, Port-Steuerung, Projektwechsel, Verlauf löschen).
 - **Skripten und KI-Modellen** über eine REST-API auf localhost und die
   Kommandozeile `dbgmon`, die diese API nutzt. Ein Modell, das die
   Firmware entwickelt, liest darüber die letzten Meldungen mit, durchsucht
@@ -32,7 +34,11 @@ sie dauerhaft und stellt sie zwei Abnehmern bereit:
 
 Zum Scope gehören:
 
-- Serielle Verbindung (COM-Port) zu **einem** Board.
+- Serielle Verbindungen (COM-Ports) zu **mehreren Boards gleichzeitig**: je
+  **Projekt** genau eine Verbindung mit eigenen Zeilen und Sitzungen, alle
+  Projekte in einer Datenbank.
+- Löschen des Verlaufs je Projekt (Clear) sowie Anlegen, Umbenennen und
+  Löschen von Projekten.
 - Jede Ausgabe des Boards — Zeilen der Lib NexLogMonitor ebenso wie
   einfaches `Serial.print` und Ausgaben des ROM-Bootloaders.
 - Level-Erkennung für Zeilen der NexLogMonitor-Lib, Filter nach Level.
@@ -42,8 +48,9 @@ Zum Scope gehören:
 
 Ausdrücklich **nicht** im Scope:
 
-- LAN/Telnet-Verbindungen (Backlog in [[plan]]).
-- Mehrere Boards gleichzeitig (Backlog in [[plan]]).
+- LAN/Telnet-Verbindungen (Backlog in [[plan]]); mehrere Projekte und
+  COM-Ports gleichzeitig sind dagegen Scope.
+- Mehrere Verbindungen je Projekt.
 - Flashen selbst — debugMonitor gibt nur den Port frei, der Flash-Befehl
   kommt vom Aufrufer.
 - Zugriff von anderen Rechnern: API und UI lauschen nur auf `127.0.0.1`.

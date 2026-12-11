@@ -1,8 +1,14 @@
-"""SQLite-History: Zeilen, Sitzungen, Konfiguration.
+"""SQLite-History: Projekte, Zeilen, Sitzungen.
 
-Schreibzugriffe laufen über eine Verbindung unter einer Sperre (Lese-Thread des Ports,
+Alle Projekte teilen sich eine Datei. Die Zeilen-``id`` ist global (eine
+AUTOINCREMENT-Folge über alle Projekte); Sitzungsnummern zählen je Projekt ab 1.
+
+Schreibzugriffe laufen über eine Verbindung unter einer Sperre (Lese-Threads der Ports,
 API-Threads). Lesezugriffe öffnen je Abfrage eine eigene Verbindung; im WAL-Modus
 blockieren sie den Schreiber nicht.
+
+Schema-Version über ``PRAGMA user_version``: 0 mit Tabelle ``lines`` ist der Stand vor
+den Projekten (v1) und wird beim Öffnen in einer Transaktion nach v2 migriert.
 """
 
 from __future__ import annotations
@@ -12,6 +18,7 @@ import os
 import re
 import sqlite3
 import threading
+import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -23,9 +30,21 @@ from .parser import ALL_LEVELS
 
 SOURCES = ("device", "host", "system")
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS lines (
+SCHEMA_VERSION = 2
+DEFAULT_BAUD = 115200
+DEFAULT_PROJECT = "default"
+
+_TABLES_V2 = f"""
+CREATE TABLE projects (
+    id      TEXT PRIMARY KEY,
+    name    TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    port    TEXT,
+    baud    INTEGER NOT NULL DEFAULT {DEFAULT_BAUD},
+    created TEXT NOT NULL
+);
+CREATE TABLE lines (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    project   TEXT    NOT NULL,
     ts        TEXT    NOT NULL,
     ts_epoch  REAL    NOT NULL,
     session   INTEGER,
@@ -36,13 +55,12 @@ CREATE TABLE IF NOT EXISTS lines (
     raw       TEXT    NOT NULL,
     partial   INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS lines_session ON lines(session, id);
-CREATE INDEX IF NOT EXISTS lines_ts ON lines(ts_epoch);
-CREATE TABLE IF NOT EXISTS sessions (
-    session     INTEGER PRIMARY KEY,
-    start       TEXT NOT NULL,
+CREATE TABLE sessions (
+    project     TEXT    NOT NULL,
+    session     INTEGER NOT NULL,
+    start       TEXT    NOT NULL,
     "end"       TEXT,
-    reason      TEXT NOT NULL,
+    reason      TEXT    NOT NULL,
     boot_reason TEXT,
     port        TEXT,
     first_id    INTEGER,
@@ -51,15 +69,28 @@ CREATE TABLE IF NOT EXISTS sessions (
     n_info      INTEGER NOT NULL DEFAULT 0,
     n_warn      INTEGER NOT NULL DEFAULT 0,
     n_error     INTEGER NOT NULL DEFAULT 0,
-    n_raw       INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS config (
-    key   TEXT PRIMARY KEY,
-    value TEXT
-);
+    n_raw       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project, session)
+)
+"""
+
+_INDEXES_V2 = """
+CREATE INDEX lines_project ON lines(project, id);
+CREATE INDEX lines_session ON lines(project, session, id);
+CREATE INDEX lines_ts ON lines(ts_epoch)
 """
 
 _LINE_COLS = "id, ts, session, source, level, device_ms, text, raw, partial"
+_LINE_DATA_COLS = "ts, ts_epoch, session, source, level, device_ms, text, raw, partial"
+_SESSION_DATA_COLS = (
+    'session, start, "end", reason, boot_reason, port, first_id, last_id,'
+    " n_debug, n_info, n_warn, n_error, n_raw"
+)
+_PROJECT_COLS = "id, name, port, baud, created"
+
+
+class SchemaError(Exception):
+    """Die Datenbank hat eine unbekannte (neuere) Schema-Version."""
 
 
 def default_db_path() -> Path:
@@ -99,8 +130,12 @@ def _regexp(pattern: str, value: str | None) -> bool:
 
 @dataclass
 class LineFilter:
-    """Filter für Zeilenabfragen (Semantik nach spec_rest ``/api/lines``)."""
+    """Filter für Zeilenabfragen (Semantik nach spec_rest ``/api/lines``).
 
+    ``project`` ist die Projekt-``id``; ``None`` heißt alle Projekte (nur intern/Tests).
+    """
+
+    project: str | None = None
     after: int | None = None
     before: int | None = None
     since: float | None = None  # Epoch-Sekunden, inklusiv
@@ -113,6 +148,9 @@ class LineFilter:
     def where(self) -> tuple[str, list[Any]]:
         cond: list[str] = []
         args: list[Any] = []
+        if self.project is not None:
+            cond.append("project = ?")
+            args.append(self.project)
         if self.after is not None:
             cond.append("id > ?")
             args.append(self.after)
@@ -168,20 +206,30 @@ def _row_to_session(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _row_to_project(row: Sequence[Any]) -> dict[str, Any]:
+    return {"id": row[0], "name": row[1], "port": row[2], "baud": row[3], "created": row[4]}
+
+
+def _statements(script: str) -> list[str]:
+    return [s.strip() for s in script.split(";") if s.strip()]
+
+
 class Store:
     def __init__(self, path: str | os.PathLike[str]):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._db = self._connect()
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA synchronous=NORMAL")
-        self._db.executescript(_SCHEMA)
-        self._db.commit()
-        row = self._db.execute("SELECT COALESCE(MAX(id), 0) FROM lines").fetchone()
-        self._last_id: int = row[0]
-        row = self._db.execute("SELECT MAX(session) FROM sessions").fetchone()
-        self._session: int | None = row[0]
+        try:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            self._ensure_schema()
+            self._last_id: int = self._load_last_id()
+            rows = self._db.execute("SELECT project, MAX(session) FROM sessions GROUP BY project").fetchall()
+            self._sessions: dict[str, int] = dict(rows)
+        except BaseException:
+            self._db.close()
+            raise
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
@@ -201,21 +249,169 @@ class Store:
         with self._lock:
             self._db.close()
 
+    # ------------------------------------------------------------------ Schema
+
+    def _ensure_schema(self) -> None:
+        """Frische DB anlegen bzw. v1 migrieren — beides in einer Transaktion, idempotent."""
+        db = self._db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                if self._has_table("lines"):
+                    self._migrate_v1()
+                else:
+                    for stmt in _statements(_TABLES_V2) + _statements(_INDEXES_V2):
+                        db.execute(stmt)
+                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            elif version != SCHEMA_VERSION:
+                raise SchemaError(
+                    f"{self.path}: Schema-Version {version} ist unbekannt (erwartet {SCHEMA_VERSION})"
+                )
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+
+    def _has_table(self, name: str) -> bool:
+        row = self._db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,))
+        return row.fetchone() is not None
+
+    def _migrate_v1(self) -> None:
+        """v1 (ohne Projekte) → v2: alles gehört danach dem Projekt ``default``.
+
+        Port und Baudrate kommen aus der Tabelle ``config``, die danach entfällt. Läuft
+        innerhalb der Transaktion von ``_ensure_schema``.
+        """
+        db = self._db
+        config: dict[str, Any] = {}
+        if self._has_table("config"):
+            config = dict(db.execute("SELECT key, value FROM config").fetchall())
+        port = config.get("port") or None
+        try:
+            baud = int(config.get("baud") or DEFAULT_BAUD)
+        except ValueError:
+            baud = DEFAULT_BAUD
+        if baud <= 0:
+            baud = DEFAULT_BAUD
+        row = db.execute("SELECT seq FROM sqlite_sequence WHERE name = 'lines'").fetchone()
+        seq = row[0] if row else 0
+
+        db.execute("DROP INDEX IF EXISTS lines_session")
+        db.execute("DROP INDEX IF EXISTS lines_ts")
+        db.execute("ALTER TABLE lines RENAME TO lines_v1")
+        if self._has_table("sessions"):
+            db.execute("ALTER TABLE sessions RENAME TO sessions_v1")
+        for stmt in _statements(_TABLES_V2):
+            db.execute(stmt)
+
+        pid = str(uuid.uuid4())
+        db.execute(
+            f"INSERT INTO projects ({_PROJECT_COLS}) VALUES (?, ?, ?, ?, ?)",
+            (pid, DEFAULT_PROJECT, port, baud, iso(now_local())),
+        )
+        db.execute(
+            f"INSERT INTO lines (id, project, {_LINE_DATA_COLS})"
+            f" SELECT id, ?, {_LINE_DATA_COLS} FROM lines_v1 ORDER BY id",
+            (pid,),
+        )
+        if self._has_table("sessions_v1"):
+            db.execute(
+                f"INSERT INTO sessions (project, {_SESSION_DATA_COLS})"
+                f" SELECT ?, {_SESSION_DATA_COLS} FROM sessions_v1",
+                (pid,),
+            )
+            db.execute("DROP TABLE sessions_v1")
+        db.execute("DROP TABLE lines_v1")
+        db.execute("DROP TABLE IF EXISTS config")
+        # die id-Folge läuft weiter, auch wenn die höchsten Zeilen schon fehlten
+        if db.execute("SELECT 1 FROM sqlite_sequence WHERE name = 'lines'").fetchone():
+            db.execute("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'lines'", (seq,))
+        elif seq:
+            db.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('lines', ?)", (seq,))
+        for stmt in _statements(_INDEXES_V2):
+            db.execute(stmt)
+
+    def _load_last_id(self) -> int:
+        """Höchste je vergebene Zeilen-id (auch wenn die Zeile gelöscht wurde)."""
+        row = self._db.execute("SELECT seq FROM sqlite_sequence WHERE name = 'lines'").fetchone()
+        seq = row[0] if row else 0
+        row = self._db.execute("SELECT COALESCE(MAX(id), 0) FROM lines").fetchone()
+        return max(seq, row[0])
+
     # ------------------------------------------------------------------ Zustand
 
     @property
     def last_id(self) -> int:
+        """Höchste vergebene Zeilen-id des Daemons (projektübergreifend)."""
         return self._last_id
 
-    @property
-    def current_session(self) -> int | None:
-        """Höchste Sitzungsnummer (die laufende bzw. zuletzt begonnene)."""
-        return self._session
+    def current_session(self, project: str) -> int | None:
+        """Höchste Sitzungsnummer des Projekts (die laufende bzw. zuletzt begonnene)."""
+        return self._sessions.get(project)
+
+    # ------------------------------------------------------------------ Projekte
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        """Alle Projekte in der Reihenfolge ihres Anlegens."""
+        with self._reader() as conn:
+            rows = conn.execute(f"SELECT {_PROJECT_COLS} FROM projects ORDER BY created, rowid").fetchall()
+        return [_row_to_project(r) for r in rows]
+
+    def get_project(self, project: str) -> dict[str, Any] | None:
+        with self._reader() as conn:
+            row = conn.execute(f"SELECT {_PROJECT_COLS} FROM projects WHERE id = ?", (project,)).fetchone()
+        return _row_to_project(row) if row else None
+
+    def create_project(self, name: str, port: str | None = None, baud: int = DEFAULT_BAUD) -> dict[str, Any]:
+        """Projekt anlegen (neue UUID); ``sqlite3.IntegrityError`` bei vergebenem Namen."""
+        project = {"id": str(uuid.uuid4()), "name": name, "port": port, "baud": baud,
+                   "created": iso(now_local())}
+        with self._lock:
+            self._db.execute(
+                f"INSERT INTO projects ({_PROJECT_COLS}) VALUES (?, ?, ?, ?, ?)",
+                tuple(project[k] for k in ("id", "name", "port", "baud", "created")),
+            )
+            self._db.commit()
+        return project
+
+    def update_project(
+        self, project: str, name: str | None = None, port: str | None = None, baud: int | None = None
+    ) -> dict[str, Any] | None:
+        """Nur die übergebenen Felder ändern; ``None`` bei unbekanntem Projekt."""
+        fields = {k: v for k, v in (("name", name), ("port", port), ("baud", baud)) if v is not None}
+        if fields:
+            assignments = ", ".join(f"{k} = ?" for k in fields)
+            args = (*fields.values(), project)
+            with self._lock:
+                self._db.execute(f"UPDATE projects SET {assignments} WHERE id = ?", args)
+                self._db.commit()
+        return self.get_project(project)
+
+    def clear_project(self, project: str) -> tuple[int, int]:
+        """Alle Zeilen und Sitzungen des Projekts löschen; liefert ``(zeilen, sitzungen)``."""
+        with self._lock:
+            n_lines = self._db.execute("DELETE FROM lines WHERE project = ?", (project,)).rowcount
+            n_sessions = self._db.execute("DELETE FROM sessions WHERE project = ?", (project,)).rowcount
+            self._db.commit()
+            self._sessions.pop(project, None)
+        return n_lines, n_sessions
+
+    def delete_project(self, project: str) -> bool:
+        """Projekt samt Zeilen und Sitzungen löschen; ``False``, wenn es das Projekt nicht gab."""
+        with self._lock:
+            self._db.execute("DELETE FROM lines WHERE project = ?", (project,))
+            self._db.execute("DELETE FROM sessions WHERE project = ?", (project,))
+            found = self._db.execute("DELETE FROM projects WHERE id = ?", (project,)).rowcount > 0
+            self._db.commit()
+            self._sessions.pop(project, None)
+        return found
 
     # ------------------------------------------------------------------ Schreiben
 
     def add_line(
         self,
+        project: str,
         source: str,
         level: str,
         text: str,
@@ -232,19 +428,19 @@ class Store:
         ts = iso(when)
         raw = text if raw is None else raw
         with self._lock:
-            session = self._session
+            session = self._sessions.get(project)
             cur = self._db.execute(
-                "INSERT INTO lines (ts, ts_epoch, session, source, level, device_ms, text, raw, partial)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (ts, when.timestamp(), session, source, level, device_ms, text, raw, int(partial)),
+                f"INSERT INTO lines (project, {_LINE_DATA_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (project, ts, when.timestamp(), session, source, level, device_ms, text, raw, int(partial)),
             )
             line_id = cur.lastrowid
+            assert line_id is not None
             if session is not None:
                 count = f", n_{level} = n_{level} + 1" if source == "device" else ""
                 self._db.execute(
                     f"UPDATE sessions SET first_id = COALESCE(first_id, ?), last_id = ?{count}"
-                    " WHERE session = ?",
-                    (line_id, line_id, session),
+                    " WHERE project = ? AND session = ?",
+                    (line_id, line_id, project, session),
                 )
             self._db.commit()
             self._last_id = line_id
@@ -260,44 +456,37 @@ class Store:
             "partial": partial,
         }
 
-    def start_session(self, reason: str, port: str | None, boot_reason: str | None = None) -> int:
-        """Neue Sitzung beginnen; die vorige endet jetzt."""
+    def start_session(
+        self, project: str, reason: str, port: str | None, boot_reason: str | None = None
+    ) -> int:
+        """Neue Sitzung des Projekts beginnen; die vorige endet jetzt."""
         ts = iso(now_local())
         with self._lock:
-            if self._session is not None:
+            current = self._sessions.get(project)
+            if current is not None:
                 self._db.execute(
-                    'UPDATE sessions SET "end" = ? WHERE session = ? AND "end" IS NULL', (ts, self._session)
+                    'UPDATE sessions SET "end" = ? WHERE project = ? AND session = ? AND "end" IS NULL',
+                    (ts, project, current),
                 )
-            nr = (self._session or 0) + 1
+            nr = (current or 0) + 1
             self._db.execute(
-                "INSERT INTO sessions (session, start, reason, boot_reason, port) VALUES (?, ?, ?, ?, ?)",
-                (nr, ts, reason, boot_reason, port),
+                "INSERT INTO sessions (project, session, start, reason, boot_reason, port)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (project, nr, ts, reason, boot_reason, port),
             )
             self._db.commit()
-            self._session = nr
+            self._sessions[project] = nr
         return nr
 
-    def set_boot_reason(self, boot_reason: str) -> None:
-        """Boot-Grund an der laufenden Sitzung speichern."""
+    def set_boot_reason(self, project: str, boot_reason: str) -> None:
+        """Boot-Grund an der laufenden Sitzung des Projekts speichern."""
         with self._lock:
-            if self._session is None:
+            current = self._sessions.get(project)
+            if current is None:
                 return
             self._db.execute(
-                "UPDATE sessions SET boot_reason = ? WHERE session = ?", (boot_reason, self._session)
-            )
-            self._db.commit()
-
-    def get_config(self, key: str) -> str | None:
-        with self._lock:
-            row = self._db.execute("SELECT value FROM config WHERE key = ?", (key,)).fetchone()
-        return row[0] if row else None
-
-    def set_config(self, key: str, value: str | None) -> None:
-        with self._lock:
-            self._db.execute(
-                "INSERT INTO config (key, value) VALUES (?, ?)"
-                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, value),
+                "UPDATE sessions SET boot_reason = ? WHERE project = ? AND session = ?",
+                (boot_reason, project, current),
             )
             self._db.commit()
 
@@ -326,14 +515,18 @@ class Store:
             ).fetchall()
         return [_row_to_line(r) for r in rows]
 
-    def get_session(self, nr: int) -> dict[str, Any] | None:
+    def get_session(self, project: str, nr: int) -> dict[str, Any] | None:
         with self._reader() as conn:
-            row = conn.execute("SELECT * FROM sessions WHERE session = ?", (nr,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE project = ? AND session = ?", (project, nr)
+            ).fetchone()
         return _row_to_session(row) if row else None
 
-    def list_sessions(self, last: int = 20) -> list[dict[str, Any]]:
+    def list_sessions(self, project: str, last: int = 20) -> list[dict[str, Any]]:
         with self._reader() as conn:
-            rows = conn.execute("SELECT * FROM sessions ORDER BY session DESC LIMIT ?", (last,)).fetchall()
+            rows = conn.execute(
+                "SELECT * FROM sessions WHERE project = ? ORDER BY session DESC LIMIT ?", (project, last)
+            ).fetchall()
         return [_row_to_session(r) for r in rows]
 
 

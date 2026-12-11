@@ -23,6 +23,8 @@ Der Parser legt **keine** Sitzungen an. Er meldet in `session_start` den
 Grund (`connect`, `rom_reset`, `boot_marker`, `millis_jump`), und der
 Aufrufer (`Monitor`) legt die Sitzung an. Die Uhr des Parsers ist
 injizierbar (`clock`), das Teilzeilen-Timeout einstellbar (Standard 0,2 s).
+Jedes Projekt hat einen eigenen `LineParser` in seinem `Monitor`; Parser-Zustand
+und Sitzungen sind je Projekt getrennt.
 
 ## Zeilenbildung
 
@@ -76,14 +78,16 @@ Je Zeile gilt, in dieser Reihenfolge:
 
 Mit jedem Sitzungsbeginn werden Referenz und „Lib-Zeile gesehen“
 zurückgesetzt; jede Lib-Zeile setzt sie neu. `reset()` (Port wurde geöffnet)
-leert den Puffer und setzt die Art auf `connect`.
+leert den Puffer und setzt die Art auf `connect`; `reset(REASON_CLEAR)`
+(Verlauf gelöscht) setzt sie auf `clear` — eine Boot-Marker-Zeile direkt
+nach dem Clear beginnt dann wie nach dem Öffnen eine eigene Sitzung.
 
 ## Sitzungen anlegen
 
 Der `Monitor` behandelt jede fertige Zeile unter seiner Sperre
 (`_handle_parsed`):
 
-1. Hat die Zeile einen `session_start`, legt er die Sitzung an
+1. Hat die Zeile einen `session_start`, legt er die Sitzung des Projekts an
    (`Store.start_session`), schreibt die `system`-Zeile
    `Sitzung <nr> beginnt (<grund>[, reason=<boot_reason>])` und meldet den
    neuen Status.
@@ -92,7 +96,22 @@ Der `Monitor` behandelt jede fertige Zeile unter seiner Sperre
 3. Er speichert die Zeile als `device`-Zeile.
 
 Die Sitzung `connect` legt der Monitor an, wenn der Link den Port geöffnet
-hat (`link_opened`): zuerst `parser.reset()`, dann die Sitzung.
+hat (`link_opened`): zuerst `parser.reset()`, dann die Sitzung. Die
+Sitzungsnummer zählt je Projekt ab 1; der Store hält sie je Projekt.
+
+### Clear
+
+`Monitor.clear()` läuft komplett unter der Monitor-Sperre, damit keine Zeile
+und kein Sitzungswechsel dazwischenkommt:
+
+1. `Store.clear_project` löscht Zeilen und Sitzungen des Projekts.
+2. `parser.reset(REASON_CLEAR)` verwirft eine angefangene Zeile.
+3. Das Ereignis `cleared` geht an die Listener — **vor** allen Zeilen der
+   neuen Sitzung.
+4. Ist der Port offen, beginnt sofort Sitzung 1 mit Grund `clear` und der
+   `system`-Zeile „Verlauf gelöscht“. Sonst meldet der Monitor nur den Status
+   (`session` leer); Sitzung 1 beginnt mit dem nächsten Verbindungsaufbau
+   (`connect`).
 
 ## Grenzen
 

@@ -6,47 +6,86 @@ status: aktuell
 
 # History: Store (SQLite)
 
-Ist-Stand: wie `store.py` Zeilen, Sitzungen und Konfiguration speichert und
+Ist-Stand: wie `store.py` Projekte, Zeilen und Sitzungen speichert und
 abfragt. Die Abfrage-Semantik der API steht in [[spec_rest]], die Felder in
 [[spec_protokoll]]; Überblick über die Module in [[arch_system]].
 
 ## Schema
 
-Eine SQLite-Datei mit drei Tabellen.
+Eine SQLite-Datei für alle Projekte, mit drei Tabellen.
 
 | Tabelle | Inhalt |
 |---|---|
-| `lines` | eine Zeile je Datensatz: `id` (fortlaufend), `ts` (ISO 8601, lokale Zeit mit Offset und Millisekunden), `ts_epoch` (Sekunden als Zahl, für `since`/`until`), `session`, `source`, `level`, `device_ms`, `text`, `raw`, `partial` |
-| `sessions` | `session` (Nummer), `start`, `end`, `reason`, `boot_reason`, `port`, `first_id`, `last_id` und je Level ein Zähler (`n_debug` … `n_raw`) |
-| `config` | Schlüssel/Wert: `port`, `baud` |
+| `projects` | `id` (UUID, Primärschlüssel), `name` (eindeutig, ohne Beachtung der Schreibweise: `COLLATE NOCASE`), `port` (leer, solange keiner gesetzt ist), `baud` (Standard 115200), `created` (ISO 8601) |
+| `lines` | eine Zeile je Datensatz: `id` (fortlaufend, `AUTOINCREMENT`, **global** über alle Projekte), `project` (Projekt-`id`), `ts` (ISO 8601, lokale Zeit mit Offset und Millisekunden), `ts_epoch` (Sekunden als Zahl, für `since`/`until`), `session`, `source`, `level`, `device_ms`, `text`, `raw`, `partial` |
+| `sessions` | Primärschlüssel `(project, session)`; `session` (Nummer, je Projekt ab 1), `start`, `end`, `reason`, `boot_reason`, `port`, `first_id`, `last_id` und je Level ein Zähler (`n_debug` … `n_raw`) |
 
-Indizes auf `lines(session, id)` und `lines(ts_epoch)`. Quelle und Level
-prüft der Store beim Schreiben gegen die festen Listen und lehnt andere ab.
+Indizes auf `lines(project, id)`, `lines(project, session, id)` und
+`lines(ts_epoch)`. Quelle und Level prüft der Store beim Schreiben gegen die
+festen Listen und lehnt andere ab. Port und Baudrate liegen im Projekt; eine
+globale Konfigurationstabelle gibt es nicht.
+
+### Schema-Version und Migration
+
+Die Version steht in `PRAGMA user_version` (aktuell 2). Beim Öffnen läuft
+alles in **einer** Transaktion (`BEGIN IMMEDIATE`):
+
+- **Version 0 ohne Tabelle `lines`** (frische Datei): Tabellen und Indizes
+  werden angelegt, es gibt kein Projekt. `dbgmon serve` legt `default` an
+  ([[arch_system#Lebenszyklus des Daemons]]).
+- **Version 0 mit Tabelle `lines`** (Datenbank ohne Projekte): Die Migration
+  legt das Projekt `default` an, übernimmt Port und Baudrate aus der alten
+  Tabelle `config` (die danach entfällt), ordnet alle vorhandenen Zeilen und
+  Sitzungen diesem Projekt zu und baut `lines` und `sessions` neu auf. Die
+  Zeilen behalten ihre `id`; die `AUTOINCREMENT`-Folge läuft mindestens beim
+  höchsten bereits vergebenen Wert weiter, auch wenn die zugehörigen Zeilen
+  fehlen.
+- **Version 2:** nichts zu tun.
+- **Jede andere Version:** `SchemaError`; die Datei bleibt unangetastet.
+
+Scheitert ein Schritt, wird zurückgerollt; die Migration ist deshalb
+wiederholbar.
 
 ## Verbindungen
 
-- **Schreiben:** eine Verbindung unter einer Sperre. Sie dient dem
-  Link-Thread (Zeilen, Sitzungen) und den API-Threads (`mark`, `send`,
-  Konfiguration) zugleich.
+- **Schreiben:** eine Verbindung unter einer Sperre. Sie dient den
+  Link-Threads aller Projekte (Zeilen, Sitzungen) und den API-Threads
+  (`mark`, `send`, Projektverwaltung, Clear) zugleich.
 - **Lesen:** jede Abfrage öffnet eine eigene Verbindung und schließt sie
   danach. Im WAL-Modus blockiert das den Schreiber nicht.
 - Beim Öffnen werden `journal_mode=WAL` und `synchronous=NORMAL` gesetzt
-  und das Schema angelegt. Die höchste Zeilen-`id` und die höchste
-  Sitzungsnummer liest der Store einmal in den Speicher; `last_id` und
-  `current_session` kommen von dort.
+  und das Schema angelegt bzw. migriert. Die höchste vergebene Zeilen-`id`
+  und je Projekt die höchste Sitzungsnummer liest der Store einmal in den
+  Speicher; `last_id` und `current_session(projekt)` kommen von dort.
+  `last_id` ist das Maximum aus `sqlite_sequence` und `MAX(id)`; es gilt
+  daemonweit und fällt auch nach Clear oder Löschen eines Projekts nicht.
+
+## Projekte
+
+- `list_projects` (nach `created`, dann Einfügereihenfolge), `get_project`,
+  `create_project` (neue UUID; ein vergebener Name löst
+  `sqlite3.IntegrityError` aus, den der `ProjectManager` als `name_taken`
+  meldet) und `update_project` (nur die übergebenen Felder).
+- `clear_project` löscht alle Zeilen und Sitzungen des Projekts und vergisst
+  dessen Sitzungszähler; die nächste Sitzung ist wieder Nummer 1. Die
+  `id`-Folge bleibt global unberührt.
+- `delete_project` löscht zusätzlich den Projekt-Datensatz.
 
 ## Schreiben
 
-- `add_line` fügt eine Zeile in die laufende Sitzung ein (ohne Sitzung,
-  solange es noch keine gibt: `session` leer) und aktualisiert die Sitzung: `first_id` beim ersten Eintrag, `last_id` bei jedem, den
+- Alle Schreib- und Lesemethoden nehmen die Projekt-`id`.
+- `add_line` fügt eine Zeile in die laufende Sitzung des Projekts ein (ohne
+  Sitzung, solange es noch keine gibt: `session` leer) und aktualisiert die
+  Sitzung: `first_id` beim ersten Eintrag, `last_id` bei jedem, den
   Zähler des Levels nur für `device`-Zeilen. Es liefert den fertigen
   Datensatz zurück, den der Monitor an Listener weitergibt.
-- `start_session` setzt `end` der vorigen Sitzung auf jetzt (sofern noch
-  offen) und legt die nächste Nummer an (höchste + 1, beginnend bei 1).
-- `set_boot_reason` schreibt den Boot-Grund in die laufende Sitzung.
-- `get_config` / `set_config` lesen und schreiben die `config`-Tabelle;
-  der Monitor speichert dort Port und Baudrate bei jeder Änderung, `serve`
-  liest sie beim Start, wenn kein Argument sie überschreibt.
+- `start_session` setzt `end` der vorigen Sitzung des Projekts auf jetzt
+  (sofern noch offen) und legt die nächste Nummer an (höchste + 1,
+  beginnend bei 1).
+- `set_boot_reason` schreibt den Boot-Grund in die laufende Sitzung des
+  Projekts.
+- Port und Baudrate speichert `update_project`; der Monitor ruft es bei
+  jeder Änderung über `configure`, der `ProjectManager` beim Umbenennen.
 
 ## Lesen
 
@@ -54,11 +93,14 @@ prüft der Store beim Schreiben gegen die festen Listen und lehnt andere ab.
 |---|---|
 | `query_lines(filter, last)` | die **neuesten** `last` Treffer, aufsteigend sortiert, plus `truncated` (es wird eine Zeile mehr gelesen, um das zu erkennen) |
 | `scan_lines(filter, after, upto, limit)` | Treffer mit `after < id <= upto`, aufsteigend, höchstens `limit`; Grundlage für `wait` und WebSocket |
-| `get_session`, `list_sessions` | Sitzungen (neueste zuerst), `counts` aus den Zählerspalten |
+| `get_session(projekt, nr)`, `list_sessions(projekt)` | Sitzungen (neueste zuerst), `counts` aus den Zählerspalten |
 
-`LineFilter` übersetzt die Filter in eine `WHERE`-Klausel: `after`/`before`
-als `id`-Grenzen, `since` (inklusiv) und `until` (exklusiv) auf
-`ts_epoch`, `session`, Level- und Quellenlisten (`IN`) und `grep`.
+`LineFilter` übersetzt die Filter in eine `WHERE`-Klausel: `project`
+(Projekt-`id`; ohne Angabe alle Projekte, nur intern und in Tests),
+`after`/`before` als `id`-Grenzen, `since` (inklusiv) und `until`
+(exklusiv) auf `ts_epoch`, `session`, Level- und Quellenlisten (`IN`) und
+`grep`. Weil die `id` global ist, gelten Cursor (`after`, `before`,
+`last_id`) immer zusammen mit dem Projekt-Filter.
 
 ### Regex-Suche
 

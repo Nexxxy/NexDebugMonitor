@@ -34,6 +34,11 @@
   --state-unknown: #6b7280;
   --danger: #c81e1e;
 
+  /* Zustandspunkte der Projektauswahl: grün / gelb / grau */
+  --dot-connected: #16a34a;
+  --dot-connecting: #eab308;
+  --dot-released: #9ca3af;
+
   --toast-error-bg: #c81e1e;
   --toast-ok-bg: #15803d;
   --toast-info-bg: #374151;
@@ -74,6 +79,10 @@
     --state-released: #5b6f91;
     --state-unknown: #5b6370;
     --danger: #dc2626;
+
+    --dot-connected: #22c55e;
+    --dot-connecting: #facc15;
+    --dot-released: #8d95a0;
 
     --toast-error-bg: #b91c1c;
     --toast-ok-bg: #15803d;
@@ -232,6 +241,88 @@ fieldset label.lvl-error { color: var(--lvl-error); }
 .daemon-down strong { font-size: 14px; }
 .daemon-down span { color: var(--fg); }
 .daemon-down code { font-family: var(--mono); font-weight: 600; }
+
+/* Leerzustand ohne Projekt – Aufbau wie „Daemon beendet“, aber als Hinweis */
+.no-project {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  background: var(--sep-bg);
+  color: var(--sep-fg);
+  border-bottom: 2px solid var(--sep-border);
+}
+.no-project strong { font-size: 14px; }
+.no-project span { color: var(--fg); }
+.no-project code { font-family: var(--mono); font-weight: 600; }
+
+/* ------------------------------------------------------------------ Projekte */
+
+.project-pick { display: inline-flex; align-items: center; gap: 5px; }
+#project-select { min-width: 16ch; max-width: 32ch; font-weight: 600; }
+
+.dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--state-unknown);
+  flex: none;
+}
+.dot.state-connected { background: var(--dot-connected); }
+.dot.state-connecting { background: var(--dot-connecting); }
+.dot.state-released { background: var(--dot-released); }
+header.stale .dot { opacity: 0.5; }
+
+/* Farbe in der aufgeklappten Liste (nicht jeder Browser zeigt sie; das Symbol
+   ●/◐/○ vor dem Namen trägt den Zustand auch ohne Farbe) */
+#project-select option { color: var(--fg); }
+#project-select option.state-connected { color: var(--dot-connected); }
+#project-select option.state-connecting { color: var(--lvl-warn); }
+#project-select option.state-released { color: var(--muted); }
+
+button.icon { padding: 3px 7px; min-width: 2.2em; }
+
+dialog {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0;
+  background: var(--bg-bar);
+  color: var(--fg);
+  box-shadow: 0 6px 28px rgba(0, 0, 0, 0.35);
+}
+dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
+
+dialog form {
+  display: grid;
+  grid-template-columns: auto minmax(26ch, 1fr);
+  align-items: center;
+  gap: 8px 12px;
+  padding: 14px 18px 16px;
+  min-width: 380px;
+}
+dialog h2 { grid-column: 1 / -1; margin: 0 0 4px; font-size: 15px; }
+dialog form > input { width: 100%; }
+#pd-port { font-family: var(--mono); }
+
+.dialog-error {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--lvl-error);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.dialog-buttons {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+#pd-submit { font-weight: 600; border-color: var(--accent); }
 
 /* ------------------------------------------------------------------ Log-Liste */
 

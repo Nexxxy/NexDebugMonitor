@@ -1,9 +1,20 @@
 /* debugMonitor Web-UI – statisch, ohne Build-Schritt, ohne externe Ressourcen.
  *
- * Datenfluss: beim Start /api/status, /api/sessions und /api/lines?last=500, danach
- * WebSocket /api/stream?after=<letzte id>. Bricht der WebSocket ab, wird mit
- * after=<letzte gesehene id> neu verbunden – so gibt es weder Lücken noch Doppelte.
- * Filter (Level, Quelle, Regex) wirken clientseitig auf die geladenen Zeilen.
+ * Projekte: Der Daemon verwaltet mehrere Projekte (je eine serielle Verbindung, eigene
+ * Zeilen und Sitzungen). Die UI zeigt immer genau ein gewähltes Projekt; alle
+ * projektbezogenen Aufrufe tragen ?project=<id>. Die Auswahl liegt im URL-Hash
+ * (#project=<name>, hat Vorrang) und in localStorage; fehlt sie oder ist sie unbekannt,
+ * gilt das erste Projekt. Ein Wechsel baut Ansicht, Sitzungsauswahl, Cursor und
+ * WebSocket komplett neu auf (S.gen verwirft Antworten, die noch zum alten Projekt
+ * gehören). Die Projektliste (Zustandspunkte) wird alle 3 s über /api/projects
+ * aktualisiert. Gibt es kein Projekt, zeigt die UI einen Leerzustand.
+ *
+ * Datenfluss: beim Laden /api/status (Version, Projekte), /api/sessions und
+ * /api/lines?last=500 des Projekts, danach WebSocket /api/stream?project=…&after=<letzte id>.
+ * Bricht der WebSocket ab, wird mit after=<letzte gesehene id> neu verbunden – so gibt
+ * es weder Lücken noch Doppelte. Filter (Level, Quelle, Regex) wirken clientseitig.
+ * Die WS-Nachricht {"type":"cleared"} (nach Clear, auch aus anderen Browsern) leert die
+ * Ansicht; {"type":"project_deleted"} wechselt auf ein anderes Projekt.
  *
  * Beenden: „Daemon beenden“ sendet POST /api/shutdown. Nach der Antwort oder der
  * WebSocket-Nachricht {"type":"shutdown"} gilt der Daemon als beendet: kein
@@ -24,19 +35,23 @@
   const BACKOFF_MAX = 10000;
   const HISTORY_MAX = 50; // Verlauf der Sendezeile
   const SHUTDOWN_WAIT_MS = 2000; // nach POST /api/shutdown höchstens so lange auf den Live-Strom warten
+  const PROJECTS_POLL_MS = 3000; // Projektliste (Zustandspunkte) so oft neu laden
+  const DEFAULT_BAUD = 115200;
 
   const LEVELS = ['debug', 'info', 'warn', 'error', 'raw'];
   const SOURCES = ['device', 'host', 'system'];
   const STATE_LABEL = { connected: 'verbunden', connecting: 'verbinde …', released: 'freigegeben' };
+  const STATE_SYMBOL = { connected: '●', connecting: '◐', released: '○' }; // Zustand auch ohne Farbe lesbar
   const REASON_LABEL = {
     connect: 'Port geöffnet',
     rom_reset: 'ROM-Reset',
     millis_jump: 'Board-Zeit zurückgesprungen',
     boot_marker: 'Boot-Marker',
+    clear: 'Verlauf gelöscht',
   };
   const EOL = { crlf: '\r\n', lf: '\n', none: '' };
   const SHUTDOWN_CONFIRM =
-    'Daemon beenden? Der COM-Port wird freigegeben, die Web-UI ist danach nicht mehr erreichbar. Neustart mit ./run.sh';
+    'Daemon beenden? Alle COM-Ports werden freigegeben, die Web-UI ist danach nicht mehr erreichbar. Neustart mit ./run.sh';
 
   const $ = (id) => document.getElementById(id);
 
@@ -80,7 +95,14 @@
   // ---------------------------------------------------------------- Zustand
 
   const S = {
-    status: null,
+    projects: [], // letzte bekannte Projektliste (Project-Objekte, nach created sortiert)
+    projectId: null, // gewähltes Projekt (id)
+    projectName: null,
+    noProject: false, // Leerzustand: es gibt kein Projekt
+    gen: 0, // wird bei jedem Projektwechsel erhöht; ältere Antworten werden verworfen
+    listEpoch: 0, // wird bei eigenen Änderungen der Liste erhöht; ältere Abfragen werden verworfen
+    projectSig: null, // Signatur der gerenderten Projektauswahl
+    status: null, // Project-Objekt des gewählten Projekts
     leaseDeadline: null, // performance.now()-Zeitpunkt, an dem die Freigabe endet
     live: [], // Zeilen des Live-Modus (älteste zuerst, höchstens LIVE_MAX)
     shown: [], // Zeilen der aktuellen Ansicht (live oder Archiv)
@@ -105,6 +127,7 @@
     stopping: false, // POST /api/shutdown beantwortet, Live-Strom läuft noch aus
     stoppingTimer: null,
     configDirty: false,
+    dialogMode: 'create', // Projekt-Dialog: 'create' oder 'edit'
     history: [],
     historyPos: -1,
   };
@@ -118,6 +141,11 @@
     lastError: $('last-error'),
     conn: $('daemon-conn'),
     version: $('version'),
+    projectSel: $('project-select'),
+    projectDot: $('project-dot'),
+    btnProjectAdd: $('btn-project-add'),
+    btnProjectEdit: $('btn-project-edit'),
+    btnProjectDelete: $('btn-project-delete'),
     portSel: $('port-select'),
     portsRefresh: $('ports-refresh'),
     baud: $('baud-input'),
@@ -126,9 +154,12 @@
     btnRelease: $('btn-release'),
     btnAcquire: $('btn-acquire'),
     btnReset: $('btn-reset'),
+    btnClear: $('btn-clear'),
     btnShutdown: $('btn-shutdown'),
     daemonDown: $('daemon-down'),
     btnReconnect: $('btn-reconnect'),
+    noProject: $('no-project'),
+    btnCreateFirst: $('btn-create-first'),
     search: $('search'),
     searchError: $('search-error'),
     sessionSel: $('session-select'),
@@ -144,6 +175,16 @@
     btnSend: $('btn-send'),
     btnMark: $('btn-mark'),
     toasts: $('toasts'),
+    dialog: $('project-dialog'),
+    pdForm: $('project-form'),
+    pdTitle: $('pd-title'),
+    pdName: $('pd-name'),
+    pdPort: $('pd-port'),
+    pdPortList: $('pd-port-list'),
+    pdBaud: $('pd-baud'),
+    pdError: $('pd-error'),
+    pdCancel: $('pd-cancel'),
+    pdSubmit: $('pd-submit'),
   };
 
   // ---------------------------------------------------------------- Hinweise (Toasts)
@@ -192,13 +233,27 @@
     return data;
   }
 
+  /** Pfad eines projektbezogenen Endpunkts mit ?project=<id> des gewählten Projekts. */
+  function pq(path, pid = S.projectId) {
+    return `${path}${path.includes('?') ? '&' : '?'}project=${encodeURIComponent(pid)}`;
+  }
+
+  /** Pfad eines Endpunkts der Projektverwaltung (/api/projects/<id>…). */
+  function projectPath(pid, suffix = '') {
+    return `/api/projects/${encodeURIComponent(pid)}${suffix}`;
+  }
+
+  function failureText(e) {
+    const code = e && e.code && e.code !== 'network' && e.code !== 'http' ? ` (${e.code})` : '';
+    return `${e && e.message ? e.message : String(e)}${code}`;
+  }
+
   /** Aktion ausführen; Fehler erscheinen als Toast. Liefert das Ergebnis oder undefined. */
   async function run(fn) {
     try {
       return await fn();
     } catch (e) {
-      const code = e && e.code && e.code !== 'network' && e.code !== 'http' ? ` (${e.code})` : '';
-      toast(`${e && e.message ? e.message : String(e)}${code}`);
+      toast(failureText(e));
       return undefined;
     }
   }
@@ -452,10 +507,14 @@
     }
   }
 
-  function resetLive(lines) {
+  function dropPending() {
     if (S.flushTimer !== null) clearTimeout(S.flushTimer);
     S.flushTimer = null;
     S.pending = [];
+  }
+
+  function resetLive(lines) {
+    dropPending();
     S.live = lines.slice(-LIVE_MAX);
     if (S.view === 'live') {
       renderView(S.live);
@@ -464,6 +523,25 @@
       updateNewLines();
       scrollToEnd();
     }
+  }
+
+  /** WS-Nachricht „cleared“: Verlauf des Projekts wurde gelöscht (auch aus anderem Browser). */
+  function onCleared() {
+    dropPending(); // ausstehende Zeilen gehören noch zum gelöschten Verlauf
+    S.live = [];
+    S.sessions = new Map();
+    // Der Cursor (lastSeenId) bleibt: Zeilen-ids sind global und steigen weiter, die
+    // Zeilen der neuen Sitzung kommen danach über den Strom.
+    if (S.view !== 'live') {
+      S.view = 'live';
+      dom.banner.hidden = true;
+    }
+    dom.sessionSel.replaceChildren(option('', 'live (laufend)'));
+    dom.sessionSel.value = '';
+    renderView(S.live);
+    jumpToEnd();
+    showEmptyHint('Verlauf gelöscht – neue Zeilen erscheinen hier.');
+    refreshSessions();
   }
 
   // ---------------------------------------------------------------- Auto-Scroll
@@ -516,7 +594,10 @@
   // ---------------------------------------------------------------- Ansichten
 
   async function showSession(nr) {
-    const data = await run(() => api('GET', `/api/lines?session=${encodeURIComponent(nr)}&last=${SESSION_MAX}`));
+    const pid = S.projectId;
+    if (!pid) return;
+    const data = await run(() => api('GET', pq(`/api/lines?session=${encodeURIComponent(nr)}&last=${SESSION_MAX}`)));
+    if (pid !== S.projectId) return; // inzwischen anderes Projekt
     if (!data) {
       dom.sessionSel.value = S.view === 'live' ? '' : String(S.view);
       return;
@@ -547,12 +628,358 @@
     jumpToEnd();
   }
 
+  // ---------------------------------------------------------------- Projekte
+
+  function findProject(ref) {
+    if (ref === null || ref === undefined || ref === '') return null;
+    const key = String(ref).toLowerCase();
+    return S.projects.find((p) => p.id === ref) || S.projects.find((p) => p.name.toLowerCase() === key) || null;
+  }
+
+  function currentProject() {
+    return S.projects.find((p) => p.id === S.projectId) || (S.status && S.status.id === S.projectId ? S.status : null);
+  }
+
+  /** Projektangabe aus dem URL-Hash (#project=<name>), sonst null. */
+  function hashProject() {
+    const h = location.hash.replace(/^#/, '');
+    if (!h) return null;
+    try {
+      return new URLSearchParams(h).get('project');
+    } catch {
+      return null;
+    }
+  }
+
+  function setHash(name) {
+    const want = name ? `#project=${encodeURIComponent(name)}` : '';
+    if (location.hash === want) return;
+    try {
+      history.replaceState(null, '', want || `${location.pathname}${location.search}`);
+    } catch {
+      if (want) location.hash = want;
+    }
+  }
+
+  /** Welches Projekt zeigen? Gewähltes, sonst Hash, sonst localStorage, sonst das erste. */
+  function pickProject() {
+    return (
+      S.projects.find((p) => p.id === S.projectId) ||
+      findProject(hashProject()) ||
+      findProject(prefs.project) ||
+      findProject(prefs.projectName) ||
+      S.projects[0] ||
+      null
+    );
+  }
+
+  /** Neue Projektliste übernehmen (Dropdown, Name des gewählten Projekts). */
+  function applyProjectList(list) {
+    S.projects = Array.isArray(list) ? list : [];
+    const cur = S.projects.find((p) => p.id === S.projectId);
+    if (cur && cur.name !== S.projectName) {
+      S.projectName = cur.name; // umbenannt (auch aus anderem Browser oder per CLI)
+      setHash(cur.name);
+      prefs.projectName = cur.name;
+      savePrefs();
+    }
+    renderProjectSelect();
+  }
+
+  function updateProjectEntry(p) {
+    const i = S.projects.findIndex((x) => x.id === p.id);
+    if (i >= 0) S.projects[i] = p;
+    else S.projects.push(p);
+    applyProjectList(S.projects);
+  }
+
+  function renderProjectSelect() {
+    const sig = JSON.stringify([S.projectId, S.projects.map((p) => [p.id, p.name, p.state, p.port])]);
+    if (sig !== S.projectSig) {
+      // nur bei Änderungen neu aufbauen – sonst schließt sich eine offene Auswahl
+      S.projectSig = sig;
+      const opts = [];
+      if (S.projects.length === 0) opts.push(option('', '– kein Projekt –'));
+      else if (!S.projectId) opts.push(option('', '– Projekt wählen –'));
+      for (const p of S.projects) {
+        const o = option(p.id, `${STATE_SYMBOL[p.state] || '○'} ${p.name}`);
+        o.className = `state-${p.state}`;
+        o.title = `${STATE_LABEL[p.state] || p.state} · ${p.port ? `${p.port} @ ${p.baud} Baud` : 'kein Port'}`;
+        opts.push(o);
+      }
+      dom.projectSel.replaceChildren(...opts);
+      dom.projectSel.value = S.projectId || '';
+    }
+    const cur = S.projects.find((p) => p.id === S.projectId);
+    dom.projectDot.className = `dot state-${cur ? cur.state : 'unknown'}`;
+    dom.projectDot.title = cur ? `${cur.name}: ${STATE_LABEL[cur.state] || cur.state}` : 'kein Projekt gewählt';
+    dom.projectSel.title = cur ? `${cur.name} · ${STATE_LABEL[cur.state] || cur.state}` : '';
+  }
+
+  /** Alles Projektbezogene verwerfen: Socket, Cursor, Zeilen, Sitzungen, Ansicht. */
+  function resetProjectView() {
+    S.gen += 1;
+    if (S.reconnectTimer !== null) {
+      clearTimeout(S.reconnectTimer);
+      S.reconnectTimer = null;
+    }
+    const ws = S.ws;
+    S.ws = null; // onclose/onmessage dieses Sockets werden ignoriert, kein Neuverbinden
+    if (ws) ws.close();
+    S.backoff = BACKOFF_MIN;
+    dropPending();
+    S.loaded = false;
+    S.lastSeenId = null;
+    S.status = null;
+    S.leaseDeadline = null;
+    tickLease();
+    S.configDirty = false;
+    S.sessions = new Map();
+    S.view = 'live';
+    dom.banner.hidden = true;
+    dom.sessionSel.replaceChildren(option('', 'live (laufend)'));
+    dom.sessionSel.value = '';
+    S.live = [];
+    renderView(S.live);
+    S.autoScroll = true;
+    S.newCount = 0;
+    updateNewLines();
+  }
+
+  /** Projekt als gewählt merken (Hash, localStorage, Dropdown) – ohne neu zu laden. */
+  function setSelected(p) {
+    S.projectId = p.id;
+    S.projectName = p.name;
+    S.noProject = false;
+    dom.noProject.hidden = true;
+    prefs.project = p.id;
+    prefs.projectName = p.name;
+    savePrefs();
+    setHash(p.name);
+    renderProjectSelect();
+  }
+
+  /** Auf ein Projekt wechseln: Ansicht, Sitzungen, Cursor und WebSocket neu aufbauen. */
+  function selectProject(id, force = false) {
+    const p = S.projects.find((x) => x.id === id);
+    if (!p || S.stopped) return;
+    if (!force && id === S.projectId && !S.noProject) return;
+    resetProjectView();
+    setSelected(p);
+    setStatus(p); // Schnappschuss aus der Liste, bis der Strom den aktuellen Stand liefert
+    connect();
+  }
+
+  /** Leerzustand: Es gibt kein Projekt. */
+  function enterNoProject() {
+    resetProjectView();
+    S.noProject = true;
+    S.projectId = null;
+    S.projectName = null;
+    setHash(null);
+    renderProjectSelect();
+    dom.noProject.hidden = false;
+    dom.badge.className = 'badge state-unknown';
+    dom.badge.textContent = 'kein Projekt';
+    dom.badge.title = 'Es gibt noch kein Projekt';
+    dom.portInfo.textContent = '';
+    dom.sessionInfo.textContent = '';
+    dom.lastError.hidden = true;
+    dom.lastError.textContent = '';
+    showEmptyHint('Es gibt noch kein Projekt – „Projekt anlegen“ legt eines an.');
+    setConn('open');
+    applyControls();
+  }
+
+  /** Das gewählte Projekt gibt es nicht mehr: auf ein anderes wechseln bzw. Leerzustand. */
+  function projectGone(pid, name, own = false) {
+    if (pid !== S.projectId) return;
+    if (!own) toast(`Projekt ${name || ''} wurde gelöscht.`, 'info');
+    S.listEpoch += 1;
+    S.projects = S.projects.filter((p) => p.id !== pid);
+    S.projectId = null;
+    const next = S.projects[0];
+    if (next) selectProject(next.id, true);
+    else enterNoProject();
+    refreshProjects();
+  }
+
+  /** Projektliste neu laden (alle 3 s): Zustandspunkte, Umbenennen, Löschen, neue Projekte. */
+  async function refreshProjects() {
+    if (S.stopped || S.stopping) return;
+    const epoch = S.listEpoch;
+    let data;
+    try {
+      data = await api('GET', '/api/projects');
+    } catch {
+      // ohne Live-Strom (Leerzustand) zeigt nur diese Abfrage, ob der Daemon da ist
+      if (S.noProject && !S.stopped) setConn('unreachable');
+      return;
+    }
+    if (epoch !== S.listEpoch || S.stopped) return; // inzwischen selbst geändert
+    applyProjectList(data.projects);
+    if (S.noProject) {
+      setConn('open');
+      if (S.projects.length > 0) {
+        const p = pickProject();
+        if (p) selectProject(p.id, true);
+      }
+    } else if (S.projectId && !S.projects.some((p) => p.id === S.projectId)) {
+      projectGone(S.projectId, S.projectName);
+    }
+  }
+
+  // ---------------------------------------------------------------- Projekt-Dialog (anlegen/ändern)
+
+  function setDialogError(text) {
+    dom.pdError.hidden = !text;
+    dom.pdError.textContent = text || '';
+  }
+
+  async function loadDialogPorts() {
+    let data;
+    try {
+      data = await api('GET', '/api/ports');
+    } catch {
+      return; // freie Eingabe geht trotzdem
+    }
+    const opts = [];
+    for (const p of data.ports) {
+      let label = p.description && p.description !== 'n/a' && p.description !== p.port ? p.description : '';
+      if (p.used_by) label += `${label ? ' ' : ''}(offen: ${p.used_by})`;
+      opts.push(option(p.port, label || p.port));
+    }
+    dom.pdPortList.replaceChildren(...opts);
+  }
+
+  function openProjectDialog(mode) {
+    if (S.stopped) return;
+    const cur = mode === 'edit' ? currentProject() : null;
+    if (mode === 'edit' && !cur) return;
+    S.dialogMode = mode;
+    dom.pdTitle.textContent = cur ? `Projekt ${cur.name} ändern` : 'Projekt anlegen';
+    dom.pdSubmit.textContent = cur ? 'Speichern' : 'Anlegen';
+    dom.pdName.value = cur ? cur.name : '';
+    dom.pdPort.value = cur && cur.port ? cur.port : '';
+    dom.pdPort.placeholder = cur ? 'leer = unverändert' : 'z. B. COM3 – leer = später setzen';
+    dom.pdBaud.value = String(cur ? cur.baud : DEFAULT_BAUD);
+    dom.pdSubmit.disabled = false;
+    setDialogError('');
+    loadDialogPorts();
+    if (!dom.dialog.open) dom.dialog.showModal();
+    dom.pdName.focus();
+    dom.pdName.select();
+  }
+
+  async function submitProjectDialog(ev) {
+    ev.preventDefault();
+    const create = S.dialogMode !== 'edit';
+    const name = dom.pdName.value.trim();
+    const port = dom.pdPort.value.trim();
+    const baudText = dom.pdBaud.value.trim();
+    let baud = null;
+    if (!name) {
+      setDialogError('Bitte einen Namen eingeben.');
+      return;
+    }
+    if (baudText) {
+      baud = Number(baudText);
+      if (!Number.isInteger(baud) || baud <= 0) {
+        setDialogError('Die Baudrate muss eine positive Ganzzahl sein.');
+        return;
+      }
+    }
+    let request;
+    if (create) {
+      const body = { name };
+      if (port) body.port = port;
+      if (baud !== null) body.baud = baud;
+      request = () => api('POST', '/api/projects', body);
+    } else {
+      const cur = currentProject();
+      if (!cur) {
+        dom.dialog.close();
+        return;
+      }
+      const body = {};
+      if (name !== cur.name) body.name = name;
+      if (port && port !== cur.port) body.port = port;
+      if (baud !== null && baud !== cur.baud) body.baud = baud;
+      if (Object.keys(body).length === 0) {
+        dom.dialog.close(); // nichts geändert
+        return;
+      }
+      request = () => api('PATCH', projectPath(cur.id), body);
+    }
+    dom.pdSubmit.disabled = true;
+    let p;
+    try {
+      p = await request();
+    } catch (e) {
+      const msg = failureText(e); // z. B. name_taken, port_in_use
+      setDialogError(msg);
+      toast(msg);
+      dom.pdSubmit.disabled = false;
+      return;
+    }
+    dom.pdSubmit.disabled = false;
+    dom.dialog.close();
+    S.listEpoch += 1; // laufende Listen-Abfragen kennen die Änderung noch nicht
+    if (create) {
+      toast(`Projekt ${p.name} angelegt`, 'ok');
+      updateProjectEntry(p);
+      selectProject(p.id, true);
+    } else {
+      toast(`Projekt ${p.name} gespeichert`, 'ok');
+      if (p.id === S.projectId) {
+        S.configDirty = false;
+        setStatus(p);
+        loadPorts();
+      } else {
+        updateProjectEntry(p);
+      }
+    }
+    refreshProjects();
+  }
+
+  async function deleteProject() {
+    const pid = S.projectId;
+    const name = S.projectName;
+    if (!pid) return;
+    if (!window.confirm(`Projekt ${name} samt allen Zeilen und Sitzungen endgültig löschen?`)) return;
+    dom.btnProjectDelete.disabled = true;
+    const r = await run(() => api('DELETE', projectPath(pid)));
+    applyControls();
+    if (!r) return;
+    toast(`Projekt ${name} gelöscht`, 'ok');
+    projectGone(pid, name, true);
+  }
+
+  async function clearProject() {
+    const pid = S.projectId;
+    const name = S.projectName;
+    if (!pid) return;
+    if (!window.confirm(`Alle Zeilen und Sitzungen von ${name} löschen?`)) return;
+    dom.btnClear.disabled = true;
+    const r = await run(() => api('POST', projectPath(pid, '/clear')));
+    applyControls();
+    if (!r) return;
+    toast(`Verlauf von ${name} gelöscht (${r.cleared.lines} Zeilen, ${r.cleared.sessions} Sitzungen)`, 'ok');
+    if (pid !== S.projectId) return;
+    setStatus(r.project);
+    // Die Ansicht leert die WS-Nachricht „cleared“ (danach kommen die Zeilen der neuen
+    // Sitzung). Ohne offenen Live-Strom käme sie nicht an: dann neu laden.
+    if (!S.ws || S.ws.readyState !== WebSocket.OPEN) selectProject(pid, true);
+  }
+
   // ---------------------------------------------------------------- Status
 
+  /** Status (Project-Objekt) des gewählten Projekts anzeigen; andere Projekte ignorieren. */
   function setStatus(st) {
-    if (!st) return;
+    if (!st || st.id !== S.projectId) return;
     const prev = S.status;
     S.status = st;
+    updateProjectEntry(st);
 
     dom.badge.className = `badge state-${st.state}`;
     dom.badge.textContent = STATE_LABEL[st.state] || st.state;
@@ -562,7 +989,6 @@
     dom.lastError.hidden = !st.last_error;
     dom.lastError.textContent = st.last_error ? `Fehler: ${st.last_error}` : '';
     dom.lastError.title = st.last_error || '';
-    dom.version.textContent = st.version ? `v${st.version}` : '';
 
     if (st.state === 'released' && st.lease_remaining_s !== null && st.lease_remaining_s !== undefined) {
       S.leaseDeadline = performance.now() + st.lease_remaining_s * 1000;
@@ -578,10 +1004,11 @@
     if (prev && prev.session !== st.session) refreshSessions();
   }
 
-  /** Knöpfe/Eingaben, die die API brauchen: gesperrt bei beendetem Daemon, sonst je Zustand. */
+  /** Knöpfe/Eingaben, die die API brauchen: gesperrt bei beendetem Daemon bzw. ohne Projekt. */
   function applyControls() {
     const st = S.status;
-    const off = S.stopped;
+    const stopped = S.stopped;
+    const off = stopped || !S.projectId;
     for (const c of [
       dom.portSel,
       dom.portsRefresh,
@@ -592,10 +1019,16 @@
       dom.sendInput,
       dom.btnSend,
       dom.btnMark,
-      dom.btnShutdown,
+      dom.btnClear,
+      dom.btnProjectEdit,
+      dom.btnProjectDelete,
     ]) {
       c.disabled = off;
     }
+    dom.projectSel.disabled = stopped || S.projects.length === 0;
+    dom.btnProjectAdd.disabled = stopped;
+    dom.btnCreateFirst.disabled = stopped;
+    dom.btnShutdown.disabled = stopped;
     dom.btnRelease.disabled = off || !(st && st.port);
     dom.btnAcquire.disabled = off || !st || st.state !== 'released';
     dom.btnReset.disabled = off || !st || st.state !== 'connected';
@@ -612,11 +1045,12 @@
   }
 
   function setConn(state, retryMs) {
-    dom.conn.className = `conn conn-${state}`;
+    dom.conn.className = `conn conn-${state === 'unreachable' ? 'down' : state}`;
     S.reconnectAt = state === 'down' ? performance.now() + retryMs : null;
     if (state === 'open') dom.conn.textContent = 'Daemon: verbunden';
     else if (state === 'connecting') dom.conn.textContent = 'Daemon: verbinde …';
     else if (state === 'stopped') dom.conn.textContent = 'Daemon: beendet';
+    else if (state === 'unreachable') dom.conn.textContent = 'Daemon nicht erreichbar';
     else tickConn();
     dom.top.classList.toggle('stale', state !== 'open');
   }
@@ -652,7 +1086,8 @@
     for (const p of data.ports) {
       let label = p.port;
       if (p.description && p.description !== 'n/a' && p.description !== p.port) label += ` – ${p.description}`;
-      if (p.in_use) label += ' (offen)';
+      if (p.used_by) label += ` (offen: ${p.used_by})`;
+      else if (p.in_use) label += ' (offen)';
       const o = option(p.port, label);
       o.title = p.hwid || '';
       dom.portSel.append(o);
@@ -661,7 +1096,10 @@
     dom.portSel.value = keep;
   }
 
+  /** „Übernehmen“: Port und Baudrate des gewählten Projekts setzen (PATCH /api/projects/<id>). */
   async function applyConfig() {
+    const pid = S.projectId;
+    if (!pid) return;
     const body = {};
     if (dom.portSel.value) body.port = dom.portSel.value;
     const baudText = dom.baud.value.trim();
@@ -678,9 +1116,9 @@
       return;
     }
     dom.configApply.disabled = true;
-    const st = await run(() => api('PUT', '/api/config', body));
-    dom.configApply.disabled = S.stopped;
-    if (st) {
+    const st = await run(() => api('PATCH', projectPath(pid), body));
+    applyControls();
+    if (st && st.id === S.projectId) {
       S.configDirty = false;
       setStatus(st);
       toast(`Konfiguration gesetzt: ${st.port} @ ${st.baud} Baud`, 'ok');
@@ -691,6 +1129,7 @@
   // ---------------------------------------------------------------- Port-Aktionen
 
   async function release() {
+    if (!S.projectId) return;
     const timeout = Number(dom.releaseTimeout.value);
     if (!Number.isFinite(timeout) || timeout < 1 || timeout > 3600) {
       toast('Der Timeout muss zwischen 1 und 3600 Sekunden liegen.');
@@ -698,7 +1137,7 @@
     }
     prefs.releaseTimeout = timeout;
     savePrefs();
-    const r = await run(() => api('POST', '/api/port/release', { timeout_s: timeout }));
+    const r = await run(() => api('POST', pq('/api/port/release'), { timeout_s: timeout }));
     if (!r) return;
     setStatus(r.status);
     if (r.released) toast(`Port freigegeben für ${timeout} s`, 'ok');
@@ -706,13 +1145,15 @@
   }
 
   async function acquire() {
-    const st = await run(() => api('POST', '/api/port/acquire'));
+    if (!S.projectId) return;
+    const st = await run(() => api('POST', pq('/api/port/acquire')));
     if (st) setStatus(st);
   }
 
   async function reset() {
-    if (!window.confirm('Board wirklich zurücksetzen (RTS-Impuls)?')) return;
-    const st = await run(() => api('POST', '/api/reset'));
+    if (!S.projectId) return;
+    if (!window.confirm(`Board von ${S.projectName} wirklich zurücksetzen (RTS-Impuls)?`)) return;
+    const st = await run(() => api('POST', pq('/api/reset')));
     if (st) {
       setStatus(st);
       toast('Reset ausgelöst', 'ok');
@@ -730,8 +1171,9 @@
       return;
     }
     // Ab jetzt kein Neuverbinden mehr. Der Live-Strom liefert noch die Zeile
-    // „Daemon wird beendet …“ und dann {"type":"shutdown"}; kommt das nicht, gilt
-    // der Daemon nach SHUTDOWN_WAIT_MS trotzdem als beendet.
+    // „Daemon wird beendet …“ und dann {"type":"shutdown"}; kommt das nicht (oder
+    // gibt es gar keinen Strom, z. B. ohne Projekt), gilt der Daemon nach
+    // SHUTDOWN_WAIT_MS trotzdem als beendet.
     S.stopping = true;
     dom.conn.textContent = 'Daemon: wird beendet …';
     S.stoppingTimer = setTimeout(enterStopped, SHUTDOWN_WAIT_MS);
@@ -755,6 +1197,7 @@
       clearTimeout(S.flushTimer);
       flush(); // letzte Zeilen (z. B. „Daemon wird beendet …“) noch anzeigen
     }
+    if (dom.dialog.open) dom.dialog.close();
     S.leaseDeadline = null;
     tickLease();
     dom.badge.className = 'badge state-unknown';
@@ -782,21 +1225,39 @@
     S.stopped = false;
     S.backoff = BACKOFF_MIN;
     dom.daemonDown.hidden = true;
-    setStatus(st);
-    refreshSessions();
-    loadPorts();
-    connect();
+    showVersion(st.version);
+    applyProjectList(st.projects);
+    const p = pickProject();
+    if (!p) {
+      enterNoProject();
+    } else if (p.id === S.projectId && S.loaded) {
+      // dasselbe Projekt: Ansicht behalten, mit after=<letzte id> weiterlesen
+      setStatus(p);
+      refreshSessions();
+      loadPorts();
+      connect();
+    } else {
+      selectProject(p.id, true); // Projekt gibt es nicht mehr (z. B. andere History)
+    }
   }
 
   // ---------------------------------------------------------------- Sitzungen
 
   async function refreshSessions() {
+    const pid = S.projectId;
+    if (!pid) return;
     let data;
     try {
-      data = await api('GET', `/api/sessions?last=${SESSION_LIST}`);
+      data = await api('GET', pq(`/api/sessions?last=${SESSION_LIST}`, pid));
     } catch {
       return;
     }
+    if (pid !== S.projectId) return; // inzwischen anderes Projekt
+    applySessions(data);
+  }
+
+  /** Sitzungsliste (Antwort von /api/sessions) übernehmen: Trenner-Infos und Auswahl. */
+  function applySessions(data) {
     S.sessions = new Map(data.sessions.map((s) => [s.session, s]));
     const keep = dom.sessionSel.value;
     dom.sessionSel.replaceChildren(option('', 'live (laufend)'));
@@ -821,11 +1282,12 @@
   }
 
   async function send() {
+    if (!S.projectId) return;
     const text = dom.sendInput.value;
     const eol = EOL[dom.eol.value] ?? '\r\n';
     dom.btnSend.disabled = true;
-    const r = await run(() => api('POST', '/api/send', { text, eol }));
-    dom.btnSend.disabled = S.stopped;
+    const r = await run(() => api('POST', pq('/api/send'), { text, eol }));
+    applyControls();
     if (r) {
       pushHistory(text);
       dom.sendInput.value = '';
@@ -834,9 +1296,10 @@
   }
 
   async function mark() {
+    if (!S.projectId) return;
     const typed = dom.sendInput.value.trim();
     const text = typed || `Marker ${new Date().toLocaleTimeString('de-DE')}`;
-    const r = await run(() => api('POST', '/api/mark', { text }));
+    const r = await run(() => api('POST', pq('/api/mark'), { text }));
     if (r && typed) {
       pushHistory(typed);
       dom.sendInput.value = '';
@@ -868,22 +1331,43 @@
 
   // ---------------------------------------------------------------- Verbindung zum Daemon
 
-  async function initialLoad() {
+  function showVersion(version) {
+    dom.version.textContent = version ? `v${version}` : '';
+  }
+
+  /**
+   * Projekte, Sitzungen und letzte Zeilen des gewählten Projekts laden. Liefert true,
+   * wenn danach der WebSocket verbinden soll (false: veraltet oder kein Projekt).
+   */
+  async function initialLoad(gen) {
     const st = await api('GET', '/api/status');
-    await refreshSessions();
-    const data = await api('GET', `/api/lines?last=${INITIAL_LINES}`);
-    setStatus(st);
-    // last_id ist die höchste id der History; alle Zeilen bis dahin sind in data.lines
-    // (bzw. bewusst weggelassen) – der WebSocket setzt genau dahinter fort.
+    if (gen !== S.gen) return false;
+    showVersion(st.version);
+    applyProjectList(st.projects);
+    const p = pickProject();
+    if (!p) {
+      enterNoProject();
+      return false;
+    }
+    if (p.id !== S.projectId) setSelected(p);
+    const pid = p.id;
+    const sessions = await api('GET', pq(`/api/sessions?last=${SESSION_LIST}`, pid));
+    const data = await api('GET', pq(`/api/lines?last=${INITIAL_LINES}`, pid));
+    if (gen !== S.gen || pid !== S.projectId) return false;
+    applySessions(sessions);
+    setStatus(p);
+    // last_id ist die höchste id des Daemons; alle Zeilen des Projekts bis dahin sind in
+    // data.lines (bzw. bewusst weggelassen) – der WebSocket setzt genau dahinter fort.
     S.lastSeenId = data.last_id;
     resetLive(data.lines);
-    if (S.live.length === 0 && S.view === 'live') showEmptyHint('Noch keine Zeilen in der History.');
+    if (S.live.length === 0 && S.view === 'live') showEmptyHint('Noch keine Zeilen in diesem Projekt.');
     loadPorts();
+    return true;
   }
 
   function wsUrl() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${proto}//${location.host}/api/stream?after=${S.lastSeenId ?? 0}`;
+    return `${proto}//${location.host}${pq(`/api/stream?after=${S.lastSeenId ?? 0}`)}`;
   }
 
   function scheduleReconnect() {
@@ -895,23 +1379,30 @@
     const delay = S.backoff;
     S.backoff = Math.min(S.backoff * 2, BACKOFF_MAX);
     setConn('down', delay);
+    const gen = S.gen;
     S.reconnectTimer = setTimeout(() => {
       S.reconnectTimer = null;
-      connect();
+      if (gen === S.gen) connect(); // nie für ein inzwischen abgewähltes Projekt
     }, delay);
   }
 
   async function connect() {
+    if (S.stopped) return;
+    const gen = S.gen;
     setConn('connecting');
     if (!S.loaded) {
+      let ok;
       try {
-        await initialLoad();
-        S.loaded = true;
+        ok = await initialLoad(gen);
       } catch {
-        scheduleReconnect();
+        if (gen === S.gen) scheduleReconnect();
         return;
       }
+      if (!ok || gen !== S.gen) return;
+      S.loaded = true;
     }
+    if (!S.projectId || S.stopped) return;
+    const pid = S.projectId;
     let ws;
     try {
       ws = new WebSocket(wsUrl());
@@ -945,8 +1436,16 @@
         }
         first = false;
         setStatus(msg.status);
+      } else if (msg.type === 'cleared') {
+        onCleared();
+      } else if (msg.type === 'project_deleted') {
+        projectGone(pid, S.projectName);
       } else if (msg.type === 'error') {
         const err = msg.error || {};
+        if (err.code === 'not_found') {
+          projectGone(pid, S.projectName); // Projekt gibt es nicht (mehr)
+          return;
+        }
         toast(`Live-Strom: ${err.message || 'Fehler'}${err.code ? ` (${err.code})` : ''}`);
       } else if (msg.type === 'shutdown') {
         enterStopped();
@@ -961,14 +1460,7 @@
 
   function historyReset() {
     toast('Der Daemon hat eine andere History – die Ansicht wird neu geladen.', 'info');
-    const ws = S.ws;
-    S.ws = null;
-    if (ws) ws.close();
-    S.lastSeenId = null;
-    S.loaded = false;
-    if (S.view !== 'live') showLive();
-    resetLive([]);
-    connect();
+    if (S.projectId) selectProject(S.projectId, true);
   }
 
   // ---------------------------------------------------------------- Start
@@ -1018,6 +1510,28 @@
     });
     dom.newLines.addEventListener('click', jumpToEnd);
 
+    dom.projectSel.addEventListener('change', () => {
+      if (dom.projectSel.value) selectProject(dom.projectSel.value);
+    });
+    dom.btnProjectAdd.addEventListener('click', () => openProjectDialog('create'));
+    dom.btnCreateFirst.addEventListener('click', () => openProjectDialog('create'));
+    dom.btnProjectEdit.addEventListener('click', () => openProjectDialog('edit'));
+    dom.btnProjectDelete.addEventListener('click', deleteProject);
+    dom.pdForm.addEventListener('submit', submitProjectDialog);
+    dom.pdCancel.addEventListener('click', () => dom.dialog.close());
+    window.addEventListener('hashchange', () => {
+      if (S.stopped) return;
+      const ref = hashProject();
+      if (!ref) return;
+      const p = findProject(ref);
+      if (!p) {
+        toast(`Projekt ${ref} gibt es nicht.`);
+        setHash(S.projectName);
+        return;
+      }
+      if (p.id !== S.projectId) selectProject(p.id);
+    });
+
     dom.portSel.addEventListener('change', () => {
       S.configDirty = true;
     });
@@ -1029,6 +1543,7 @@
     dom.btnRelease.addEventListener('click', release);
     dom.btnAcquire.addEventListener('click', acquire);
     dom.btnReset.addEventListener('click', reset);
+    dom.btnClear.addEventListener('click', clearProject);
     dom.btnShutdown.addEventListener('click', shutdownDaemon);
     dom.btnReconnect.addEventListener('click', reconnectDaemon);
 
@@ -1044,12 +1559,15 @@
       tickLease();
       tickConn();
     }, 250);
+    setInterval(refreshProjects, PROJECTS_POLL_MS);
   }
 
   restorePrefs();
   readFilterInputs();
   compileSearch();
   bind();
+  renderProjectSelect();
+  applyControls();
   updateCount();
   connect();
 })();
