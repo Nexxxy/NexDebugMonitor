@@ -1,6 +1,6 @@
 [project]
 name = "dbgmon"
-version = "0.1.0"
+version = "0.2.0"
 description = "PC-Gegenseite zum Debuggen von Arduino/ESP32: serieller Monitor-Daemon mit History, REST-API, CLI und Web-UI"
 authors = [
     { name = "Nexxy", email = "Nex0r@gmx.de" }
