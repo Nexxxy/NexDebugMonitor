@@ -35,6 +35,10 @@ ein dünner Client der REST-API — jeder Befehl entspricht einem Endpunkt aus
   der API, bei `wait` die vollständige Antwort. Bei `serve` und `flash`
   gibt es kein `--json`.
 - Ergebnisse stehen auf stdout, Hinweise und Fehler auf stderr.
+- Alle Texte der CLI (Hilfe, Ausgaben, Hinweise, Fehlermeldungen) sind
+  englisch; Fehler beginnen mit `dbgmon: error:` (bei `serve` mit `Error:`).
+  Skripte stützen sich auf den Exit-Code (s. [[#Exit-Codes]]) und bei
+  `--json` auf `code`, nie auf den Wortlaut einer Meldung.
 
 ### Projekt-Datei
 
@@ -73,7 +77,7 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 ```
 #4711 14:02:11.482 WARN  [53120] MQTT reconnect failed, rc=-2
 #4712 14:02:12.001 INFO  <host> status
-#4713 14:02:12.050 INFO  <system> Zustand connected: COM3 mit 115200 Baud geöffnet
+#4713 14:02:12.050 INFO  <system> State connected: COM3 opened at 115200 baud
 ```
 
 - `#<id>`, Uhrzeit mit Millisekunden, Level in Großbuchstaben (auf 5 Zeichen
@@ -83,7 +87,10 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
   Umgebungsvariable `NO_COLOR` nicht gesetzt ist; in Pipes und Dateien steht
   nie ein Escape-Code.
 - Zustand, Ports, Projekte und Sitzungen erscheinen als Textzeilen; `session` und
-  `sessions` zeigen Zeitraum, Grund, Port, Zeilen-IDs und Zähler je Sitzung.
+  `sessions` zeigen Zeitraum, Grund, Port, Zeilen-IDs und Zähler je Sitzung,
+  bei einer Sitzung mit `end_reason` diesen in Klammern hinter dem Ende.
+  Zustände erscheinen unter ihrem API-Namen (`connected`, `connecting`,
+  `released`, `no_port`).
 
 ## Vertrag
 
@@ -95,10 +102,10 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 | `dbgmon status` | ohne Projekt `GET /api/status` (alle Projekte tabellarisch), mit Projekt `GET /api/projects/{p}` |
 | `dbgmon ports` | `GET /api/ports` |
 | `dbgmon projects` | `GET /api/projects` |
-| `dbgmon project add NAME [--id UUID] [--port COM3] [--baud B]` | `POST /api/projects` |
-| `dbgmon project set PROJEKT [--id UUID] [--name N] [--port COM5] [--baud B]` | `PATCH /api/projects/{p}` |
-| `dbgmon init [NAME] [--port COM3] [--baud B]` | Projekt-Datei suchen bzw. anlegen, dann `POST /api/projects` mit ihrer `id` (ggf. danach `PATCH /api/projects/{p}`) |
-| `dbgmon project rm PROJEKT [--yes]` | `DELETE /api/projects/{p}` |
+| `dbgmon project add NAME [--id UUID] [--port COM3] [--baud B] [--take-over]` | `POST /api/projects` |
+| `dbgmon project set PROJECT [--id UUID] [--name N] [--port COM5 \| --no-port] [--baud B] [--take-over]` | `PATCH /api/projects/{p}` |
+| `dbgmon init [NAME] [--port COM3] [--baud B] [--take-over]` | Projekt-Datei suchen bzw. anlegen, dann `POST /api/projects` mit ihrer `id` (ggf. danach `PATCH /api/projects/{p}`) |
+| `dbgmon project rm PROJECT [--yes]` | `DELETE /api/projects/{p}` |
 | `dbgmon clear [--yes]` | `POST /api/projects/{p}/clear` |
 | `dbgmon lines [--last N] [--after ID] [--before ID] [--since T] [--until T] [--session S] [--level L] [--source S] [--grep RE]` | `GET /api/lines` |
 | `dbgmon tail [-f] [-n N] [--level L] [--grep RE]` | `GET /api/lines`, mit `-f` danach `WS /api/stream` |
@@ -111,7 +118,7 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 | `dbgmon acquire` | `POST /api/port/acquire` |
 | `dbgmon reset` | `POST /api/reset` |
 | `dbgmon shutdown` | `POST /api/shutdown` mit Anlass `CLI` |
-| `dbgmon flash [--timeout S] [--port COMn] -- BEFEHL …` | Flash-Hook nach [[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]] um BEFEHL |
+| `dbgmon flash [--timeout S] [--port COMn] -- COMMAND …` | Flash-Hook nach [[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]] um COMMAND |
 
 `dbgmon serve` startet den Daemon im Vordergrund und lauscht auf
 `127.0.0.1:<http-port>`. Ohne `--port` und `--baud` übernimmt jedes Projekt
@@ -128,23 +135,41 @@ Projekte unverändert. Die History-Datenbank liegt unter `--db`, sonst unter
 `LOCALAPPDATA`: `~/.local/share/dbgmon/history.db`).
 
 `dbgmon status` ohne Projekt (weder `-p` noch `DBGMON_PROJECT` noch
-Projekt-Datei) zeigt alle Projekte als Tabelle und die Version des Daemons;
-mit Projekt zeigt es die Felder dieses Projekts (Name, UUID, Zustand, Port,
-Baudrate, Sitzung, letzte ID, Lease, letzter Fehler).
+Projekt-Datei) zeigt alle Projekte als Tabelle (Spalten `PROJECT`, `STATE`,
+`PORT`, `BAUD`, `SESSION`, `NOTE`) und die Version des Daemons; mit Projekt
+zeigt es die Felder dieses Projekts (`Project`, `State`, `Port`, `Session`,
+`Last ID`, `Lease`, `Last error`).
 
 `dbgmon project add` legt das Projekt an und startet seine Verbindung. Mit
 `--id` gibt es die Projekt-`id` vor; gibt es ein Projekt mit dieser `id`
-schon (Antwort 200), endet `add` mit Exit 0, gibt den Hinweis „Projekt gibt
-es schon“ auf stderr aus und zeigt das vorhandene, unveränderte Projekt.
+schon (Antwort 200), endet `add` mit Exit 0, gibt den Hinweis
+„project already exists (id …) — unchanged“ auf stderr aus und zeigt das
+vorhandene, unveränderte Projekt.
 `project set` ändert Name, Port, Baudrate oder `id` (die Projektangabe ist
 hier das Positionsargument, nicht `-p`); `--id` stellt das Projekt samt
 Zeilen und Sitzungen auf die neue `id` um (Umschlüsseln nach
-[[spec_rest_projekte]]). Ohne `--id`, `--name`, `--port`
-und `--baud` endet `project set` mit Exit 4 („nichts zu ändern“). `--id`
+[[spec_rest_projekte]]). `--no-port` entfernt den Port (`"port": null`,
+[[spec_rest_projekte#Port entfernen]]); zusammen mit `--port` ist es ein
+Parameterfehler (Exit 4). Ohne `--id`, `--name`, `--port`, `--no-port`
+und `--baud` endet `project set` mit Exit 4 („nothing to change“). `--id`
 wird lokal geprüft (kanonische UUID); ein ungültiger Wert ist ein
 Parameterfehler (Exit 4). Lehnt der Daemon eine neue `id` bei `add` mit
 409 `name_taken` ab, nennt die Meldung
 `dbgmon project set NAME --id UUID` als Abhilfe.
+
+**Port eines anderen Projekts** (`project add`, `project set`, `init`):
+Hat ein anderes Projekt den Port konfiguriert (409 `port_in_use`), endet der
+Befehl mit Exit 4; die Meldung nennt das haltende Projekt und den fertigen
+Befehl mit `--take-over`. Mit `--take-over` schickt die CLI
+`"take_over": true` mit und übernimmt den Port
+([[spec_rest_projekte#Port-Übernahme (take_over)]]); hat sie ihn
+übernommen, steht auf stderr ein Hinweis (etwa „Port COM3 taken over from
+project PV-EINK“), und die `--json`-Ausgabe enthält `taken_from` (im
+Projekt-Objekt, wie in der API-Antwort). Hat das haltende Projekt den Port
+gerade freigegeben (409 `port_released`, z. B. während eines Flash-Vorgangs),
+endet der Befehl mit Exit 4 und einer Meldung, die das Projekt nennt.
+`--take-over` ohne `--port` wirkt nicht. Die CLI schickt `port` nur mit, wenn
+`--port` angegeben ist, und `"port": null` nur bei `--no-port`.
 
 `dbgmon init` richtet ein Firmware-Projekt ein; es läuft im Verzeichnis des
 Firmware-Projekts (`-p` und `DBGMON_PROJECT` gelten hier nicht):
@@ -159,12 +184,16 @@ Firmware-Projekts (`-p` und `DBGMON_PROJECT` gelten hier nicht):
      des aktuellen Verzeichnisses). Ist der Name kein gültiger Projektname
      (Regeln in [[spec_rest#Datenobjekte]]), endet `init` mit Exit 4, ohne
      die Datei zu schreiben.
-2. `POST /api/projects` mit `id`, `name` und, falls angegeben, `port`/`baud`.
-   Gab es das Projekt schon (200) und sind `--port` oder `--baud` angegeben,
-   folgt `PATCH /api/projects/{p}` mit genau diesen Werten.
-3. Ausgabe auf stdout: der Pfad der Datei mit dem Zusatz „neu angelegt“ bzw.
-   „vorhanden“, ob das Projekt im Daemon neu angelegt wurde oder es schon
-   gab, und die Felder des Projekts wie bei `status`. Mit `--json` eine
+2. `POST /api/projects` mit `id`, `name` und, falls angegeben, `port`/`baud`
+   (mit `--take-over` zusätzlich `"take_over": true`). Gab es das Projekt
+   schon (200) und sind `--port` oder `--baud` angegeben, folgt
+   `PATCH /api/projects/{p}` mit genau diesen Werten (und `take_over`) —
+   die Port-Übernahme klappt so auch für ein Projekt, das der Daemon schon
+   kennt.
+3. Ausgabe auf stdout: der Pfad der Datei mit dem Zusatz `created` bzw.
+   `found` (Zeile `Project file:`), ob das Projekt im Daemon neu angelegt
+   wurde oder es schon gab (Zeile `Daemon:` mit `project created` bzw.
+   `project already existed`), und die Felder des Projekts wie bei `status`. Mit `--json` eine
    Zeile `{"file": "<pfad>", "file_created": true|false, "project_created": true|false, "project": { /* Project */ }}`.
    Heißt das Projekt im Daemon anders als in der Datei, folgt ein Hinweis
    auf stderr.
@@ -178,7 +207,7 @@ endet `init` mit Exit 4; die Meldung nennt
 History auf die `id` der Datei umstellt.
 
 `project rm` und `clear` fragen vor dem Löschen nach: Die Frage steht auf
-stderr, die Vorgabe ist „nein“, als Ja gelten `j`, `ja`, `y` und `yes`
+stderr (`[y/N]`), die Vorgabe ist „nein“, als Ja gelten nur `y` und `yes`
 (ohne Beachtung der Schreibweise). `--yes` überspringt die Rückfrage. Ohne
 Bestätigung passiert nichts (Exit 4); läuft der Befehl ohne Terminal und
 ohne `--yes`, gibt er einen Hinweis auf `--yes` aus und endet mit Exit 4.
@@ -187,11 +216,13 @@ ohne `--yes`, gibt er einen Hinweis auf `--yes` aus und endet mit Exit 4.
 `dbgmon tail` zeigt die letzten `-n`/`--last` Zeilen (Standard 20); mit `-f`
 liest es danach live weiter, bis Strg+C (Exit 0) oder der Daemon wegfällt
 (Exit 3). Beendet der Daemon sich über `POST /api/shutdown` (Nachricht
-`shutdown`), endet `tail -f` mit Exit 3 und der Meldung „Daemon wurde
-beendet“. Wird der Verlauf des Projekts gelöscht (Nachricht `cleared`),
+`shutdown`), endet `tail -f` mit Exit 3 und der Meldung „daemon was shut
+down“. Wird der Verlauf des Projekts gelöscht (Nachricht `cleared`),
 gibt `tail -f` einen Hinweis auf stderr aus und liest weiter; wird das
 Projekt gelöscht (Nachricht `project_deleted`), endet es mit Exit 4 und der
-Meldung „Projekt wurde gelöscht“.
+Meldung „project was deleted“. Übernimmt ein anderes Projekt den Port
+(Nachricht `port_taken`), liest `tail -f` ohne eigene Meldung weiter — die
+`system`-Zeile „Port … handed over to project …“ zeigt es.
 
 `dbgmon shutdown` beendet den Daemon und endet mit Exit 0, sobald er die
 Anforderung angenommen hat; ist er nicht erreichbar, mit Exit 3.
@@ -211,26 +242,26 @@ und endet mit Exit 0.
 `dbgmon flash` folgt dem Flash-Hook-Vertrag. Der Flash-Port ist `--port`;
 fehlt er, ist es der konfigurierte Port des Projekts aus der Projektauswahl
 (`-p`, `DBGMON_PROJECT`, Projekt-Datei; das Projekt wird per
-`GET /api/projects/{p}` gelesen, hat es keinen Port, läuft BEFEHL ohne
+`GET /api/projects/{p}` gelesen, hat es keinen Port, läuft COMMAND ohne
 Monitor weiter). Mit `--port` schickt `flash` nur den Port (ein Projekt gilt
 dann nicht); ohne `--port` schickt es Projekt und Port. Fehlen beide, endet
 `flash` mit Exit 4. Den Port holt
 `flash` über die Projekt-`id` aus der `release`-Antwort zurück. Ist der Daemon
-nicht erreichbar, läuft BEFEHL trotzdem (mit Hinweiszeile). Hat der Daemon
-freigegeben, holt `flash` den Port **immer** zurück — auch wenn BEFEHL
+nicht erreichbar, läuft COMMAND trotzdem (mit Hinweiszeile). Hat der Daemon
+freigegeben, holt `flash` den Port **immer** zurück — auch wenn COMMAND
 fehlschlägt oder abgebrochen wird. Marker schreibt es nur, wenn der Daemon
 freigegeben hat: `flash start` nach der erfolgreichen Freigabe und
-`flash end rc=<code>` nach BEFEHL, jeweils vor dem `acquire`, in die History
-des freigegebenen Projekts; hat BEFEHL keinen Exit-Code geliefert (Abbruch),
+`flash end rc=<code>` nach COMMAND, jeweils vor dem `acquire`, in die History
+des freigegebenen Projekts; hat COMMAND keinen Exit-Code geliefert (Abbruch),
 lautet der Marker `flash end rc=?`. Ohne Freigabe (kein Monitor, Port
 unbekannt) entstehen keine Marker.
 
 - `--timeout` (Lease, 1–3600 s) wird lokal geprüft, ein Wert außerhalb ist
-  ein Parameterfehler (Exit 4). Fehlt BEFEHL, endet `flash` mit Exit 4.
-- BEFEHL läuft ohne Shell; sein Name wird über `PATH` gesucht (unter Windows
-  auch `.cmd`/`.bat`). Findet sich BEFEHL nicht, ist der Exit-Code 127, lässt
+  ein Parameterfehler (Exit 4). Fehlt COMMAND, endet `flash` mit Exit 4.
+- COMMAND läuft ohne Shell; sein Name wird über `PATH` gesucht (unter Windows
+  auch `.cmd`/`.bat`). Findet sich COMMAND nicht, ist der Exit-Code 127, lässt
   er sich nicht starten, 126.
-- Strg+C erreicht auch BEFEHL; `flash` wartet kurz auf dessen Ende, beendet
+- Strg+C erreicht auch COMMAND; `flash` wartet kurz auf dessen Ende, beendet
   ihn sonst, schreibt den Marker und holt den Port zurück.
 
 ### Exit-Codes
@@ -242,12 +273,12 @@ unbekannt) entstehen keine Marker.
 | `2` | bei `wait`: Fehlschlag (`--fail` oder `--fail-on-error`) |
 | `3` | Daemon nicht erreichbar (nicht bei `flash`) |
 | `4` | sonstiger Fehler (ungültige Parameter, kaputte Projekt-Datei, Port nicht verbunden, Abbruch mit Strg+C) |
-| andere | bei `flash`: Exit-Code von BEFEHL (`126` nicht startbar, `127` nicht gefunden) |
+| andere | bei `flash`: Exit-Code von COMMAND (`126` nicht startbar, `127` nicht gefunden) |
 
 - Ungültige Kommandozeilen-Parameter enden immer mit `4`, nie mit `2` — `2`
   bedeutet bei `wait` „Fehlschlag“.
 - Strg+C beendet jeden Befehl mit `4`, außer `tail -f` (Exit 0) und `flash`
-  (Exit-Code von BEFEHL).
+  (Exit-Code von COMMAND).
 - Eine abgebrochene Pipe (`dbgmon lines | head`) ist kein Fehler: Exit 0.
 
 ## Was ausdrücklich nicht gilt

@@ -39,9 +39,9 @@ def test_connect_starts_session(monitor: Monitor, store: Store) -> None:
     sess = store.get_session(monitor.project_id, 1)
     assert sess["reason"] == "connect" and sess["port"] == "COM3"
     system = _texts(monitor, "system")
-    assert system[0].startswith("Daemon gestartet")
-    assert "Sitzung 1 beginnt (connect)" in system
-    assert any(t.startswith("Zustand connected") for t in system)
+    assert system[0].startswith("Daemon started")
+    assert "Session 1 started (connect)" in system
+    assert any(t.startswith("State connected") for t in system)
 
 
 def test_device_lines_and_rom_reset(monitor: Monitor, store: Store, factory: FakeFactory) -> None:
@@ -52,7 +52,7 @@ def test_device_lines_and_rom_reset(monitor: Monitor, store: Store, factory: Fak
     warn = next(x for x in lines if x["level"] == "warn")
     assert warn["session"] == 1 and warn["device_ms"] == 53120
     rst = next(x for x in lines if x["text"].startswith("rst:"))
-    sysline = next(x for x in lines if x["text"] == "Sitzung 2 beginnt (rom_reset)")
+    sysline = next(x for x in lines if x["text"] == "Session 2 started (rom_reset)")
     assert rst["session"] == 2 and sysline["session"] == 2 and sysline["id"] < rst["id"]
     assert store.get_session(monitor.project_id, 1)["counts"]["warn"] == 1
 
@@ -62,7 +62,7 @@ def test_boot_marker_reason_stored(monitor: Monitor, store: Store, factory: Fake
     wait_until(lambda: monitor.status()["session"] == 2)
     sess = store.get_session(monitor.project_id, 2)
     assert sess["reason"] == "boot_marker" and sess["boot_reason"] == "ESP_RST_PANIC"
-    wait_until(lambda: "Sitzung 2 beginnt (boot_marker, reason=ESP_RST_PANIC)" in _texts(monitor, "system"))
+    wait_until(lambda: "Session 2 started (boot_marker, reason=ESP_RST_PANIC)" in _texts(monitor, "system"))
 
 
 def test_partial_line_via_idle_tick(monitor: Monitor, factory: FakeFactory) -> None:
@@ -109,7 +109,7 @@ def test_clear_while_connected_starts_session_1(monitor: Monitor, store: Store, 
     assert monitor.status()["session"] == 1
     sess = store.get_session(monitor.project_id, 1)
     assert sess["reason"] == "clear" and sess["port"] == "COM3"
-    assert _texts(monitor) == ["Sitzung 1 beginnt (clear)", "Verlauf gelöscht"]
+    assert _texts(monitor) == ["Session 1 started (clear)", "History cleared"]
     kinds = [k for k, _ in monitor.events]
     assert kinds[0] == "cleared"  # vor den Zeilen der neuen Sitzung
     assert "status" in kinds

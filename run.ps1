@@ -1,27 +1,27 @@
-﻿# run.ps1 — debugMonitor-Daemon gelöst starten und die Web-UI öffnen (Windows PowerShell 5.1).
+﻿# run.ps1 — start the debugMonitor daemon detached and open the web UI (Windows PowerShell 5.1).
 #
-# Aufruf:  run.bat [COMx|loop://] [baud]
-#          (oder: powershell -NoProfile -ExecutionPolicy Bypass -File run.ps1 [COMx|loop://] [baud])
+# Usage:  run.bat [COMx|loop://] [baud]
+#         (or: powershell -NoProfile -ExecutionPolicy Bypass -File run.ps1 [COMx|loop://] [baud])
 #
-# Windows-Gegenstück zu run.sh, gleiches Verhalten ohne Git Bash.
+# Windows counterpart of run.sh, same behavior without Git Bash.
 #
-# Umgebung:
-#   DBGMON_HTTP_PORT   HTTP-Port des Daemons (Standard 3333)
-#   DBGMON_DB          Pfad der History-Datenbank (optional, sonst %LOCALAPPDATA%)
-#   DBGMON_PROJECT     Projekt, für das COM-Port und Baudrate gelten (Standard: default)
-#   DBGMON_NO_BROWSER  =1: Browser nicht öffnen
+# Environment:
+#   DBGMON_HTTP_PORT   HTTP port of the daemon (default 3333)
+#   DBGMON_DB          path of the history database (optional, default %LOCALAPPDATA%)
+#   DBGMON_PROJECT     project the COM port and baud rate apply to (default: default)
+#   DBGMON_NO_BROWSER  =1: do not open the browser
 #
-# COM-Port und Baudrate gelten für das Projekt aus DBGMON_PROJECT, sonst für das
-# Projekt „default“; es wird angelegt, falls es fehlt. Ohne Argumente übernimmt jedes
-# Projekt seine gespeicherte Konfiguration (weitere Projekte: dbgmon project add).
-# Läuft auf dem Port schon ein Daemon, wird er nicht neu gestartet; ein übergebener
-# COM-Port bzw. eine Baudrate wird dann per PATCH /api/projects/<projekt> gesetzt
-# (fehlt das Projekt, legt POST /api/projects es an).
-# Am Ende zeigt das Skript den Zustand aller Projekte (GET /api/status).
-# Logs des gestarteten Daemons: data/server.log, data/server.err.log
-# (bei anderem HTTP-Port als 3333: data/server-<port>.log, data/server-<port>.err.log)
-# Per Doppelklick gestartet (Elternprozess explorer.exe), wartet das Fenster am Ende
-# auf einen Tastendruck.
+# COM port and baud rate apply to the project from DBGMON_PROJECT, otherwise to the
+# project "default"; it is created if missing. Without arguments every project keeps
+# its stored configuration (more projects: dbgmon project add).
+# If a daemon is already running on the port, it is not restarted; a given COM port
+# or baud rate is then set via PATCH /api/projects/<project>
+# (if the project is missing, POST /api/projects creates it).
+# Finally the script shows the state of all projects (GET /api/status).
+# Logs of the started daemon: data/server.log, data/server.err.log
+# (for an HTTP port other than 3333: data/server-<port>.log, data/server-<port>.err.log)
+# When started by double-click (parent process explorer.exe), the window waits for a
+# key press at the end.
 
 $ErrorActionPreference = 'Stop'
 
@@ -71,7 +71,7 @@ function Exit-Run([int]$Code) {
 }
 
 trap {
-    Write-ErrLine "Fehler: $($_.Exception.Message)"
+    Write-ErrLine "Error: $($_.Exception.Message)"
     Exit-Run 1
 }
 
@@ -166,29 +166,29 @@ function Format-Value($Value) {
 function Write-Status($Status) {
     $projects = @(Get-Field $Status 'projects' | Where-Object { $null -ne $_ })
     foreach ($p in $projects) {
-        Write-Out ('Projekt {0}: {1}, Port: {2}, Baud: {3}' -f (Format-Value (Get-Field $p 'name')),
+        Write-Out ('Project {0}: {1}, port: {2}, baud: {3}' -f (Format-Value (Get-Field $p 'name')),
             (Format-Value (Get-Field $p 'state')), (Format-Value (Get-Field $p 'port')),
             (Format-Value (Get-Field $p 'baud')))
         $err = Get-Field $p 'last_error'
         if ($null -ne $err -and [string]$err -ne '') {
-            Write-Out "  Letzter Fehler: $err"
+            Write-Out "  Last error: $err"
         }
     }
     if ($projects.Count -eq 0) {
-        Write-Out 'Keine Projekte (anlegen: uv run dbgmon project add NAME).'
+        Write-Out 'No projects (create one: uv run dbgmon project add NAME).'
     }
 }
 
 function Open-Browser {
     if ($env:DBGMON_NO_BROWSER -eq '1') {
-        Write-Out "Web-UI: $Url (Browser nicht geöffnet)"
+        Write-Out "Web UI: $Url (browser not opened)"
         return
     }
-    Write-Out "Web-UI: $Url"
+    Write-Out "Web UI: $Url"
     try {
         Start-Process -FilePath $Url -ErrorAction Stop
     } catch {
-        Write-Out 'Hinweis: Browser konnte nicht geöffnet werden — Adresse bitte manuell aufrufen.'
+        Write-Out 'Note: could not open the browser — please open the address manually.'
     }
 }
 
@@ -226,7 +226,7 @@ function ConvertTo-PsLiteral([string]$Text) {
 function Show-Logs {
     foreach ($f in @($Log, $ErrLog)) {
         if ((Test-Path -LiteralPath $f) -and (Get-Item -LiteralPath $f).Length -gt 0) {
-            Write-ErrLine "--- data/$(Split-Path -Leaf $f) (letzte Zeilen) ---"
+            Write-ErrLine "--- data/$(Split-Path -Leaf $f) (last lines) ---"
             foreach ($line in @(Get-Content -LiteralPath $f -Tail 15)) { Write-ErrLine $line }
         }
     }
@@ -244,15 +244,15 @@ $Baud = if ($ScriptArgs.Count -ge 2) { [string]$ScriptArgs[1] } else { '' }
 $Project = if ($env:DBGMON_PROJECT) { $env:DBGMON_PROJECT } else { 'default' }
 
 if ($ScriptArgs.Count -gt 2) {
-    Write-ErrLine 'Aufruf: run.bat [COMx|loop://] [baud]'
+    Write-ErrLine 'Usage: run.bat [COMx|loop://] [baud]'
     Exit-Run 2
 }
 if ($HttpPort -notmatch '^[1-9][0-9]{0,4}$' -or [int]$HttpPort -gt 65535) {
-    Write-ErrLine "Fehler: DBGMON_HTTP_PORT ist kein gültiger Port: $HttpPort"
+    Write-ErrLine "Error: DBGMON_HTTP_PORT is not a valid port: $HttpPort"
     Exit-Run 2
 }
 if ($Baud -ne '' -and $Baud -notmatch '^[1-9][0-9]*$') {
-    Write-ErrLine "Fehler: Baudrate ist keine positive Zahl: $Baud"
+    Write-ErrLine "Error: baud rate is not a positive number: $Baud"
     Exit-Run 2
 }
 
@@ -271,23 +271,23 @@ Set-Location -LiteralPath $Root
 
 $status = Get-DaemonStatus
 if ($null -ne $status) {
-    Write-Out "Daemon läuft bereits auf Port $HttpPort — kein Neustart."
+    Write-Out "Daemon already running on port $HttpPort — not restarting."
     if ($SerialPort -ne '' -or $Baud -ne '') {
         $fields = [ordered]@{}
         if ($SerialPort -ne '') { $fields['port'] = $SerialPort }
         if ($Baud -ne '') { $fields['baud'] = [long]$Baud }
         $body = $fields | ConvertTo-Json -Compress
-        Write-Out "Setze Konfiguration von Projekt ${Project}: $body"
+        Write-Out "Setting configuration of project ${Project}: $body"
         $r = Invoke-DbgHttp 'PATCH' "${Url}api/projects/$([Uri]::EscapeDataString($Project))" $body 15
         if ($r.Code -eq 404) {
             $create = [ordered]@{ name = $Project }
             foreach ($k in $fields.Keys) { $create[$k] = $fields[$k] }
             $body = $create | ConvertTo-Json -Compress
-            Write-Out "Projekt $Project gibt es nicht — lege es an: $body"
+            Write-Out "Project $Project does not exist — creating it: $body"
             $r = Invoke-DbgHttp 'POST' "${Url}api/projects" $body 15
         }
         if ($r.Code -ne 200 -and $r.Code -ne 201) {
-            Write-ErrLine "Fehler: Konfiguration von Projekt $Project fehlgeschlagen (HTTP $($r.Code)): $($r.Body)"
+            Write-ErrLine "Error: configuring project $Project failed (HTTP $($r.Code)): $($r.Body)"
             Exit-Run 1
         }
         $status = Get-DaemonStatus
@@ -306,7 +306,7 @@ if ($null -ne $status) {
 
 $uv = Get-Command uv.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $uv) {
-    Write-ErrLine 'Fehler: uv nicht gefunden (PATH).'
+    Write-ErrLine 'Error: uv not found (PATH).'
     Exit-Run 1
 }
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
@@ -333,7 +333,7 @@ $argLine = ($uvArgs | ForEach-Object { ConvertTo-WinArg $_ }) -join ' '
 # läuft; die PID kommt über eine Datei zurück.
 $PidFile = Join-Path $DataDir ".start-$HttpPort.pid"
 Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
-Write-Out "Starte Daemon auf Port ${HttpPort}: uv $($uvArgs -join ' ')"
+Write-Out "Starting daemon on port ${HttpPort}: uv $($uvArgs -join ' ')"
 $inner = @"
 `$f = $(ConvertTo-PsLiteral $PidFile)
 try {
@@ -355,7 +355,7 @@ $helperMsg = ''
 try {
     $helper = Start-Process -FilePath $psExe -WindowStyle Hidden -PassThru -ErrorAction Stop `
         -ArgumentList "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded"
-    if (-not $helper.WaitForExit(30000)) { $helperMsg = 'Zwischen-PowerShell antwortet nicht' }
+    if (-not $helper.WaitForExit(30000)) { $helperMsg = 'helper PowerShell not responding' }
 } catch {
     $helperMsg = $_.Exception.Message
 }
@@ -366,12 +366,12 @@ if (Test-Path -LiteralPath $PidFile) {
     Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
 }
 if ($daemonPid -notmatch '^[0-9]+$') {
-    $reason = if ($daemonPid) { $daemonPid } elseif ($helperMsg) { $helperMsg } else { 'keine Rückmeldung von PowerShell' }
-    Write-ErrLine "Fehler: Start fehlgeschlagen: $reason"
+    $reason = if ($daemonPid) { $daemonPid } elseif ($helperMsg) { $helperMsg } else { 'no response from PowerShell' }
+    Write-ErrLine "Error: start failed: $reason"
     Exit-Run 1
 }
 $daemonPid = [int]$daemonPid
-Write-Out "Gestartet (uv-PID $daemonPid), warte auf $StatusUrl ..."
+Write-Out "Started (uv PID $daemonPid), waiting for $StatusUrl ..."
 
 $watch = [System.Diagnostics.Stopwatch]::StartNew()
 $status = $null
@@ -379,7 +379,7 @@ while ($watch.Elapsed.TotalSeconds -lt $WaitS) {
     $status = Get-DaemonStatus
     if ($null -ne $status) { break }
     if (-not (Test-ProcessAlive $daemonPid)) {
-        Write-ErrLine 'Fehler: Daemon hat sich beendet, bevor er antwortete.'
+        Write-ErrLine 'Error: daemon exited before it responded.'
         Write-ErrLine "Logs: data/$LogBase.log, data/$LogBase.err.log"
         Show-Logs
         Exit-Run 1
@@ -388,16 +388,16 @@ while ($watch.Elapsed.TotalSeconds -lt $WaitS) {
 }
 
 if ($null -eq $status) {
-    Write-ErrLine "Fehler: Daemon antwortet nach $WaitS s nicht auf $StatusUrl."
+    Write-ErrLine "Error: daemon not responding on $StatusUrl after $WaitS s."
     Write-ErrLine "Logs: data/$LogBase.log, data/$LogBase.err.log"
     Show-Logs
     if (Test-ProcessAlive $daemonPid) {
-        Write-ErrLine "Prozess $daemonPid läuft noch — beenden mit: kill.bat oder taskkill /PID $daemonPid /T /F"
+        Write-ErrLine "Process $daemonPid is still running — stop it with: kill.bat or taskkill /PID $daemonPid /T /F"
     }
     Exit-Run 1
 }
 
-Write-Out 'Daemon läuft.'
+Write-Out 'Daemon running.'
 Write-Status $status
 Open-Browser
 Exit-Run 0

@@ -102,7 +102,7 @@ def test_since_until(store: Store, pid: str) -> None:
 def test_sessions_and_counts(store: Store, pid: str) -> None:
     store.add_line(pid, "system", "info", "vor der ersten Sitzung")
     n1 = store.start_session(pid, "connect", "COM3")
-    first = store.add_line(pid, "system", "info", "Sitzung 1 beginnt")
+    first = store.add_line(pid, "system", "info", "Session 1 started")
     store.add_line(pid, "device", "warn", "w")
     store.add_line(pid, "device", "warn", "w2")
     store.add_line(pid, "device", "raw", "r")
@@ -164,11 +164,11 @@ def test_default_db_path(monkeypatch, tmp_path) -> None:
 # ---------------------------------------------------------------- Projekte
 
 
-def test_fresh_db_has_no_projects_and_schema_v2(store: Store) -> None:
+def test_fresh_db_has_no_projects_and_schema_v3(store: Store) -> None:
     assert store.list_projects() == []
     conn = sqlite3.connect(store.path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 3
     finally:
         conn.close()
 
@@ -231,7 +231,7 @@ def test_clear_project_only_touches_that_project(store: Store) -> None:
     assert store.current_session(b) == 1
     assert store.last_id == top["id"]  # globale Folge bleibt
     assert store.start_session(a, "clear", "COM3") == 1
-    nxt = store.add_line(a, "system", "info", "Verlauf gelöscht")
+    nxt = store.add_line(a, "system", "info", "History cleared")
     assert nxt["id"] == top["id"] + 1 and nxt["session"] == 1
 
 
@@ -253,6 +253,67 @@ def test_reopen_keeps_projects_sessions_and_id_sequence(tmp_path) -> None:
         assert s.add_line(a, "device", "raw", "z")["id"] == top["id"] + 1
     finally:
         s.close()
+
+
+def test_end_session_sets_end_reason(store: Store, pid: str) -> None:
+    assert store.end_session(pid, "port_removed") is None  # keine Sitzung
+    store.start_session(pid, "connect", "COM3")
+    store.start_session(pid, "rom_reset", "COM3")
+    assert store.get_session(pid, 1)["end_reason"] is None  # type: ignore[index]  # Nachfolgerin
+    assert store.end_session(pid, "port_taken") == 2
+    s2 = store.get_session(pid, 2)
+    assert s2 is not None and s2["end"] is not None and s2["end_reason"] == "port_taken"
+    assert store.end_session(pid, "port_removed") is None  # schon beendet
+    assert store.get_session(pid, 2)["end_reason"] == "port_taken"  # type: ignore[index]
+    assert store.current_session(pid) == 2
+
+
+def test_take_port_in_one_transaction(store: Store) -> None:
+    a = store.create_project("a", "COM3")["id"]
+    c = store.create_project("c", "COM3", take_port_from=a)
+    assert store.get_project(a)["port"] is None and c["port"] == "COM3"  # type: ignore[index]
+    b = store.create_project("b", "COM4")["id"]
+    store.update_project(b, port="COM3", take_port_from=c["id"])
+    assert store.get_project(c["id"])["port"] is None  # type: ignore[index]
+    assert store.get_project(b)["port"] == "COM3"  # type: ignore[index]
+    # scheitert die Änderung, behält der Abgebende den Port
+    with pytest.raises(sqlite3.IntegrityError):
+        store.update_project(a, name="b", port="COM3", take_port_from=b)
+    assert store.get_project(b)["port"] == "COM3"  # type: ignore[index]
+    assert store.get_project(a)["port"] is None  # type: ignore[index]
+    store.update_project(b, clear_port=True, baud=9600)
+    assert store.get_project(b)["port"] is None and store.get_project(b)["baud"] == 9600  # type: ignore[index]
+
+
+def test_migration_v2_to_v3(tmp_path) -> None:
+    path = tmp_path / "v2.db"
+    s = Store(path)
+    a = s.create_project("a", "COM3")["id"]
+    s.start_session(a, "connect", "COM3")
+    s.add_line(a, "device", "raw", "x")
+    s.close()
+    conn = sqlite3.connect(path)
+    try:  # zurück auf v2: ohne end_reason
+        conn.execute("ALTER TABLE sessions DROP COLUMN end_reason")
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+    finally:
+        conn.close()
+
+    s = Store(path)
+    try:
+        sess = s.get_session(a, 1)
+        assert sess is not None and sess["end_reason"] is None and sess["port"] == "COM3"
+        assert s.end_session(a, "port_removed") == 1
+        assert s.get_session(a, 1)["end_reason"] == "port_removed"  # type: ignore[index]
+        assert len(s.query_lines(LineFilter(project=a))[0]) == 1
+    finally:
+        s.close()
+    conn = sqlite3.connect(path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    finally:
+        conn.close()
 
 
 ID_X = "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33"

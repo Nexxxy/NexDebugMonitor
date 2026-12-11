@@ -193,5 +193,5 @@ def levels_at_least(level: str) -> tuple[str, ...]:
     if level == "raw":
         return ("raw",)
     if level not in LEVELS:
-        raise ValueError(f"unbekanntes Level: {level}")
+        raise ValueError(f"unknown level: {level}")
     return LEVELS[LEVELS.index(level):]

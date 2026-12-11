@@ -89,7 +89,7 @@ Der `Monitor` behandelt jede fertige Zeile unter seiner Sperre
 
 1. Hat die Zeile einen `session_start`, legt er die Sitzung des Projekts an
    (`Store.start_session`), schreibt die `system`-Zeile
-   `Sitzung <nr> beginnt (<grund>[, reason=<boot_reason>])` und meldet den
+   `Session <nr> started (<grund>[, reason=<boot_reason>])` und meldet den
    neuen Status.
 2. Hat sie nur ein `boot_reason`, ergänzt er den Grund an der laufenden
    Sitzung (`Store.set_boot_reason`).
@@ -109,7 +109,7 @@ und kein Sitzungswechsel dazwischenkommt:
 3. Das Ereignis `cleared` geht an die Listener — **vor** allen Zeilen der
    neuen Sitzung.
 4. Ist der Port offen, beginnt sofort Sitzung 1 mit Grund `clear` und der
-   `system`-Zeile „Verlauf gelöscht“. Sonst meldet der Monitor nur den Status
+   `system`-Zeile „History cleared“. Sonst meldet der Monitor nur den Status
    (`session` leer); Sitzung 1 beginnt mit dem nächsten Verbindungsaufbau
    (`connect`).
 

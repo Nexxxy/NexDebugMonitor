@@ -154,7 +154,7 @@ curl -X POST "http://127.0.0.1:3333/api/send?project=wetterstation" -H "Content-
 ## `POST /api/mark`
 
 Marker in die History des Projekts schreiben (`source: "host"`, Query-Parameter
-`project`, **Pflicht**), z. B. „Test X startet“. Wird nicht ans Board
+`project`, **Pflicht**), z. B. „Test X starts“. Wird nicht ans Board
 gesendet und funktioniert in jedem Port-Zustand.
 
 **Request:** `{ "text": "flash start" }`

@@ -58,16 +58,31 @@ Projekten hängen.
 - Sitzungsnummern und `session=current` beziehen sich auf das Projekt; jedes
   Projekt zählt ab 1.
 - Zwei Projekte können nicht denselben Port (Vergleich ohne Beachtung der
-  Schreibweise) konfigurieren: 409 `port_in_use`. URL-Ports (`loop://…`,
-  enthalten `://`) sind davon ausgenommen.
+  Schreibweise) konfigurieren: 409 `port_in_use`. Mit `take_over: true`
+  übernimmt ein Projekt den Port stattdessen vom haltenden Projekt
+  ([[spec_rest_projekte#Port-Übernahme (take_over)]]). URL-Ports (`loop://…`,
+  enthalten `://`) sind von der Prüfung ausgenommen.
 
 ### Fehlerformat
 
 Jeder Fehler (HTTP-Status ≥ 400) hat denselben Body:
 
 ```json
-{ "error": { "code": "port_not_connected", "message": "Port COM3 ist nicht verbunden (Zustand: released)" } }
+{ "error": { "code": "port_not_connected", "message": "Port COM3 is not connected (state: released)" } }
 ```
+
+`message` ist ein englischer, für Menschen gedachter Text; sein Wortlaut ist
+**nicht** Teil des Vertrags und kann sich ändern. Clients entscheiden anhand
+von HTTP-Status und `code` (und `held_by`), nie anhand der Meldung.
+
+Bei `port_in_use` und `port_released` trägt `error` zusätzlich `held_by`
+mit `id` und `name` des Projekts, das den Port konfiguriert hat:
+
+```json
+{ "error": { "code": "port_in_use", "message": "Port COM3 is already configured in project PV-EINK — take it over with \"take_over\": true", "held_by": { "id": "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33", "name": "PV-EINK" } } }
+```
+
+Alle anderen Fehler haben nur `code` und `message`.
 
 | HTTP | `code` | Wann |
 |---|---|---|
@@ -75,8 +90,9 @@ Jeder Fehler (HTTP-Status ≥ 400) hat denselben Body:
 | 404 | `not_found` | unbekanntes Projekt, unbekannte Sitzung oder unbekannter Pfad |
 | 4xx | `invalid_param` | weitere Client-Fehler der Web-Schicht (z. B. 405 bei falscher Methode) behalten ihren HTTP-Status |
 | 409 | `port_not_connected` | `send`/`reset` ohne verbundenen Port |
-| 409 | `no_port_configured` | `acquire`, solange das Projekt keinen Port hat |
-| 409 | `port_in_use` | ein anderes Projekt hat denselben Port konfiguriert |
+| 409 | `no_port_configured` | `acquire` bzw. `release` (mit `project`, ohne `port`), solange das Projekt keinen Port hat |
+| 409 | `port_in_use` | ein anderes Projekt hat denselben Port konfiguriert (ohne `take_over`) |
+| 409 | `port_released` | `take_over`, während das haltende Projekt den Port freigegeben hat (Zustand `released`) |
 | 409 | `name_taken` | ein Projekt mit diesem Namen existiert schon |
 | 409 | `id_taken` | `PATCH` mit einer `id`, die ein anderes Projekt hat |
 | 500 | `internal` | unerwarteter Fehler im Daemon |
@@ -102,8 +118,8 @@ Jeder Fehler (HTTP-Status ≥ 400) hat denselben Body:
 ```
 
 Level der Zeilen, die der Monitor selbst erzeugt: `host`-Zeilen (`send`,
-`mark`) haben `info`; `system`-Zeilen haben `info`, bei Öffnungsfehler,
-Verbindungsverlust und fehlendem Port `warn`.
+`mark`) haben `info`; `system`-Zeilen haben `info`, bei Öffnungsfehler und
+Verbindungsverlust `warn`.
 
 **Projekt** (`Project`):
 
@@ -127,13 +143,13 @@ Verbindungsverlust und fehlendem Port `warn`.
 |---|---|
 | `id` | UUID (String) in kanonischer Form mit Bindestrichen (36 Zeichen), kleingeschrieben; beim Anlegen optional vorgebbar, sonst erzeugt der Daemon eine zufällige UUID (Version 4); per `PATCH` änderbar |
 | `name` | 1–40 Zeichen (nach dem Entfernen von Leerraum am Anfang und Ende), ohne Beachtung von Groß-/Kleinschreibung eindeutig, ohne Steuerzeichen, sieht nicht wie eine UUID aus |
-| `state` | `connected`, `connecting` oder `released` (s. [[#Port-Zustände]]) |
+| `state` | `connected`, `connecting`, `released` oder `no_port` (s. [[#Port-Zustände]]) |
 | `state_since` | Zeitpunkt des letzten Zustandswechsels |
 | `port`, `baud` | aktuelle Konfiguration des Projekts; `port` ist `null`, solange keiner gesetzt ist; `baud` Standard `115200` |
 | `session` | Nummer der laufenden Sitzung des Projekts, `null` vor der ersten |
 | `last_id` | höchste vergebene Zeilen-`id` des Daemons (projektübergreifend), `0` bei leerer History; nur als Cursor zu verwenden |
 | `lease_remaining_s` | Restsekunden der Freigabe als Kommazahl (auf 0,1 gerundet), nur im Zustand `released`, sonst `null` |
-| `last_error` | letzter Fehler beim Öffnen des Ports (z. B. „Zugriff verweigert“), `null` wenn keiner; ohne konfigurierten Port `"kein Port konfiguriert"` |
+| `last_error` | letzter Fehler beim Öffnen des Ports (Text des Betriebssystems, z. B. „Access is denied“), `null` wenn keiner; im Zustand `no_port` immer `null` |
 | `created` | Anlegezeitpunkt des Projekts |
 
 **Sitzung** (`Session`):
@@ -143,6 +159,7 @@ Verbindungsverlust und fehlendem Port `warn`.
   "session": 12,
   "start": "<datum>T14:01:58.010+01:00",
   "end": null,
+  "end_reason": null,
   "reason": "rom_reset",
   "boot_reason": "ESP_RST_PANIC",
   "port": "COM3",
@@ -157,8 +174,13 @@ Verbindungsverlust und fehlendem Port `warn`.
 `boot_marker` (Boot-Marker der Lib), `clear` (Verlauf des Projekts bei
 offener Verbindung gelöscht, s. `POST /api/projects/{p}/clear` in [[spec_rest_projekte]]). `boot_reason` ist der Reset-Grund aus
 dem Boot-Marker der Lib, `null` solange kein Marker kam. `end` ist `null`
-für die laufende Sitzung. Die `counts` zählen nur `device`-Zeilen; Regeln
-der Sitzungsbildung in [[spec_protokoll#Sitzungen und Boot-Erkennung]].
+für die laufende Sitzung. `end_reason` sagt, warum eine Sitzung **ohne**
+Nachfolgerin endete: `port_removed` (Port per `PATCH` entfernt) oder
+`port_taken` (Port von einem anderen Projekt übernommen); sonst ist es
+`null` — bei der laufenden Sitzung und bei einer Sitzung, die mit dem Beginn
+der nächsten endete (deren `reason` nennt den Grund). Die `counts` zählen nur
+`device`-Zeilen; Regeln der Sitzungsbildung in
+[[spec_protokoll#Sitzungen und Boot-Erkennung]].
 
 ### Port-Zustände
 
@@ -169,14 +191,19 @@ Jedes Projekt hat seinen eigenen Zustand.
 | `connected` | Port offen, Daten fließen |
 | `connecting` | Port soll offen sein, ist es nicht (Board fehlt, Port belegt); der Daemon versucht es jede Sekunde erneut |
 | `released` | Port auf Anfrage freigegeben, der Daemon fasst ihn nicht an |
+| `no_port` | kein Port konfiguriert; der Daemon öffnet nichts und versucht nichts erneut |
 
 - Eine Freigabe ist ein **Lease**: Sie gilt höchstens `timeout_s` Sekunden.
   Danach wechselt der Daemon selbst nach `connecting`.
 - Beim Öffnen setzt der Daemon DTR und RTS **nicht** — das Verbinden setzt
   das Board nicht zurück.
-- Ist kein Port konfiguriert, ist der Zustand `connecting` mit
-  `last_error: "kein Port konfiguriert"`; das Projekt wartet dann auf
-  `PATCH /api/projects/{p}`.
+- `no_port` gilt für Projekte, die ohne Port angelegt werden oder ohne Port
+  aus der Datenbank starten, und nach dem Entfernen bzw. der Übernahme des
+  Ports ([[spec_rest_projekte]]). `last_error` ist dann `null`, es entstehen
+  keine Wiederholungs-Zeilen. Das Projekt wartet auf
+  `PATCH /api/projects/{p}` mit `port`; `send` und `reset` sind 409
+  `port_not_connected`, `acquire` und `release` (ohne `port`) 409
+  `no_port_configured`.
 - Jeder Zustandswechsel erzeugt eine Zeile mit `source: "system"` im
   Verlauf des Projekts.
 
@@ -239,7 +266,7 @@ Fehlerformat, die Datenobjekte, die Port-Zustände sowie `GET /api/status` und
 
 | Note | Endpunkte |
 |---|---|
-| [[spec_rest_projekte]] | `GET`/`POST /api/projects`, `GET`/`PATCH`/`DELETE /api/projects/{p}` (Projekt-`id` vorgeben, umschlüsseln), `POST /api/projects/{p}/clear` |
+| [[spec_rest_projekte]] | `GET`/`POST /api/projects`, `GET`/`PATCH`/`DELETE /api/projects/{p}` (Projekt-`id` vorgeben, umschlüsseln, Port entfernen, Port übernehmen), `POST /api/projects/{p}/clear` |
 | [[spec_rest_zeilen]] | `GET /api/lines`, `GET /api/wait`, `GET /api/sessions`, `GET /api/sessions/{nr}`, `POST /api/send`, `POST /api/mark` |
 | [[spec_rest_port]] | `POST /api/port/release`, `POST /api/port/acquire`, Flash-Hook (Vertrag für Flash-Werkzeuge), `POST /api/reset` |
 | [[spec_rest_stream]] | `POST /api/shutdown`, `WS /api/stream` |

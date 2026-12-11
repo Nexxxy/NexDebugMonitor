@@ -19,6 +19,13 @@
  * der neuen id. Die id lässt sich im Dialog nur beim Anlegen vorgeben (POST mit id ist
  * idempotent: 200 = gab es schon); beim Ändern ist sie schreibgeschützt und kopierbar.
  *
+ * Port-Übernahme von außen: {"type":"port_taken","port":…,"by":{id,name}} (ein anderes
+ * Projekt hat dem gezeigten den Port per take_over weggenommen) öffnet einen Dialog
+ * „Switch to <by>?“ mit Yes / No / No for this session. „No for this session“ setzt
+ * PORT_TAKEN_QUIET_KEY in sessionStorage (gilt für diesen Tab); danach nur noch ein
+ * Toast. Übernahmen, die dieser Tab selbst angestoßen hat (S.ownTakeOvers, wenige
+ * Sekunden), lösen keinen Dialog aus.
+ *
  * Beenden: „Daemon beenden“ sendet POST /api/shutdown. Nach der Antwort oder der
  * WebSocket-Nachricht {"type":"shutdown"} gilt der Daemon als beendet: kein
  * automatisches Neuverbinden mehr, API-Knöpfe gesperrt, bis „Erneut verbinden“
@@ -39,23 +46,25 @@
   const HISTORY_MAX = 50; // Verlauf der Sendezeile
   const SHUTDOWN_WAIT_MS = 2000; // nach POST /api/shutdown höchstens so lange auf den Live-Strom warten
   const PROJECTS_POLL_MS = 3000; // Projektliste (Zustandspunkte) so oft neu laden
+  const OWN_TAKE_OVER_MS = 5000; // so lange gilt ein port_taken als Folge einer eigenen take_over-Anfrage
   const DEFAULT_BAUD = 115200;
 
   const LEVELS = ['debug', 'info', 'warn', 'error', 'raw'];
   const SOURCES = ['device', 'host', 'system'];
-  const STATE_LABEL = { connected: 'verbunden', connecting: 'verbinde …', released: 'freigegeben' };
-  const STATE_SYMBOL = { connected: '●', connecting: '◐', released: '○' }; // Zustand auch ohne Farbe lesbar
+  const STATE_LABEL = { connected: 'connected', connecting: 'connecting …', released: 'released', no_port: 'no port' };
+  // Zustand auch ohne Farbe lesbar
+  const STATE_SYMBOL = { connected: '●', connecting: '◐', released: '○', no_port: '–' };
   const REASON_LABEL = {
-    connect: 'Port geöffnet',
-    rom_reset: 'ROM-Reset',
-    millis_jump: 'Board-Zeit zurückgesprungen',
-    boot_marker: 'Boot-Marker',
-    clear: 'Verlauf gelöscht',
+    connect: 'port opened',
+    rom_reset: 'ROM reset',
+    millis_jump: 'board time jumped back',
+    boot_marker: 'boot marker',
+    clear: 'history cleared',
   };
   const EOL = { crlf: '\r\n', lf: '\n', none: '' };
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i; // kanonische Form
   const SHUTDOWN_CONFIRM =
-    'Daemon beenden? Alle COM-Ports werden freigegeben, die Web-UI ist danach nicht mehr erreichbar. Neustart mit ./run.sh bzw. run.bat';
+    'Stop the daemon? All COM ports will be released and the web UI will no longer be reachable. Restart with ./run.sh or run.bat';
 
   const $ = (id) => document.getElementById(id);
 
@@ -96,6 +105,25 @@
     }
   }
 
+  // „No for this session“ beim Dialog „Port taken over“: gilt nur für diesen Browser-Tab
+  const PORT_TAKEN_QUIET_KEY = 'dbgmon.ui.portTakenQuiet';
+
+  function portTakenQuiet() {
+    try {
+      return sessionStorage.getItem(PORT_TAKEN_QUIET_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  function setPortTakenQuiet() {
+    try {
+      sessionStorage.setItem(PORT_TAKEN_QUIET_KEY, '1');
+    } catch {
+      /* ohne Speicher fragt der Dialog eben wieder */
+    }
+  }
+
   // ---------------------------------------------------------------- Zustand
 
   const S = {
@@ -133,6 +161,8 @@
     stoppingTimer: null,
     configDirty: false,
     dialogMode: 'create', // Projekt-Dialog: 'create' oder 'edit'
+    ownTakeOvers: [], // eigene take_over-Anfragen: { port, id, name, until } (kleingeschrieben)
+    portTaken: null, // offener Dialog „Port taken over“: { pid, port, by: { id, name } }
     history: [],
     historyPos: -1,
   };
@@ -186,6 +216,8 @@
     pdName: $('pd-name'),
     pdPort: $('pd-port'),
     pdPortList: $('pd-port-list'),
+    pdNoPortRow: $('pd-no-port-row'),
+    pdNoPort: $('pd-no-port'),
     pdBaud: $('pd-baud'),
     pdIdLabel: $('pd-id-label'),
     pdId: $('pd-id'),
@@ -193,13 +225,18 @@
     pdError: $('pd-error'),
     pdCancel: $('pd-cancel'),
     pdSubmit: $('pd-submit'),
+    ptDialog: $('port-taken-dialog'),
+    ptText: $('pt-text'),
+    ptYes: $('pt-yes'),
+    ptNo: $('pt-no'),
+    ptNoSession: $('pt-no-session'),
   };
 
   // ---------------------------------------------------------------- Hinweise (Toasts)
 
   function toast(message, kind = 'error') {
     const t = el('div', `toast toast-${kind}`, message);
-    t.title = 'Klicken zum Schließen';
+    t.title = 'Click to close';
     t.addEventListener('click', () => t.remove());
     dom.toasts.append(t);
     while (dom.toasts.children.length > 5) dom.toasts.firstElementChild.remove();
@@ -209,9 +246,11 @@
   // ---------------------------------------------------------------- REST
 
   class ApiFailure extends Error {
-    constructor(message, code) {
+    /** ``details``: übrige Felder des Fehlerobjekts, z. B. ``held_by`` bei port_in_use/port_released. */
+    constructor(message, code, details = {}) {
       super(message);
       this.code = code;
+      this.details = details;
     }
   }
 
@@ -226,7 +265,7 @@
     try {
       resp = await fetch(path, opts);
     } catch {
-      throw new ApiFailure('Daemon nicht erreichbar', 'network');
+      throw new ApiFailure('Daemon unreachable', 'network');
     }
     let data = null;
     try {
@@ -236,8 +275,8 @@
     }
     if (!resp.ok) {
       const err = data && data.error;
-      if (err && err.message) throw new ApiFailure(err.message, err.code);
-      throw new ApiFailure(`HTTP ${resp.status} bei ${method} ${path}`, 'http');
+      if (err && err.message) throw new ApiFailure(err.message, err.code, err);
+      throw new ApiFailure(`HTTP ${resp.status} on ${method} ${path}`, 'http');
     }
     if (meta) meta.status = resp.status;
     return data;
@@ -254,8 +293,68 @@
   }
 
   function failureText(e) {
+    if (e && e.code === 'port_released') {
+      const held = (e.details && e.details.held_by) || {};
+      return `The port is currently released by project ${held.name || '?'} (e.g. flashing) – try again once it is acquired again.`;
+    }
     const code = e && e.code && e.code !== 'network' && e.code !== 'http' ? ` (${e.code})` : '';
     return `${e && e.message ? e.message : String(e)}${code}`;
+  }
+
+  /**
+   * Anfrage mit Port-Übernahme nach Rückfrage: ``send(takeOver)`` schickt POST/PATCH; bei
+   * 409 port_in_use fragt die UI „COM3 belongs to X. Take over?“ und schickt bei Ja erneut mit
+   * take_over: true. ``target`` ({ id, name }) ist das übernehmende Projekt: Die Anfrage wird
+   * vorher gemerkt, damit ihr port_taken hier keinen Dialog öffnet (das Ereignis kann vor der
+   * Antwort eintreffen). Liefert die Antwort oder null (Rückfrage verneint).
+   */
+  async function withTakeOver(port, send, target) {
+    try {
+      return await send(false);
+    } catch (e) {
+      if (!e || e.code !== 'port_in_use') throw e;
+      const held = (e.details && e.details.held_by) || {};
+      if (!window.confirm(`${port} belongs to ${held.name || 'another project'}. Take over?`)) return null;
+      rememberOwnTakeOver(port, target);
+      return await send(true);
+    }
+  }
+
+  function lower(value) {
+    return String(value ?? '').toLowerCase();
+  }
+
+  /** Abgelaufene Einträge der eigenen take_over-Anfragen verwerfen. */
+  function pruneOwnTakeOvers() {
+    const now = Date.now();
+    S.ownTakeOvers = S.ownTakeOvers.filter((t) => t.until > now);
+  }
+
+  function rememberOwnTakeOver(port, target) {
+    pruneOwnTakeOvers();
+    S.ownTakeOvers.push({
+      port: lower(port),
+      id: target && target.id ? lower(target.id) : null,
+      name: target && target.name ? lower(target.name) : null,
+      until: Date.now() + OWN_TAKE_OVER_MS,
+    });
+  }
+
+  /** Stammt dieses port_taken von einer take_over-Anfrage dieses Tabs (Port + Zielprojekt)? */
+  function isOwnTakeOver(port, by) {
+    pruneOwnTakeOvers();
+    const id = lower(by.id);
+    const name = lower(by.name);
+    return S.ownTakeOvers.some(
+      (t) => t.port === lower(port) && ((t.id !== null && t.id === id) || (t.name !== null && t.name === name)),
+    );
+  }
+
+  /** Antwort von POST/PATCH: ``taken_from`` melden und für die Projektliste entfernen. */
+  function takeTakenFrom(p) {
+    const { taken_from: takenFrom, ...project } = p;
+    if (takenFrom) toast(`Port ${project.port} taken over from project ${takenFrom.name}`, 'info');
+    return project;
   }
 
   /** Aktion ausführen; Fehler erscheinen als Toast. Liefert das Ergebnis oder undefined. */
@@ -313,8 +412,8 @@
     else if (line.source === 'system') text.append(el('span', 'tag tag-system', 'System'));
     text.append(document.createTextNode(visibleControls(line.text)));
     if (line.partial) {
-      const tag = el('span', 'tag tag-partial', 'Teilzeile');
-      tag.title = 'per Timeout abgeschlossen (kein Zeilenende empfangen)';
+      const tag = el('span', 'tag tag-partial', 'partial');
+      tag.title = 'completed by timeout (no line ending received)';
       text.append(tag);
     }
     row.append(
@@ -328,16 +427,18 @@
   }
 
   function makeSeparator(line) {
-    let label = `Sitzung ${line.session}`;
+    let label = `Session ${line.session}`;
     const info = S.sessions.get(line.session);
     if (info) {
       label += ` · ${reasonLabel(info)} · ${fmtDateTime(info.start)}`;
       if (info.port) label += ` · ${info.port}`;
       if (info.first_id !== null && info.first_id !== undefined && line.id > info.first_id) {
-        label += ' · Fortsetzung (Anfang nicht geladen)';
+        label += ' · continued (start not loaded)';
       }
     } else {
-      const m = /^Sitzung \d+ beginnt \((.*)\)$/.exec(line.text || '');
+      // system-Zeile beim Sitzungsstart, z. B. „Session 3 started (connect)“; ältere
+      // History enthält noch die deutsche Form „Sitzung 3 beginnt (connect)“
+      const m = /^(?:Session|Sitzung) \d+ \w+ \((.*)\)$/.exec(line.text || '');
       if (line.source === 'system' && m) {
         const parts = m[1].split(', reason=');
         label += ` · ${REASON_LABEL[parts[0]] || parts[0]}${parts[1] ? ` (${parts[1]})` : ''}`;
@@ -455,15 +556,15 @@
     S.filter.re = re;
     dom.search.classList.toggle('invalid', error !== null);
     dom.searchError.hidden = error === null;
-    dom.searchError.textContent = error === null ? '' : `Ungültige Regex: ${error}`;
+    dom.searchError.textContent = error === null ? '' : `Invalid regex: ${error}`;
     dom.searchError.title = dom.searchError.textContent;
   }
 
   function updateCount() {
     const total = S.shown.length;
-    const where = S.view === 'live' ? 'live' : `Sitzung ${S.view}`;
+    const where = S.view === 'live' ? 'live' : `session ${S.view}`;
     dom.count.textContent =
-      S.visible === total ? `${total} Zeilen · ${where}` : `${S.visible} von ${total} Zeilen sichtbar · ${where}`;
+      S.visible === total ? `${total} lines · ${where}` : `${S.visible} of ${total} lines visible · ${where}`;
   }
 
   // ---------------------------------------------------------------- Live-Strom
@@ -546,11 +647,11 @@
       S.view = 'live';
       dom.banner.hidden = true;
     }
-    dom.sessionSel.replaceChildren(option('', 'live (laufend)'));
+    dom.sessionSel.replaceChildren(option('', 'live (running)'));
     dom.sessionSel.value = '';
     renderView(S.live);
     jumpToEnd();
-    showEmptyHint('Verlauf gelöscht – neue Zeilen erscheinen hier.');
+    showEmptyHint('History cleared – new lines will appear here.');
     refreshSessions();
   }
 
@@ -572,8 +673,8 @@
     if (show) {
       dom.newLines.textContent =
         S.newCount > 0
-          ? `${S.newCount} neue Zeile${S.newCount === 1 ? '' : 'n'} ↓`
-          : 'Auto-Scroll pausiert – ans Ende ↓';
+          ? `${S.newCount} new line${S.newCount === 1 ? '' : 's'} ↓`
+          : 'Auto-scroll paused – jump to end ↓';
     }
   }
 
@@ -614,15 +715,15 @@
     }
     S.view = nr;
     renderView(data.lines);
-    if (data.lines.length === 0) showEmptyHint('Diese Sitzung enthält keine Zeilen.');
+    if (data.lines.length === 0) showEmptyHint('This session contains no lines.');
     const info = S.sessions.get(nr);
-    let text = `Archiv-Ansicht: Sitzung ${nr}`;
+    let text = `Archive view: session ${nr}`;
     if (info) {
-      text += ` · ${reasonLabel(info)} · ${fmtDateTime(info.start)} bis ${info.end ? fmtDateTime(info.end) : 'jetzt'}`;
+      text += ` · ${reasonLabel(info)} · ${fmtDateTime(info.start)} to ${info.end ? fmtDateTime(info.end) : 'now'}`;
     }
-    text += ` · ${data.lines.length} Zeilen`;
-    if (data.truncated) text += ` (nur die letzten ${SESSION_MAX})`;
-    text += ' – neue Zeilen erscheinen hier nicht.';
+    text += ` · ${data.lines.length} lines`;
+    if (data.truncated) text += ` (only the last ${SESSION_MAX})`;
+    text += ' – new lines do not appear here.';
     dom.bannerText.textContent = text;
     dom.banner.hidden = false;
     updateNewLines();
@@ -709,12 +810,12 @@
       // nur bei Änderungen neu aufbauen – sonst schließt sich eine offene Auswahl
       S.projectSig = sig;
       const opts = [];
-      if (S.projects.length === 0) opts.push(option('', '– kein Projekt –'));
-      else if (!S.projectId) opts.push(option('', '– Projekt wählen –'));
+      if (S.projects.length === 0) opts.push(option('', '– no project –'));
+      else if (!S.projectId) opts.push(option('', '– select project –'));
       for (const p of S.projects) {
         const o = option(p.id, `${STATE_SYMBOL[p.state] || '○'} ${p.name}`);
         o.className = `state-${p.state}`;
-        o.title = `${STATE_LABEL[p.state] || p.state} · ${p.port ? `${p.port} @ ${p.baud} Baud` : 'kein Port'}`;
+        o.title = `${STATE_LABEL[p.state] || p.state} · ${p.port ? `${p.port} @ ${p.baud} baud` : 'no port'}`;
         opts.push(o);
       }
       dom.projectSel.replaceChildren(...opts);
@@ -722,7 +823,7 @@
     }
     const cur = S.projects.find((p) => p.id === S.projectId);
     dom.projectDot.className = `dot state-${cur ? cur.state : 'unknown'}`;
-    dom.projectDot.title = cur ? `${cur.name}: ${STATE_LABEL[cur.state] || cur.state}` : 'kein Projekt gewählt';
+    dom.projectDot.title = cur ? `${cur.name}: ${STATE_LABEL[cur.state] || cur.state}` : 'no project selected';
     dom.projectSel.title = cur ? `${cur.name} · ${STATE_LABEL[cur.state] || cur.state}` : '';
   }
 
@@ -747,7 +848,7 @@
     S.sessions = new Map();
     S.view = 'live';
     dom.banner.hidden = true;
-    dom.sessionSel.replaceChildren(option('', 'live (laufend)'));
+    dom.sessionSel.replaceChildren(option('', 'live (running)'));
     dom.sessionSel.value = '';
     S.live = [];
     renderView(S.live);
@@ -758,6 +859,7 @@
 
   /** Projekt als gewählt merken (Hash, localStorage, Dropdown) – ohne neu zu laden. */
   function setSelected(p) {
+    if (S.portTaken && S.portTaken.pid !== p.id) closePortTaken(); // Nutzer hat selbst gewechselt
     S.projectId = p.id;
     S.projectName = p.name;
     S.noProject = false;
@@ -782,6 +884,7 @@
 
   /** Leerzustand: Es gibt kein Projekt. */
   function enterNoProject() {
+    closePortTaken();
     resetProjectView();
     S.noProject = true;
     S.projectId = null;
@@ -790,13 +893,13 @@
     renderProjectSelect();
     dom.noProject.hidden = false;
     dom.badge.className = 'badge state-unknown';
-    dom.badge.textContent = 'kein Projekt';
-    dom.badge.title = 'Es gibt noch kein Projekt';
+    dom.badge.textContent = 'no project';
+    dom.badge.title = 'There is no project yet';
     dom.portInfo.textContent = '';
     dom.sessionInfo.textContent = '';
     dom.lastError.hidden = true;
     dom.lastError.textContent = '';
-    showEmptyHint('Es gibt noch kein Projekt – „Projekt anlegen“ legt eines an.');
+    showEmptyHint('There is no project yet – "Create project" creates one.');
     setConn('open');
     applyControls();
   }
@@ -804,7 +907,7 @@
   /** Das gewählte Projekt gibt es nicht mehr: auf ein anderes wechseln bzw. Leerzustand. */
   function projectGone(pid, name, own = false) {
     if (pid !== S.projectId) return;
-    if (!own) toast(`Projekt ${name || ''} wurde gelöscht.`, 'info');
+    if (!own) toast(`Project ${name || ''} was deleted.`, 'info');
     S.listEpoch += 1;
     S.projects = S.projects.filter((p) => p.id !== pid);
     S.projectId = null;
@@ -829,7 +932,7 @@
 
   function followMove(p) {
     S.movedTo = null;
-    toast(`Projekt ${p.name} hat jetzt die ID ${p.id}.`, 'info');
+    toast(`Project ${p.name} now has the ID ${p.id}.`, 'info');
     S.listEpoch += 1;
     S.projects = S.projects.filter((x) => x.id !== S.projectId);
     selectProject(p.id, true);
@@ -841,6 +944,55 @@
     if (byId) return byId;
     const key = (S.projectName || '').toLowerCase();
     return key ? S.projects.find((p) => p.name.toLowerCase() === key) || null : null;
+  }
+
+  // ---------------------------------------------------------------- Port von außen übernommen (WS port_taken)
+
+  /**
+   * Ein anderes Projekt hat dem gezeigten den Port weggenommen: Dialog „Switch to <by>?“.
+   * Eigene Übernahmen zeigen keinen Dialog; nach „No for this session“ nur einen Toast.
+   * Ein weiteres port_taken bei offenem Dialog aktualisiert ihn (kein Stapeln).
+   */
+  function onPortTaken(pid, msg) {
+    if (pid !== S.projectId || S.stopped) return;
+    const by = msg.by || {};
+    if (!by.id) return;
+    const port = msg.port || '?';
+    const name = by.name || by.id;
+    if (isOwnTakeOver(port, by)) return; // die eigene Anfrage meldet sich selbst (taken_from)
+    if (portTakenQuiet()) {
+      toast(`Port ${port} was taken over by project ${name}`, 'info');
+      return;
+    }
+    S.portTaken = { pid, port, by: { id: by.id, name } };
+    dom.ptText.textContent = `Port ${port} was taken over by project ${name}. Switch to ${name}?`;
+    if (!dom.ptDialog.open) dom.ptDialog.showModal();
+    dom.ptYes.focus();
+  }
+
+  /** Dialog „Port taken over“ schließen (wie „No“). */
+  function closePortTaken() {
+    S.portTaken = null;
+    if (dom.ptDialog.open) dom.ptDialog.close();
+  }
+
+  /** „Yes“: auf das übernehmende Projekt wechseln wie bei einer Auswahl im Dropdown. */
+  async function portTakenYes() {
+    const pt = S.portTaken;
+    closePortTaken();
+    if (!pt || S.stopped) return;
+    if (!S.projects.some((p) => p.id === pt.by.id)) await refreshProjects(); // Liste kennt es noch nicht
+    const p = S.projects.find((x) => x.id === pt.by.id);
+    if (!p) {
+      toast(`Project ${pt.by.name} does not exist (anymore).`);
+      return;
+    }
+    selectProject(p.id);
+  }
+
+  function portTakenNoForSession() {
+    setPortTakenQuiet();
+    closePortTaken();
   }
 
   /** Projektliste neu laden (alle 3 s): Zustandspunkte, Umbenennen, Löschen, neue Projekte. */
@@ -887,7 +1039,7 @@
     const opts = [];
     for (const p of data.ports) {
       let label = p.description && p.description !== 'n/a' && p.description !== p.port ? p.description : '';
-      if (p.used_by) label += `${label ? ' ' : ''}(offen: ${p.used_by})`;
+      if (p.used_by) label += `${label ? ' ' : ''}(open: ${p.used_by})`;
       opts.push(option(p.port, label || p.port));
     }
     dom.pdPortList.replaceChildren(...opts);
@@ -898,17 +1050,21 @@
     const cur = mode === 'edit' ? currentProject() : null;
     if (mode === 'edit' && !cur) return;
     S.dialogMode = mode;
-    dom.pdTitle.textContent = cur ? `Projekt ${cur.name} ändern` : 'Projekt anlegen';
-    dom.pdSubmit.textContent = cur ? 'Speichern' : 'Anlegen';
+    dom.pdTitle.textContent = cur ? `Edit project ${cur.name}` : 'Create project';
+    dom.pdSubmit.textContent = cur ? 'Save' : 'Create';
     dom.pdName.value = cur ? cur.name : '';
     dom.pdPort.value = cur && cur.port ? cur.port : '';
-    dom.pdPort.placeholder = cur ? 'leer = unverändert' : 'z. B. COM3 – leer = später setzen';
+    dom.pdPort.placeholder = cur ? 'empty = unchanged' : 'e.g. COM3 – empty = set later';
+    // „no port“ (Port entfernen) nur beim Ändern eines Projekts mit Port
+    dom.pdNoPortRow.hidden = !(cur && cur.port);
+    dom.pdNoPort.checked = false;
+    dom.pdPort.disabled = false;
     dom.pdBaud.value = String(cur ? cur.baud : DEFAULT_BAUD);
     // ID: beim Anlegen optional vorgebbar, beim Ändern nur anzeigen und kopieren
     dom.pdIdLabel.textContent = cur ? 'ID' : 'ID (optional, UUID)';
     dom.pdId.value = cur ? cur.id : '';
     dom.pdId.readOnly = Boolean(cur);
-    dom.pdId.placeholder = cur ? '' : 'leer = neue UUID erzeugen';
+    dom.pdId.placeholder = cur ? '' : 'empty = generate a new UUID';
     dom.pdIdCopy.hidden = !cur;
     dom.pdSubmit.disabled = false;
     setDialogError('');
@@ -927,28 +1083,34 @@
     const idText = create ? dom.pdId.value.trim() : '';
     let baud = null;
     if (!name) {
-      setDialogError('Bitte einen Namen eingeben.');
+      setDialogError('Please enter a name.');
       return;
     }
     if (idText && !UUID_RE.test(idText)) {
-      setDialogError('Die ID muss eine UUID sein (8-4-4-4-12 Hex-Ziffern, z. B. aus .dbgmon.json) – oder leer bleiben.');
+      setDialogError('The ID must be a UUID (8-4-4-4-12 hex digits, e.g. from .dbgmon.json) – or stay empty.');
       return;
     }
     if (baudText) {
       baud = Number(baudText);
       if (!Number.isInteger(baud) || baud <= 0) {
-        setDialogError('Die Baudrate muss eine positive Ganzzahl sein.');
+        setDialogError('The baud rate must be a positive integer.');
         return;
       }
     }
     let request;
+    let target; // übernehmendes Projekt, falls es zur Port-Übernahme kommt
     const meta = {}; // HTTP-Status: POST mit id liefert 200, wenn es das Projekt schon gab
+    // Felder werden nur geschickt, wenn sie sich ändern; "port": null nur bei „no port“
     if (create) {
       const body = { name };
       if (port) body.port = port;
       if (baud !== null) body.baud = baud;
       if (idText) body.id = idText.toLowerCase();
-      request = () => api('POST', '/api/projects', body, meta);
+      target = { id: body.id || null, name };
+      request = (takeOver) => {
+        if (takeOver) body.take_over = true;
+        return api('POST', '/api/projects', body, meta);
+      };
     } else {
       const cur = currentProject();
       if (!cur) {
@@ -957,35 +1119,42 @@
       }
       const body = {};
       if (name !== cur.name) body.name = name;
-      if (port && port !== cur.port) body.port = port;
+      if (dom.pdNoPort.checked && cur.port) body.port = null; // Port entfernen
+      else if (port && port !== cur.port) body.port = port;
       if (baud !== null && baud !== cur.baud) body.baud = baud;
       if (Object.keys(body).length === 0) {
         dom.dialog.close(); // nichts geändert
         return;
       }
-      request = () => api('PATCH', projectPath(cur.id), body);
+      target = { id: cur.id, name };
+      request = (takeOver) => {
+        if (takeOver) body.take_over = true;
+        return api('PATCH', projectPath(cur.id), body);
+      };
     }
     dom.pdSubmit.disabled = true;
     let p;
     try {
-      p = await request();
+      p = await withTakeOver(port, request, target);
     } catch (e) {
-      const msg = failureText(e); // z. B. name_taken, port_in_use
+      const msg = failureText(e); // z. B. name_taken, port_released
       setDialogError(msg);
       toast(msg);
       dom.pdSubmit.disabled = false;
       return;
     }
     dom.pdSubmit.disabled = false;
+    if (p === null) return; // Übernahme verneint: Dialog bleibt offen
+    p = takeTakenFrom(p);
     dom.dialog.close();
     S.listEpoch += 1; // laufende Listen-Abfragen kennen die Änderung noch nicht
     if (create) {
-      if (meta.status === 200) toast(`Projekt ${p.name} mit dieser ID gibt es schon – unverändert`, 'info');
-      else toast(`Projekt ${p.name} angelegt`, 'ok');
+      if (meta.status === 200) toast(`Project ${p.name} with this ID already exists – unchanged`, 'info');
+      else toast(`Project ${p.name} created`, 'ok');
       updateProjectEntry(p);
       selectProject(p.id, true);
     } else {
-      toast(`Projekt ${p.name} gespeichert`, 'ok');
+      toast(`Project ${p.name} saved`, 'ok');
       if (p.id === S.projectId) {
         S.configDirty = false;
         setStatus(p);
@@ -1013,23 +1182,23 @@
         ok = false;
       }
       if (!ok) {
-        toast('Kopieren nicht möglich – die ID ist markiert (Strg+C).', 'info');
+        toast('Copying not possible – the ID is selected (Ctrl+C).', 'info');
         return;
       }
     }
-    toast('ID kopiert', 'ok');
+    toast('ID copied', 'ok');
   }
 
   async function deleteProject() {
     const pid = S.projectId;
     const name = S.projectName;
     if (!pid) return;
-    if (!window.confirm(`Projekt ${name} samt allen Zeilen und Sitzungen endgültig löschen?`)) return;
+    if (!window.confirm(`Permanently delete project ${name} with all its lines and sessions?`)) return;
     dom.btnProjectDelete.disabled = true;
     const r = await run(() => api('DELETE', projectPath(pid)));
     applyControls();
     if (!r) return;
-    toast(`Projekt ${name} gelöscht`, 'ok');
+    toast(`Project ${name} deleted`, 'ok');
     projectGone(pid, name, true);
   }
 
@@ -1037,12 +1206,12 @@
     const pid = S.projectId;
     const name = S.projectName;
     if (!pid) return;
-    if (!window.confirm(`Alle Zeilen und Sitzungen von ${name} löschen?`)) return;
+    if (!window.confirm(`Delete all lines and sessions of ${name}?`)) return;
     dom.btnClear.disabled = true;
     const r = await run(() => api('POST', projectPath(pid, '/clear')));
     applyControls();
     if (!r) return;
-    toast(`Verlauf von ${name} gelöscht (${r.cleared.lines} Zeilen, ${r.cleared.sessions} Sitzungen)`, 'ok');
+    toast(`History of ${name} cleared (${r.cleared.lines} lines, ${r.cleared.sessions} sessions)`, 'ok');
     if (pid !== S.projectId) return;
     setStatus(r.project);
     // Die Ansicht leert die WS-Nachricht „cleared“ (danach kommen die Zeilen der neuen
@@ -1061,11 +1230,11 @@
 
     dom.badge.className = `badge state-${st.state}`;
     dom.badge.textContent = STATE_LABEL[st.state] || st.state;
-    dom.badge.title = `Zustand seit ${fmtDateTime(st.state_since)}`;
-    dom.portInfo.textContent = st.port ? `${st.port} @ ${st.baud} Baud` : 'kein Port konfiguriert';
-    dom.sessionInfo.textContent = st.session !== null && st.session !== undefined ? `Sitzung ${st.session}` : 'keine Sitzung';
+    dom.badge.title = `State since ${fmtDateTime(st.state_since)}`;
+    dom.portInfo.textContent = st.port ? `${st.port} @ ${st.baud} baud` : 'no port configured';
+    dom.sessionInfo.textContent = st.session !== null && st.session !== undefined ? `Session ${st.session}` : 'no session';
     dom.lastError.hidden = !st.last_error;
-    dom.lastError.textContent = st.last_error ? `Fehler: ${st.last_error}` : '';
+    dom.lastError.textContent = st.last_error ? `Error: ${st.last_error}` : '';
     dom.lastError.title = st.last_error || '';
 
     if (st.state === 'released' && st.lease_remaining_s !== null && st.lease_remaining_s !== undefined) {
@@ -1075,7 +1244,7 @@
     }
     tickLease();
 
-    dom.btnReset.title = st.state === 'connected' ? 'Board über RTS zurücksetzen' : 'nur bei verbundenem Port';
+    dom.btnReset.title = st.state === 'connected' ? 'Reset the board via RTS' : 'only with a connected port';
     applyControls();
 
     syncConfigInputs();
@@ -1119,16 +1288,16 @@
     }
     const remaining = (S.leaseDeadline - performance.now()) / 1000;
     dom.lease.hidden = false;
-    dom.lease.textContent = remaining > 0 ? `Freigabe endet in ${fmtDuration(remaining)}` : 'Freigabe läuft ab …';
+    dom.lease.textContent = remaining > 0 ? `Release ends in ${fmtDuration(remaining)}` : 'Release expiring …';
   }
 
   function setConn(state, retryMs) {
     dom.conn.className = `conn conn-${state === 'unreachable' ? 'down' : state}`;
     S.reconnectAt = state === 'down' ? performance.now() + retryMs : null;
-    if (state === 'open') dom.conn.textContent = 'Daemon: verbunden';
-    else if (state === 'connecting') dom.conn.textContent = 'Daemon: verbinde …';
-    else if (state === 'stopped') dom.conn.textContent = 'Daemon: beendet';
-    else if (state === 'unreachable') dom.conn.textContent = 'Daemon nicht erreichbar';
+    if (state === 'open') dom.conn.textContent = 'Daemon: connected';
+    else if (state === 'connecting') dom.conn.textContent = 'Daemon: connecting …';
+    else if (state === 'stopped') dom.conn.textContent = 'Daemon: stopped';
+    else if (state === 'unreachable') dom.conn.textContent = 'Daemon unreachable';
     else tickConn();
     dom.top.classList.toggle('stale', state !== 'open');
   }
@@ -1136,7 +1305,7 @@
   function tickConn() {
     if (S.reconnectAt === null) return;
     const s = Math.max(0, Math.ceil((S.reconnectAt - performance.now()) / 1000));
-    dom.conn.textContent = `Daemon nicht erreichbar – neuer Versuch in ${s} s`;
+    dom.conn.textContent = `Daemon unreachable – retrying in ${s} s`;
   }
 
   // ---------------------------------------------------------------- Port-Konfiguration
@@ -1144,7 +1313,7 @@
   function ensurePortOption(port) {
     if (!port) return;
     if (![...dom.portSel.options].some((o) => o.value === port)) {
-      dom.portSel.append(option(port, `${port} (konfiguriert)`));
+      dom.portSel.append(option(port, `${port} (configured)`));
     }
   }
 
@@ -1160,12 +1329,12 @@
     const data = await run(() => api('GET', '/api/ports'));
     if (!data) return;
     const keep = S.configDirty ? dom.portSel.value : (S.status && S.status.port) || '';
-    dom.portSel.replaceChildren(option('', '– Port wählen –'));
+    dom.portSel.replaceChildren(option('', '– select port –'));
     for (const p of data.ports) {
       let label = p.port;
       if (p.description && p.description !== 'n/a' && p.description !== p.port) label += ` – ${p.description}`;
-      if (p.used_by) label += ` (offen: ${p.used_by})`;
-      else if (p.in_use) label += ' (offen)';
+      if (p.used_by) label += ` (open: ${p.used_by})`;
+      else if (p.in_use) label += ' (open)';
       const o = option(p.port, label);
       o.title = p.hwid || '';
       dom.portSel.append(o);
@@ -1184,22 +1353,32 @@
     if (baudText) {
       const baud = Number(baudText);
       if (!Number.isInteger(baud) || baud <= 0) {
-        toast('Die Baudrate muss eine positive Ganzzahl sein.');
+        toast('The baud rate must be a positive integer.');
         return;
       }
       body.baud = baud;
     }
     if (!body.port && !body.baud) {
-      toast('Bitte einen Port wählen oder eine Baudrate eingeben.');
+      toast('Please select a port or enter a baud rate.');
       return;
     }
     dom.configApply.disabled = true;
-    const st = await run(() => api('PATCH', projectPath(pid), body));
+    const resp = await run(() =>
+      withTakeOver(
+        body.port,
+        (takeOver) => {
+          if (takeOver) body.take_over = true;
+          return api('PATCH', projectPath(pid), body);
+        },
+        { id: pid, name: S.projectName },
+      ),
+    );
     applyControls();
+    const st = resp ? takeTakenFrom(resp) : null;
     if (st && st.id === S.projectId) {
       S.configDirty = false;
       setStatus(st);
-      toast(`Konfiguration gesetzt: ${st.port} @ ${st.baud} Baud`, 'ok');
+      toast(`Configuration set: ${st.port} @ ${st.baud} baud`, 'ok');
       loadPorts();
     }
   }
@@ -1210,7 +1389,7 @@
     if (!S.projectId) return;
     const timeout = Number(dom.releaseTimeout.value);
     if (!Number.isFinite(timeout) || timeout < 1 || timeout > 3600) {
-      toast('Der Timeout muss zwischen 1 und 3600 Sekunden liegen.');
+      toast('The timeout must be between 1 and 3600 seconds.');
       return;
     }
     prefs.releaseTimeout = timeout;
@@ -1218,8 +1397,8 @@
     const r = await run(() => api('POST', pq('/api/port/release'), { timeout_s: timeout }));
     if (!r) return;
     setStatus(r.status);
-    if (r.released) toast(`Port freigegeben für ${timeout} s`, 'ok');
-    else toast('Port wurde nicht freigegeben.', 'info');
+    if (r.released) toast(`Port released for ${timeout} s`, 'ok');
+    else toast('Port was not released.', 'info');
   }
 
   async function acquire() {
@@ -1230,11 +1409,11 @@
 
   async function reset() {
     if (!S.projectId) return;
-    if (!window.confirm(`Board von ${S.projectName} wirklich zurücksetzen (RTS-Impuls)?`)) return;
+    if (!window.confirm(`Really reset the board of ${S.projectName} (RTS pulse)?`)) return;
     const st = await run(() => api('POST', pq('/api/reset')));
     if (st) {
       setStatus(st);
-      toast('Reset ausgelöst', 'ok');
+      toast('Reset triggered', 'ok');
     }
   }
 
@@ -1243,7 +1422,7 @@
   async function shutdownDaemon() {
     if (!window.confirm(SHUTDOWN_CONFIRM)) return;
     dom.btnShutdown.disabled = true;
-    const r = await run(() => api('POST', '/api/shutdown', { reason: 'Web-UI' }));
+    const r = await run(() => api('POST', '/api/shutdown', { reason: 'web UI' }));
     if (!r) {
       dom.btnShutdown.disabled = S.stopped;
       return;
@@ -1253,7 +1432,7 @@
     // gibt es gar keinen Strom, z. B. ohne Projekt), gilt der Daemon nach
     // SHUTDOWN_WAIT_MS trotzdem als beendet.
     S.stopping = true;
-    dom.conn.textContent = 'Daemon: wird beendet …';
+    dom.conn.textContent = 'Daemon: stopping …';
     S.stoppingTimer = setTimeout(enterStopped, SHUTDOWN_WAIT_MS);
   }
 
@@ -1276,11 +1455,12 @@
       flush(); // letzte Zeilen (z. B. „Daemon wird beendet …“) noch anzeigen
     }
     if (dom.dialog.open) dom.dialog.close();
+    closePortTaken();
     S.leaseDeadline = null;
     tickLease();
     dom.badge.className = 'badge state-unknown';
-    dom.badge.textContent = 'beendet';
-    dom.badge.title = 'Der Daemon wurde beendet';
+    dom.badge.textContent = 'stopped';
+    dom.badge.title = 'The daemon has been stopped';
     setConn('stopped');
     dom.daemonDown.hidden = false;
     applyControls();
@@ -1294,7 +1474,7 @@
     try {
       st = await api('GET', '/api/status');
     } catch {
-      toast('Daemon nicht erreichbar – zuerst mit ./run.sh bzw. run.bat starten.');
+      toast('Daemon unreachable – start it first with ./run.sh or run.bat.');
       return;
     } finally {
       dom.btnReconnect.disabled = false;
@@ -1338,14 +1518,14 @@
   function applySessions(data) {
     S.sessions = new Map(data.sessions.map((s) => [s.session, s]));
     const keep = dom.sessionSel.value;
-    dom.sessionSel.replaceChildren(option('', 'live (laufend)'));
+    dom.sessionSel.replaceChildren(option('', 'live (running)'));
     for (const s of data.sessions) {
-      let label = `Sitzung ${s.session} · ${fmtDateTime(s.start)} · ${reasonLabel(s)}`;
-      if (s.end === null || s.end === undefined) label += ' · läuft';
+      let label = `Session ${s.session} · ${fmtDateTime(s.start)} · ${reasonLabel(s)}`;
+      if (s.end === null || s.end === undefined) label += ' · running';
       dom.sessionSel.append(option(String(s.session), label));
     }
     if (keep && ![...dom.sessionSel.options].some((o) => o.value === keep)) {
-      dom.sessionSel.append(option(keep, `Sitzung ${keep}`));
+      dom.sessionSel.append(option(keep, `Session ${keep}`));
     }
     dom.sessionSel.value = keep;
   }
@@ -1376,7 +1556,7 @@
   async function mark() {
     if (!S.projectId) return;
     const typed = dom.sendInput.value.trim();
-    const text = typed || `Marker ${new Date().toLocaleTimeString('de-DE')}`;
+    const text = typed || `Marker ${new Date().toLocaleTimeString('en-GB')}`;
     const r = await run(() => api('POST', pq('/api/mark'), { text }));
     if (r && typed) {
       pushHistory(typed);
@@ -1438,7 +1618,7 @@
     // data.lines (bzw. bewusst weggelassen) – der WebSocket setzt genau dahinter fort.
     S.lastSeenId = data.last_id;
     resetLive(data.lines);
-    if (S.live.length === 0 && S.view === 'live') showEmptyHint('Noch keine Zeilen in diesem Projekt.');
+    if (S.live.length === 0 && S.view === 'live') showEmptyHint('No lines in this project yet.');
     loadPorts();
     return true;
   }
@@ -1516,6 +1696,8 @@
         setStatus(msg.status);
       } else if (msg.type === 'cleared') {
         onCleared();
+      } else if (msg.type === 'port_taken') {
+        onPortTaken(pid, msg); // Port an ein anderes Projekt abgegeben: wechseln?
       } else if (msg.type === 'project_deleted') {
         if (msg.moved_to) projectMoved(pid, msg.moved_to); // neue id: dasselbe Projekt weiter zeigen
         else projectGone(pid, S.projectName);
@@ -1525,7 +1707,7 @@
           projectGone(pid, S.projectName); // Projekt gibt es nicht (mehr)
           return;
         }
-        toast(`Live-Strom: ${err.message || 'Fehler'}${err.code ? ` (${err.code})` : ''}`);
+        toast(`Live stream: ${err.message || 'error'}${err.code ? ` (${err.code})` : ''}`);
       } else if (msg.type === 'shutdown') {
         enterStopped();
       }
@@ -1538,7 +1720,7 @@
   }
 
   function historyReset() {
-    toast('Der Daemon hat eine andere History – die Ansicht wird neu geladen.', 'info');
+    toast('The daemon has a different history – reloading the view.', 'info');
     if (S.projectId) selectProject(S.projectId, true);
   }
 
@@ -1599,13 +1781,22 @@
     dom.pdForm.addEventListener('submit', submitProjectDialog);
     dom.pdCancel.addEventListener('click', () => dom.dialog.close());
     dom.pdIdCopy.addEventListener('click', copyProjectId);
+    dom.pdNoPort.addEventListener('change', () => {
+      dom.pdPort.disabled = dom.pdNoPort.checked;
+    });
+    dom.ptYes.addEventListener('click', portTakenYes);
+    dom.ptNo.addEventListener('click', closePortTaken);
+    dom.ptNoSession.addEventListener('click', portTakenNoForSession);
+    dom.ptDialog.addEventListener('close', () => {
+      S.portTaken = null; // auch Escape: wie „No“
+    });
     window.addEventListener('hashchange', () => {
       if (S.stopped) return;
       const ref = hashProject();
       if (!ref) return;
       const p = findProject(ref);
       if (!p) {
-        toast(`Projekt ${ref} gibt es nicht.`);
+        toast(`Project ${ref} does not exist.`);
         setHash(S.projectName);
         return;
       }

@@ -18,7 +18,7 @@ Eine SQLite-Datei für alle Projekte, mit drei Tabellen.
 |---|---|
 | `projects` | `id` (UUID, Primärschlüssel), `name` (eindeutig, ohne Beachtung der Schreibweise: `COLLATE NOCASE`), `port` (leer, solange keiner gesetzt ist), `baud` (Standard 115200), `created` (ISO 8601) |
 | `lines` | eine Zeile je Datensatz: `id` (fortlaufend, `AUTOINCREMENT`, **global** über alle Projekte), `project` (Projekt-`id`), `ts` (ISO 8601, lokale Zeit mit Offset und Millisekunden), `ts_epoch` (Sekunden als Zahl, für `since`/`until`), `session`, `source`, `level`, `device_ms`, `text`, `raw`, `partial` |
-| `sessions` | Primärschlüssel `(project, session)`; `session` (Nummer, je Projekt ab 1), `start`, `end`, `reason`, `boot_reason`, `port`, `first_id`, `last_id` und je Level ein Zähler (`n_debug` … `n_raw`) |
+| `sessions` | Primärschlüssel `(project, session)`; `session` (Nummer, je Projekt ab 1), `start`, `end`, `reason`, `end_reason` (leer, außer die Sitzung endete ohne Nachfolgerin: `port_removed`, `port_taken`), `boot_reason`, `port`, `first_id`, `last_id` und je Level ein Zähler (`n_debug` … `n_raw`) |
 
 Indizes auf `lines(project, id)`, `lines(project, session, id)` und
 `lines(ts_epoch)`. Quelle und Level prüft der Store beim Schreiben gegen die
@@ -27,7 +27,7 @@ globale Konfigurationstabelle gibt es nicht.
 
 ### Schema-Version und Migration
 
-Die Version steht in `PRAGMA user_version` (aktuell 2). Beim Öffnen läuft
+Die Version steht in `PRAGMA user_version` (aktuell 3). Beim Öffnen läuft
 alles in **einer** Transaktion (`BEGIN IMMEDIATE`):
 
 - **Version 0 ohne Tabelle `lines`** (frische Datei): Tabellen und Indizes
@@ -40,8 +40,13 @@ alles in **einer** Transaktion (`BEGIN IMMEDIATE`):
   Zeilen behalten ihre `id`; die `AUTOINCREMENT`-Folge läuft mindestens beim
   höchsten bereits vergebenen Wert weiter, auch wenn die zugehörigen Zeilen
   fehlen.
-- **Version 2:** nichts zu tun.
-- **Jede andere Version:** `SchemaError`; die Datei bleibt unangetastet.
+- **Version 2** (Projekte, aber noch ohne `sessions.end_reason`): Die
+  Migration fügt die Spalte `end_reason` hinzu; vorhandene Sitzungen behalten
+  den Wert „leer“.
+- **Version 3:** nichts zu tun.
+- **Jede andere Version** (auch eine höhere): `SchemaError`; die Datei bleibt
+  unangetastet. Ein älterer Daemon kann eine v3-Datenbank deshalb nicht mehr
+  öffnen ([[decisions]]).
 
 Scheitert ein Schritt, wird zurückgerollt; die Migration ist deshalb
 wiederholbar.
@@ -66,8 +71,16 @@ wiederholbar.
   `create_project` (neue UUID oder die vorgegebene `id`; ein vergebener Name
   oder eine vergebene `id` löst `sqlite3.IntegrityError` aus, den der
   `ProjectManager` als `name_taken` bzw. `id_taken` meldet) und
-  `update_project` (nur die übergebenen Felder).
-- `rekey_project(alt, neu, name, port, baud)` stellt ein Projekt auf eine
+  `update_project` (nur die übergebenen Felder; `clear_port` setzt den Port
+  auf `NULL`).
+- **Port-Übernahme:** `create_project`, `update_project` und `rekey_project`
+  nehmen `take_port_from` (`id` des abgebenden Projekts) an. Dessen Port
+  wird innerhalb derselben Transaktion auf `NULL` gesetzt, in der das
+  Zielprojekt angelegt bzw. geändert wird — beide Änderungen werden
+  gemeinsam festgeschrieben oder gemeinsam zurückgerollt, ein Port hat nie
+  zwei Besitzer.
+- `rekey_project(alt, neu, name, port, baud, clear_port, take_port_from)`
+  stellt ein Projekt auf eine
   andere `id` um: `UPDATE` auf `projects`, `lines` und `sessions` in **einer**
   Transaktion (Name, Port und Baudrate, sofern übergeben, im selben
   Statement). Die Tabellen haben keine Fremdschlüssel; die Zuordnung läuft
@@ -93,6 +106,12 @@ wiederholbar.
 - `start_session` setzt `end` der vorigen Sitzung des Projekts auf jetzt
   (sofern noch offen) und legt die nächste Nummer an (höchste + 1,
   beginnend bei 1).
+- `end_session(projekt, grund)` beendet die laufende Sitzung ohne
+  Nachfolgerin: `end` auf jetzt, `end_reason` auf den Grund (`port_removed`,
+  `port_taken`). Sie bleibt die höchste Sitzung des Projekts
+  (`current_session`); gibt es keine laufende, tut die Methode nichts. Der
+  Monitor ruft sie nach der Konfigurationsänderung auf, nicht innerhalb der
+  Transaktion.
 - `set_boot_reason` schreibt den Boot-Grund in die laufende Sitzung des
   Projekts.
 - Port und Baudrate speichert `update_project`; der Monitor ruft es bei

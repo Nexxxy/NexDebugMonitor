@@ -59,19 +59,19 @@ def read_project_file(path: Path) -> ProjectFile:
     try:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
-        raise ProjectFileError(path, f"nicht lesbar ({exc})") from exc
+        raise ProjectFileError(path, f"not readable ({exc})") from exc
     try:
         data = json.loads(text)
     except ValueError as exc:
-        raise ProjectFileError(path, f"kein gültiges JSON ({exc})") from exc
+        raise ProjectFileError(path, f"not valid JSON ({exc})") from exc
     if not isinstance(data, dict):
-        raise ProjectFileError(path, "muss ein JSON-Objekt mit id und name sein")
+        raise ProjectFileError(path, "must be a JSON object with id and name")
     pid = canonical_uuid(data.get("id"))
     if pid is None:
-        raise ProjectFileError(path, f"id fehlt oder ist keine UUID: {data.get('id')!r}")
+        raise ProjectFileError(path, f"id is missing or not a UUID: {data.get('id')!r}")
     name = data.get("name")
     if not isinstance(name, str) or not name.strip():
-        raise ProjectFileError(path, f"name fehlt oder ist leer: {name!r}")
+        raise ProjectFileError(path, f"name is missing or empty: {name!r}")
     return ProjectFile(path=path, id=pid, name=name.strip())
 
 
@@ -79,7 +79,7 @@ def write_project_file(path: Path, project_id: str, name: str) -> ProjectFile:
     """Projekt-Datei schreiben: UTF-8, eingerückt, LF, Zeilenende am Schluss."""
     pid = canonical_uuid(project_id)
     if pid is None:
-        raise ValueError(f"keine UUID: {project_id!r}")
+        raise ValueError(f"not a UUID: {project_id!r}")
     content = json.dumps({"id": pid, "name": name}, indent=2, ensure_ascii=False) + "\n"
     path.write_text(content, encoding="utf-8", newline="\n")
     return ProjectFile(path=path, id=pid, name=name)

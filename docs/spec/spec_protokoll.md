@@ -104,7 +104,7 @@ Besonderheiten:
   mit dem nächsten Verbindungsaufbau (`connect`).
 
 Jeder Sitzungsbeginn erzeugt eine `system`-Zeile
-`Sitzung <nr> beginnt (<grund>[, reason=<boot_reason>])`; sie ist die erste
+`Session <nr> started (<grund>[, reason=<boot_reason>])`; sie ist die erste
 Zeile der neuen Sitzung.
 
 ### Zuordnung und Zähler
@@ -117,6 +117,12 @@ Zeile der neuen Sitzung.
   fortlaufend. `current` ist die höchste Sitzungsnummer des Projekts.
 - `end` einer Sitzung wird gesetzt, wenn die nächste Sitzung beginnt; die
   laufende (höchste) hat `end: null`.
+- Ohne Nachfolgerin endet eine Sitzung, wenn der Port des Projekts entfernt
+  oder von einem anderen Projekt übernommen wird (`end_reason`
+  `port_removed` bzw. `port_taken`, s. [[spec_rest#Datenobjekte]]). Sie
+  bleibt die höchste Sitzung (`current`); Zeilen, die danach noch im Projekt
+  entstehen (z. B. Marker), gehören weiter zu ihr. Mit dem nächsten
+  Verbindungsaufbau beginnt eine neue Sitzung (`connect`).
 - Die `counts` der Sitzung zählen nur `device`-Zeilen, je Level (einschließlich
   `raw`) — keine `host`- und `system`-Zeilen.
 

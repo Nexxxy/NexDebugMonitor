@@ -14,12 +14,12 @@ Projekts.
 ## `POST /api/shutdown`
 
 Beendet den Daemon geordnet (daemonweit, alle Projekte): schreibt je Projekt
-die `system`-Zeile `Daemon wird beendet (<anlass>)`, schließt alle COM-Ports,
+die `system`-Zeile `Daemon shutting down (<anlass>)`, schließt alle COM-Ports,
 beendet offene `wait`-Aufrufe (Antwort `timeout`) und WebSocket-Verbindungen,
 schließt die Datenbank und beendet den Prozess. Laufende Freigaben enden
 dabei; die Ports bleiben geschlossen.
 
-**Request:** `{ "reason": "Web-UI" }` — optional, Freitext für den
+**Request:** `{ "reason": "web UI" }` — optional, Freitext für den
 Anlass in der `system`-Zeile, Standard `API`.
 
 Ein leerer oder nur aus Leerraum bestehender `reason` wird zu `API`.
@@ -55,6 +55,7 @@ Der Server sendet JSON-Nachrichten, eine je Frame:
 { "type": "cleared" }
 { "type": "project_deleted" }
 { "type": "project_deleted", "moved_to": "<neue id>" }
+{ "type": "port_taken", "port": "COM3", "by": { "id": "<id>", "name": "<name>" } }
 { "type": "error",  "error":  { "code": "invalid_param", "message": "…" } }
 { "type": "shutdown" }
 ```
@@ -73,6 +74,16 @@ Der Server sendet JSON-Nachrichten, eine je Frame:
   `moved_to` mit der neuen `id`; das Projekt besteht unter ihr weiter, der
   Client verbindet sich mit `project=<moved_to>` neu. Beim Löschen fehlt
   `moved_to`.
+- `port_taken` kommt, wenn ein anderes Projekt den Port dieses Projekts per
+  `take_over` übernimmt ([[spec_rest_projekte#Port-Übernahme (take_over)]]):
+  `port` ist der abgegebene Port (in der Schreibweise, in der dieses Projekt
+  ihn konfiguriert hatte), `by` das übernehmende Projekt mit seiner `id` und seinem
+  `name` (beim Umschlüsseln die neue `id`). Die Nachricht folgt auf die
+  `system`-Zeile „Port COM3 handed over to project …“ und die
+  `status`-Nachricht mit Zustand `no_port`, sobald die Übernahme gespeichert
+  ist; die Verbindung bleibt offen. Bloßes Entfernen des Ports
+  (`"port": null`) und eine gescheiterte Übernahme senden kein `port_taken`.
+- Clients ignorieren Nachrichten mit unbekanntem `type`.
 - Bei ungültigen Parametern (fehlendes oder unbekanntes `project`, `after`
   keine Ganzzahl, ungültige Regex, unbekanntes Level oder unbekannte
   Quelle) sendet der Server genau eine `error`-Nachricht und schließt die

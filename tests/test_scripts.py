@@ -61,32 +61,32 @@ def test_ps1_has_utf8_bom(name: str) -> None:
 def test_run_bat_rejects_too_many_args(tmp_path: Path) -> None:
     r = _run("run.bat", "COM3", "115200", "x", env=_env(tmp_path, _free_port()))
     assert r.returncode == 2
-    assert "Aufruf: run.bat" in r.stderr
+    assert "Usage: run.bat" in r.stderr
 
 
 def test_run_bat_rejects_bad_baud(tmp_path: Path) -> None:
-    r = _run("run.bat", "loop://", "schnell", env=_env(tmp_path, _free_port()))
+    r = _run("run.bat", "loop://", "fast", env=_env(tmp_path, _free_port()))
     assert r.returncode == 2
-    assert "Baudrate ist keine positive Zahl: schnell" in r.stderr
+    assert "baud rate is not a positive number: fast" in r.stderr
 
 
 def test_run_bat_rejects_bad_http_port(tmp_path: Path) -> None:
     r = _run("run.bat", env=_env(tmp_path, "70000"))
     assert r.returncode == 2
-    assert "kein gültiger Port: 70000" in r.stderr
+    assert "is not a valid port: 70000" in r.stderr
 
 
 def test_kill_bat_rejects_bad_http_port(tmp_path: Path) -> None:
     r = _run("kill.bat", env=_env(tmp_path, "0815"))
     assert r.returncode == 2
-    assert "kein gültiger Port: 0815" in r.stderr
+    assert "is not a valid port: 0815" in r.stderr
 
 
 def test_kill_bat_without_daemon(tmp_path: Path) -> None:
     port = _free_port()
     r = _run("kill.bat", env=_env(tmp_path, port))
     assert r.returncode == 0, r.stderr
-    assert f"Kein Daemon auf Port {port} — nichts zu tun." in r.stdout
+    assert f"No daemon on port {port} — nothing to do." in r.stdout
 
 
 def test_kill_bat_leaves_foreign_listener_alone(tmp_path: Path) -> None:
@@ -110,8 +110,8 @@ def test_kill_bat_leaves_foreign_listener_alone(tmp_path: Path) -> None:
         assert listener.stdout.readline().strip() == "ready"
         r = _run("kill.bat", env=_env(tmp_path, port))
         assert r.returncode == 1
-        assert "kein dbgmon-Daemon, nicht beendet" in r.stderr
-        assert f"Port {port} ist weiterhin belegt" in r.stderr
+        assert "not a dbgmon daemon, not stopped" in r.stderr
+        assert f"port {port} is still in use" in r.stderr
         assert listener.poll() is None
     finally:
         listener.kill()

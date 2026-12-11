@@ -70,9 +70,10 @@ enthält nur `id` und `name`:
   nur noch sicher, dass der Daemon es kennt. Soll ein neues Projekt eine
   vorgegebene `id` bekommen: `dbgmon project add wetter --id <uuid> --port COM3`.
 - **`init` ist wiederholbar.** Gibt es das Projekt mit dieser `id` schon,
-  bleibt es unverändert (Hinweis „Projekt gab es schon“). Gibst du `--port`
+  bleibt es unverändert (Zeile „Daemon: project already existed“). Gibst du `--port`
   oder `--baud` an, trägt `init` sie beim vorhandenen Projekt nach, z. B.
-  nach einem Portwechsel: `dbgmon init --port COM5`. Ein `NAME`, der vom
+  nach einem Portwechsel: `dbgmon init --port COM5`. Hält ein anderes Projekt
+  den Port, siehe [[#3. Board war vorher ein anderes Projekt]]. Ein `NAME`, der vom
   `name` der Datei abweicht, ist ein Fehler (Exit 4); die Datei überschreibt
   `init` nie.
 - **Danach brauchen alle Befehle kein `-p`**, solange du im Repo (oder
@@ -122,11 +123,74 @@ wechseln selbst auf die neue `id`. Per `curl.exe`:
 curl.exe -s -X PATCH http://127.0.0.1:3333/api/projects/wetter -H "Content-Type: application/json" -d "{\"id\":\"6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33\"}"
 ```
 
-Die Web-UI zeigt die `id` im Dialog „Projekt ändern“ (Knopf „Kopieren“); beim
+Die Web-UI zeigt die `id` im Dialog „Edit project <name>“ (Knopf „Copy“); beim
 Anlegen kannst du dort eine `id` vorgeben. Die Histories der Rechner
 gleichen sich nicht ab.
 
-## 3. Prüfen, ob der Monitor läuft
+## 3. Board war vorher ein anderes Projekt
+
+Ein Board wechselt das Firmware-Projekt (neues Repo, eigene `.dbgmon.json`),
+der COM-Port bleibt. Der Daemon kennt den Port aber noch beim alten Projekt,
+und ein Port gehört höchstens einem Projekt. Das neue Projekt muss ihn
+**übernehmen**:
+
+```sh
+cd D:\projekte\arduino\<neues-firmware-repo>
+dbgmon init --port COM3 --take-over                  # Projekt entsteht neu oder gab es schon
+dbgmon project set pet-hwtest --port COM3 --take-over   # gleichwertig, für ein Projekt, das der Daemon schon kennt
+```
+
+Du musst das alte Projekt dafür nicht kennen. Ohne `--take-over` ändert sich
+nichts: Der Befehl endet mit Exit 4 und nennt das haltende Projekt samt
+fertigem Befehl, etwa:
+
+```text
+dbgmon: error: Port COM3 is already configured in project PV-EINK — take it over with: dbgmon init --port COM3 --take-over
+```
+
+Was bei der Übernahme passiert:
+
+- Das alte Projekt schließt den Port und schreibt in seine History die Zeile
+  „Port COM3 handed over to project <neu>“. Es steht danach im Zustand
+  `no_port` (ohne Port, ohne Wiederholungen), seine laufende Sitzung endet
+  mit dem Grund `port_taken` (`dbgmon sessions -p <alt>` zeigt ihn in
+  Klammern hinter dem Ende). Zeilen, Sitzungen und Baudrate bleiben erhalten.
+- Das neue Projekt schreibt „Port COM3 taken over from project <alt>“, öffnet
+  den Port und beginnt eine neue Sitzung. Die CLI meldet die Übernahme auf
+  stderr. Lässt sich der Port nicht öffnen (z. B. hält ihn ein anderes
+  Programm), steht das neue Projekt auf `connecting`; die Zuordnung bleibt
+  trotzdem umgezogen.
+- Zeigt eine offene Web-UI gerade das alte Projekt, bietet sie per Popup den
+  Wechsel zum neuen an ([[howto_betrieb#Port entfernen und übernehmen]]).
+- Das alte Projekt bekommt den Port später mit
+  `dbgmon project set <alt> --port COM3 --take-over` zurück.
+
+**Übernimm nur, wenn das alte Projekt den Port nicht mehr braucht:** Die
+Übernahme trennt dessen Verbindung. Frage vorher den Nutzer, wenn du nicht
+sicher bist, ob dort noch jemand mitliest. Soll das alte Projekt den Port von
+sich aus abgeben, entferne ihn dort und lege ihn ohne Flag am neuen an:
+
+```sh
+dbgmon project set PV-EINK --no-port                 # altes Projekt: no_port
+dbgmon init --port COM3
+```
+
+Per `curl.exe` entspricht dem ein `PATCH` mit `take_over` bzw.
+`"port": null`:
+
+```sh
+curl.exe -s -X PATCH http://127.0.0.1:3333/api/projects/pet-hwtest -H "Content-Type: application/json" -d "{\"port\":\"COM3\",\"take_over\":true}"
+```
+
+**Läuft auf dem alten Projekt gerade ein Flash**, ist sein Port
+`released`. Die Übernahme endet dann mit 409 `port_released` (CLI: Exit 4,
+Meldung mit dem Projektnamen) und ändert nichts, damit der Flash nicht
+abbricht. Warte, bis er fertig ist (das Flash-Werkzeug holt den Port zurück),
+und wiederhole den Befehl. In der Web-UI fragt der Dialog bei belegtem Port
+„COM3 belongs to X. Take over?“; „Edit project“ und „Apply“ in der
+Steuerleiste verhalten sich gleich.
+
+## 4. Prüfen, ob der Monitor läuft
 
 ```sh
 curl.exe -s --max-time 2 http://127.0.0.1:3333/api/status
@@ -136,9 +200,9 @@ dbgmon status                                    # Projekt aus .dbgmon.json; ohn
 Kommt keine Antwort, arbeite ohne Monitor weiter (nicht selbst starten, der
 Nutzer startet ihn). Mit Antwort listet `projects` alle Projekte; `state` und
 `port` zeigen je Projekt, ob das Board verbunden ist; `state` ist
-`connected`, `connecting` oder `released`.
+`connected`, `connecting`, `released` oder `no_port` (Projekt ohne Port).
 
-## 4. Mitlesen
+## 5. Mitlesen
 
 ```sh
 dbgmon tail -n 50                                # die letzten 50 Zeilen
@@ -151,7 +215,7 @@ curl.exe -s "http://127.0.0.1:3333/api/lines?project=wetter&session=current&leve
 Mit `--json` (vor oder nach dem Befehl) liefert die CLI JSON, eine Zeile je
 Datensatz. `dbgmon tail -f` liest live weiter und endet mit Strg+C.
 
-## 5. Eine Stelle markieren und ab dort lesen
+## 6. Eine Stelle markieren und ab dort lesen
 
 Schreibe einen Marker, bevor du etwas auslöst; seine `id` ist der Startpunkt
 für spätere Abfragen:
@@ -161,7 +225,7 @@ dbgmon --json mark "Test WLAN startet"           # Antwort enthält "line": {"id
 dbgmon lines --after 4711
 ```
 
-## 6. Auf eine Ausgabe warten
+## 7. Auf eine Ausgabe warten
 
 ```sh
 dbgmon wait "WiFi connected" --timeout 20 --fail-on-error
@@ -183,7 +247,7 @@ curl.exe -s -G http://127.0.0.1:3333/api/wait -d project=wetter --data-urlencode
 Wird das Projekt während des Wartens gelöscht oder umgeschlüsselt, endet
 `wait` mit `timeout`.
 
-## 7. Flashen
+## 8. Flashen
 
 Flash-Werkzeuge brauchen den COM-Port exklusiv. `dbgmon flash` gibt ihn
 dafür frei und holt ihn danach immer zurück:
@@ -223,7 +287,7 @@ Die `release`-Antwort nennt in `project` die `id` des freigegebenen Projekts
 Bricht das Flashen ab, holt der Daemon den Port nach Ablauf der Freigabe
 selbst zurück.
 
-## 8. Board zurücksetzen und Start abwarten
+## 9. Board zurücksetzen und Start abwarten
 
 ```sh
 dbgmon reset
@@ -234,7 +298,7 @@ dbgmon wait "setup done" --timeout 30 --fail-on-error
 beginnt damit eine neue Sitzung des Projekts; `dbgmon sessions --last 3` zeigt
 deren Grund.
 
-## 9. Verlauf löschen
+## 10. Verlauf löschen
 
 `dbgmon clear` löscht **alle** Zeilen und Sitzungen des Projekts endgültig
 und fragt vorher nach; in Skripten und ohne Terminal braucht es `--yes`:
@@ -262,11 +326,16 @@ als `--after` brauchbar.
 - Einrichtung (einmal je Rechner, Daemon muss laufen): `dbgmon init --port COMx`.
   Fehlt `.dbgmon.json` noch, legt `init NAME --port COMx` sie an (danach
   einchecken).
-- Meldet ein Befehl „kein Projekt angegeben“ oder 404 `not_found` mit dem
+- Meldet ein Befehl „no project given“ oder 404 `not_found` mit dem
   Hinweis auf `dbgmon init`: Der Daemon kennt das Projekt nicht →
   `dbgmon init --port COMx`. Meldet `init` `name_taken`, gibt es ein gleichnamiges
   Projekt mit anderer `id`: `dbgmon project set <name> --id <id aus .dbgmon.json>`
   (History bleibt erhalten) — nur nach Rückfrage beim Nutzer.
+- Meldet `init` (oder `project set`) Exit 4 mit „Port COMx is already
+  configured in project …“, hat ein anderes Projekt den Port. Die Übernahme
+  (`--take-over`) trennt die Verbindung dieses Projekts — **nur nach
+  Rückfrage beim Nutzer** ausführen, nie von sich aus. Meldet der Daemon
+  `port_released`, läuft dort gerade ein Flash: später wiederholen.
 - Logs lesen: `dbgmon tail -n 50`, gezielt `dbgmon lines --session current --level warn`.
 - Auf Ausgaben warten: `dbgmon wait "<Regex>" --timeout 20 --fail-on-error`
   (Exit 0 Treffer, 1 Timeout, 2 Fehlschlag).
@@ -281,7 +350,7 @@ als `--after` brauchbar.
 
 - **`dbgmon` meldet Exit 3:** Der Daemon läuft nicht oder unter anderer
   Adresse (`DBGMON_URL`) — [[howto_betrieb]].
-- **`dbgmon` meldet „kein Projekt angegeben“ (Exit 4):** Weder `-p` noch
+- **`dbgmon` meldet „no project given“ (Exit 4):** Weder `-p` noch
   `DBGMON_PROJECT` noch eine `.dbgmon.json` ab dem aktuellen Verzeichnis
   aufwärts liefern ein Projekt. Wechsle ins Firmware-Repo, richte es mit
   `dbgmon init` ein ([[#1. Projekt einrichten]]) oder gib `-p NAME` an; die
@@ -300,13 +369,27 @@ als `--after` brauchbar.
 - **`dbgmon init` meldet, `NAME` weiche vom `name` der Datei ab (Exit 4):**
   Lass `NAME` weg, oder ändere `name` in der Datei bewusst (auf allen
   Rechnern).
-- **Meldung „Projekt-Datei … ist ungültig“ (Exit 4):** `.dbgmon.json` ist
+- **Meldung „project file … is invalid“ (Exit 4):** `.dbgmon.json` ist
   kein JSON-Objekt, hat keine gültige `id` (UUID, 8-4-4-4-12) oder keinen
   `name`. Stelle sie aus git wieder her, statt sie zu löschen — ein neues
   `init` erzeugt eine **neue** `id`, die nicht mehr zu den anderen Rechnern
   passt.
+- **`dbgmon init`, `project add` oder `project set` melden `port_in_use`
+  (Exit 4):** Ein anderes Projekt hat den Port konfiguriert (die Meldung
+  nennt es). Gehört der Port jetzt zu diesem Projekt, wiederhole den Befehl
+  mit `--take-over` ([[#3. Board war vorher ein anderes Projekt]]); sonst
+  nimm einen anderen Port.
+- **Meldung `port_released` (Exit 4) bei `--take-over`:** Das Projekt, das den
+  Port hält, hat ihn gerade freigegeben (Flash läuft). Warte, bis er wieder
+  geöffnet ist (`dbgmon status -p <alt>`), und wiederhole den Befehl.
 - **`send`/`reset` melden 409 `port_not_connected`:** Der Port ist
-  freigegeben oder belegt; `dbgmon status` zeigt den Zustand,
-  `dbgmon acquire` holt den Port zurück.
+  freigegeben oder belegt, oder das Projekt hat keinen Port (`no_port`);
+  `dbgmon status` zeigt den Zustand, `dbgmon acquire` holt einen
+  freigegebenen Port zurück, einen fehlenden setzt `dbgmon project set <name>
+  --port COMx`.
+- **`acquire`/`release` melden 409 `no_port_configured`:** Das Projekt hat
+  keinen Port (Zustand `no_port`), z. B. weil ein anderes Projekt ihn
+  übernommen hat. Setze ihn mit `dbgmon init --port COMx` bzw.
+  `dbgmon project set <name> --port COMx`.
 - **Zeilen ohne Level:** Das Board gibt mit `Serial.print` aus, nicht über
   die Lib-Kanäle; sie erscheinen als `raw` ([[spec_protokoll]]).

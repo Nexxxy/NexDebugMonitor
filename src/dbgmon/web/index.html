@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="de">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -12,33 +12,33 @@
   <header id="top">
     <div class="bar status-bar">
       <span class="brand">debugMonitor</span>
-      <span id="state-badge" class="badge state-unknown">unbekannt</span>
+      <span id="state-badge" class="badge state-unknown">unknown</span>
       <span id="port-info" class="info"></span>
       <span id="session-info" class="info"></span>
       <span id="lease-info" class="lease" hidden></span>
       <span id="last-error" class="last-error" hidden></span>
       <span class="spacer"></span>
-      <span id="daemon-conn" class="conn conn-connecting">Daemon: verbinde …</span>
+      <span id="daemon-conn" class="conn conn-connecting">Daemon: connecting …</span>
       <span id="version" class="muted"></span>
       <span class="divider"></span>
       <button id="btn-shutdown" type="button" class="danger shutdown"
-              title="Daemon beenden – gibt alle COM-Ports frei (Neustart mit ./run.sh bzw. run.bat)">Daemon beenden</button>
+              title="Stop the daemon – releases all COM ports (restart with ./run.sh or run.bat)">Stop daemon</button>
     </div>
 
     <div class="bar controls">
       <span class="project-pick">
-        <label for="project-select">Projekt</label>
+        <label for="project-select">Project</label>
         <span id="project-dot" class="dot state-unknown" aria-hidden="true"></span>
-        <select id="project-select" title="Projekt wählen"></select>
+        <select id="project-select" title="Select project"></select>
       </span>
-      <button id="btn-project-add" type="button" class="icon" title="Projekt anlegen" aria-label="Projekt anlegen">&#xFF0B;</button>
-      <button id="btn-project-edit" type="button" class="icon" title="Projekt ändern (Name, Port, Baudrate)" aria-label="Projekt ändern">&#x270E;</button>
-      <button id="btn-project-delete" type="button" class="icon danger" title="Projekt samt Zeilen und Sitzungen löschen" aria-label="Projekt löschen">&#x1F5D1;</button>
+      <button id="btn-project-add" type="button" class="icon" title="Create project" aria-label="Create project">&#xFF0B;</button>
+      <button id="btn-project-edit" type="button" class="icon" title="Edit project (name, port, baud rate)" aria-label="Edit project">&#x270E;</button>
+      <button id="btn-project-delete" type="button" class="icon danger" title="Delete project with its lines and sessions" aria-label="Delete project">&#x1F5D1;</button>
       <span class="divider"></span>
       <label>Port
         <select id="port-select"></select>
       </label>
-      <button id="ports-refresh" type="button" title="Portliste neu laden">&#x21bb;</button>
+      <button id="ports-refresh" type="button" title="Reload port list">&#x21bb;</button>
       <label>Baud
         <input id="baud-input" type="number" min="1" step="1" list="baud-list" class="num-wide">
       </label>
@@ -53,18 +53,18 @@
         <option value="460800"></option>
         <option value="921600"></option>
       </datalist>
-      <button id="config-apply" type="button" title="Port und Baudrate des Projekts setzen (öffnet den Port neu)">Übernehmen</button>
+      <button id="config-apply" type="button" title="Set the project's port and baud rate (reopens the port)">Apply</button>
       <span class="divider"></span>
-      <label title="Dauer der Freigabe in Sekunden (1–3600)">Timeout (s)
+      <label title="Release duration in seconds (1–3600)">Timeout (s)
         <input id="release-timeout" type="number" min="1" max="3600" step="1" value="120" class="num">
       </label>
-      <button id="btn-release" type="button" title="Port freigeben, z. B. zum Flashen">Freigeben</button>
-      <button id="btn-acquire" type="button" title="Freigabe beenden, Port wieder öffnen">Zurückholen</button>
+      <button id="btn-release" type="button" title="Release the port, e.g. for flashing">Release</button>
+      <button id="btn-acquire" type="button" title="End the release, reopen the port">Acquire</button>
       <span class="divider"></span>
-      <button id="btn-reset" type="button" class="danger" title="Board über RTS zurücksetzen">Reset</button>
+      <button id="btn-reset" type="button" class="danger" title="Reset the board via RTS">Reset</button>
       <span class="divider"></span>
       <button id="btn-clear" type="button" class="danger"
-              title="Alle Zeilen und Sitzungen des Projekts endgültig löschen">Clear</button>
+              title="Permanently delete all lines and sessions of the project">Clear</button>
     </div>
 
     <div class="bar filters">
@@ -77,17 +77,17 @@
         <label class="lvl-raw"><input type="checkbox" data-level="raw" checked> raw</label>
       </fieldset>
       <fieldset id="source-filter">
-        <legend>Quelle</legend>
+        <legend>Source</legend>
         <label><input type="checkbox" data-source="device" checked> Board</label>
         <label><input type="checkbox" data-source="host" checked> PC</label>
         <label><input type="checkbox" data-source="system" checked> System</label>
       </fieldset>
-      <label class="search">Suche
+      <label class="search">Search
         <input id="search" type="search" spellcheck="false" autocomplete="off"
-               placeholder="Regex auf den Text, (?i) am Anfang = ohne Groß/Klein">
+               placeholder="Regex on the text, leading (?i) = case-insensitive">
       </label>
       <span id="search-error" class="search-error" hidden></span>
-      <label>Ansicht
+      <label>View
         <select id="session-select"></select>
       </label>
       <span class="spacer"></span>
@@ -96,27 +96,27 @@
   </header>
 
   <div id="daemon-down" class="daemon-down" role="alert" hidden>
-    <strong>Daemon beendet.</strong>
-    <span>Alle COM-Ports sind freigegeben, die Web-UI hat keine Verbindung mehr. Neustart mit
-      <code>./run.sh</code> bzw. <code>run.bat</code>, danach „Erneut verbinden“.</span>
-    <button id="btn-reconnect" type="button">Erneut verbinden</button>
+    <strong>Daemon stopped.</strong>
+    <span>All COM ports have been released, the web UI is no longer connected. Restart with
+      <code>./run.sh</code> or <code>run.bat</code>, then "Reconnect".</span>
+    <button id="btn-reconnect" type="button">Reconnect</button>
   </div>
 
   <div id="no-project" class="no-project" role="status" hidden>
-    <strong>Kein Projekt.</strong>
-    <span>Ein Projekt bündelt eine serielle Verbindung mit ihren Zeilen und Sitzungen. Anlegen hier
-      oder per CLI mit <code>dbgmon project add NAME --port COMx</code>.</span>
-    <button id="btn-create-first" type="button">Projekt anlegen</button>
+    <strong>No project.</strong>
+    <span>A project bundles a serial connection with its lines and sessions. Create one here
+      or via CLI with <code>dbgmon project add NAME --port COMx</code>.</span>
+    <button id="btn-create-first" type="button">Create project</button>
   </div>
 
   <div id="view-banner" class="view-banner" hidden>
     <span id="view-banner-text"></span>
-    <button id="back-live" type="button">Zurück zu live</button>
+    <button id="back-live" type="button">Back to live</button>
   </div>
 
   <main id="log-wrap">
     <div class="row head" aria-hidden="true">
-      <span>id</span><span>Uhrzeit</span><span>Level</span><span>device_ms</span><span>Text</span>
+      <span>id</span><span>Time</span><span>Level</span><span>device_ms</span><span>Text</span>
     </div>
     <div id="log"></div>
   </main>
@@ -124,41 +124,56 @@
   <button id="new-lines" class="new-lines" type="button" hidden></button>
 
   <footer class="bar send-bar">
-    <label class="send-label" for="send-input">Senden</label>
+    <label class="send-label" for="send-input">Send</label>
     <input id="send-input" type="text" spellcheck="false" autocomplete="off"
-           placeholder="Text ans Board – Enter sendet, ↑/↓ blättert im Verlauf">
-    <label>Zeilenende
+           placeholder="Text to the board – Enter sends, ↑/↓ browses history">
+    <label>Line ending
       <select id="eol-select">
         <option value="crlf">CRLF</option>
         <option value="lf">LF</option>
-        <option value="none">keins</option>
+        <option value="none">none</option>
       </select>
     </label>
-    <button id="btn-send" type="button">Senden</button>
-    <button id="btn-mark" type="button" title="Text als Marker in die History schreiben (wird nicht gesendet)">Marker</button>
+    <button id="btn-send" type="button">Send</button>
+    <button id="btn-mark" type="button" title="Write the text as a marker into the history (not sent)">Marker</button>
   </footer>
 
   <dialog id="project-dialog" aria-labelledby="pd-title">
     <form id="project-form" method="dialog">
-      <h2 id="pd-title">Projekt anlegen</h2>
+      <h2 id="pd-title">Create project</h2>
       <label for="pd-name">Name</label>
       <input id="pd-name" type="text" maxlength="40" required spellcheck="false" autocomplete="off"
-             placeholder="z. B. wetterstation">
+             placeholder="e.g. weatherstation">
       <label for="pd-port">Port</label>
       <input id="pd-port" type="text" list="pd-port-list" spellcheck="false" autocomplete="off">
       <datalist id="pd-port-list"></datalist>
+      <label id="pd-no-port-row" class="pd-check" title="Close and remove the port (state no_port)" hidden>
+        <input id="pd-no-port" type="checkbox"> no port (remove port)</label>
       <label for="pd-baud">Baud</label>
       <input id="pd-baud" type="number" min="1" step="1" list="baud-list" class="num-wide">
       <label id="pd-id-label" for="pd-id">ID (optional, UUID)</label>
       <div class="pd-id-row">
         <input id="pd-id" type="text" maxlength="36" spellcheck="false" autocomplete="off"
-               placeholder="leer = neue UUID erzeugen">
-        <button id="pd-id-copy" type="button" class="icon" title="ID in die Zwischenablage kopieren" hidden>Kopieren</button>
+               placeholder="empty = generate a new UUID">
+        <button id="pd-id-copy" type="button" class="icon" title="Copy ID to the clipboard" hidden>Copy</button>
       </div>
       <p id="pd-error" class="dialog-error" role="alert" hidden></p>
       <div class="dialog-buttons">
-        <button id="pd-cancel" type="button">Abbrechen</button>
-        <button id="pd-submit" type="submit">Anlegen</button>
+        <button id="pd-cancel" type="button">Cancel</button>
+        <button id="pd-submit" type="submit">Create</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="port-taken-dialog" aria-labelledby="pt-title" aria-describedby="pt-text">
+    <form id="port-taken-form" method="dialog">
+      <h2 id="pt-title">Port taken over</h2>
+      <p id="pt-text" class="dialog-text"></p>
+      <div class="dialog-buttons">
+        <button id="pt-no-session" type="button"
+                title="Do not ask again in this browser tab – only show a notice">No for this session</button>
+        <button id="pt-no" type="button">No</button>
+        <button id="pt-yes" type="button">Yes</button>
       </div>
     </form>
   </dialog>

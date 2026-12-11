@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from .link import Link, LinkError, SerialFactory, open_serial
+from .link import NO_PORT_TEXT, Link, LinkError, SerialFactory, open_serial
 from .parser import REASON_CLEAR, REASON_CONNECT, LineParser, ParsedLine
 from .store import DEFAULT_BAUD, Store, iso
 
@@ -26,7 +26,7 @@ log = logging.getLogger(__name__)
 Listener = Callable[[str, dict[str, Any]], None]
 
 COMMAND_TIMEOUT_S = 10.0
-CLEARED_TEXT = "Verlauf gelöscht"
+CLEARED_TEXT = "History cleared"
 
 
 class Monitor:
@@ -52,12 +52,12 @@ class Monitor:
 
     # ------------------------------------------------------------------ Lebenszyklus
 
-    def start(self, note: str = "Daemon gestartet") -> None:
+    def start(self, note: str = "Daemon started") -> None:
         st = self.link.status()
         if st.port is None:
-            self._system(f"{note}, kein Port konfiguriert", "warn")
+            self._system(f"{note}, {NO_PORT_TEXT}", "info")
         else:
-            self._system(f"{note}, Port {st.port} mit {st.baud} Baud", "info")
+            self._system(f"{note}, port {st.port} at {st.baud} baud", "info")
         self.link.start()
 
     def stop(self) -> None:
@@ -71,7 +71,7 @@ class Monitor:
 
     def announce_shutdown(self, reason: str) -> dict[str, Any]:
         """system-Zeile vor dem Beenden über ``POST /api/shutdown``."""
-        return self._system(f"Daemon wird beendet ({reason})", "info")
+        return self._system(f"Daemon shutting down ({reason})", "info")
 
     def add_listener(self, fn: Listener) -> None:
         self._listeners.append(fn)
@@ -105,6 +105,11 @@ class Monitor:
         return self.link.status().port
 
     @property
+    def state(self) -> str:
+        """Port-Zustand (``connected``, ``connecting``, ``released``, ``no_port``)."""
+        return self.link.status().state
+
+    @property
     def open_port(self) -> str | None:
         """Port, der gerade offen ist, sonst ``None``."""
         return self.link.status().open_port
@@ -124,8 +129,39 @@ class Monitor:
         """Port/Baud im Projekt speichern und die Verbindung neu öffnen."""
         self._check_open()
         self.store.update_project(self.project_id, port=port, baud=baud)
-        self.link.configure(port, baud).result(COMMAND_TIMEOUT_S)
+        return self.apply_config(port, baud)
+
+    def apply_config(
+        self, port: str | None = None, baud: int | None = None, note: str | None = None
+    ) -> dict[str, Any]:
+        """Verbindung mit neuem Port/Baud neu öffnen (gespeichert hat der Aufrufer).
+
+        ``note`` erscheint als system-Zeile vor der Konfigurationszeile.
+        """
+        self._check_open()
+        self.link.configure(port, baud, note).result(COMMAND_TIMEOUT_S)
         return self.status()
+
+    def drop_port(
+        self, note: str | None = None, baud: int | None = None, refuse_released: bool = False
+    ) -> dict[str, Any]:
+        """Port schließen und entfernen (Zustand ``no_port``); gespeichert hat der Aufrufer.
+
+        ``refuse_released``: hat das Projekt den Port gerade freigegeben, ändert sich nichts
+        (``LinkError(port_released)``) — die Prüfung läuft atomar im Link-Thread.
+        """
+        self._check_open()
+        self.link.drop_port(note, baud, refuse_released).result(COMMAND_TIMEOUT_S)
+        return self.status()
+
+    def end_session(self, reason: str) -> int | None:
+        """Laufende Sitzung ohne Nachfolgerin beenden (``end_reason``), s. ``Store.end_session``."""
+        with self._lock:
+            return self.store.end_session(self.project_id, reason)
+
+    def note(self, text: str) -> dict[str, Any]:
+        """system-Zeile (``info``) in den Verlauf des Projekts."""
+        return self._system(text, "info")
 
     def release(self, timeout_s: float, port: str | None = None) -> bool:
         self._check_open()
@@ -188,7 +224,7 @@ class Monitor:
 
     def _check_open(self) -> None:
         if self._closed:
-            raise LinkError("not_found", f"Projekt {self.name} wurde gelöscht")
+            raise LinkError("not_found", f"Project {self.name} was deleted")
 
     def _guarded(self, produce: Callable[[], list[ParsedLine]]) -> None:
         try:
@@ -196,7 +232,7 @@ class Monitor:
                 for pl in produce():
                     self._handle_parsed(pl)
         except Exception:  # der Lese-Thread darf nicht sterben
-            log.exception("Fehler beim Verarbeiten empfangener Daten")
+            log.exception("Error processing received data")
 
     def _handle_parsed(self, pl: ParsedLine) -> None:
         with self._lock:
@@ -212,7 +248,7 @@ class Monitor:
         with self._lock:
             nr = self.store.start_session(self.project_id, reason, port, boot_reason)
             detail = f"{reason}, reason={boot_reason}" if boot_reason else reason
-            self._system(f"Sitzung {nr} beginnt ({detail})", "info")
+            self._system(f"Session {nr} started ({detail})", "info")
             self._publish("status", self.status())
 
     def _system(self, text: str, level: str) -> dict[str, Any]:
@@ -230,7 +266,7 @@ class Monitor:
             try:
                 fn(kind, payload)
             except Exception:
-                log.exception("Listener-Fehler")
+                log.exception("Listener error")
 
 
 __all__ = ["CLEARED_TEXT", "COMMAND_TIMEOUT_S", "LinkError", "Monitor"]

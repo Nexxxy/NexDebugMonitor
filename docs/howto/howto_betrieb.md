@@ -62,10 +62,10 @@ kannst; aus einer Konsole aufgerufen, kehren die Skripte sofort zurück.
 
 COM-Port und Baudrate gelten für das Projekt aus `DBGMON_PROJECT`, sonst für
 das Projekt `default`; es wird angelegt, falls es fehlt. Ohne Argumente
-nimmt jedes Projekt seinen gespeicherten Port; hat ein Projekt keinen, läuft
-es im Zustand `connecting` und wartet, bis du in der Web-UI oder per
-`dbgmon project set` einen Port setzt. Gibt es noch gar kein Projekt, legt
-der Daemon `default` an.
+nimmt jedes Projekt seinen gespeicherten Port; hat ein Projekt keinen, steht
+es im Zustand `no_port` (der Daemon öffnet nichts und versucht nichts erneut)
+und wartet, bis du in der Web-UI oder per `dbgmon project set` einen Port
+setzt. Gibt es noch gar kein Projekt, legt der Daemon `default` an.
 
 ### Umgebungsvariablen
 
@@ -113,6 +113,8 @@ Projekt, nennt der Befehl alle drei und listet die vorhandenen Projekte.
 uv run dbgmon projects                                   # alle Projekte
 uv run dbgmon project add wetter --port COM5 --baud 115200
 uv run dbgmon project set wetter --port COM7             # Port ändern (öffnet neu)
+uv run dbgmon project set wetter --port COM3 --take-over # Port von einem anderen Projekt übernehmen
+uv run dbgmon project set wetter --no-port               # Port entfernen (Zustand no_port)
 uv run dbgmon project set wetter --name wetterstation    # umbenennen
 uv run dbgmon project rm wetterstation                   # löschen, fragt nach
 export DBGMON_PROJECT=wetterstation                      # Vorgabe für -p
@@ -124,6 +126,44 @@ uv run dbgmon status -p wetterstation                    # Felder eines Projekts
 
 `dbgmon config` gibt es nicht mehr: Port und Baudrate setzt `project set`
 (oder die Web-UI).
+
+### Port entfernen und übernehmen
+
+Ein COM-Port gehört höchstens einem Projekt (`loop://`-Ports sind
+ausgenommen).
+
+- **Port entfernen:** `dbgmon project set <projekt> --no-port` schließt den
+  Port und lässt das Projekt im Zustand `no_port` stehen. Zeilen, Sitzungen
+  und Baudrate bleiben. Die laufende Sitzung endet mit dem Grund
+  `port_removed`. Hatte das Projekt keinen Port, passiert nichts. `--no-port`
+  zusammen mit `--port` ist ein Parameterfehler (Exit 4). In der Web-UI
+  setzt du im Dialog „Edit project“ die Checkbox „no port (remove port)“.
+- **Port übernehmen:** Ein Port, den ein anderes Projekt hält, lässt sich nur
+  mit `--take-over` (bei `project add`, `project set` und `dbgmon init`)
+  setzen. Ohne Flag endet der Befehl mit Exit 4 und nennt das haltende Projekt
+  samt fertigem Befehl. Mit Flag gibt das haltende Projekt den Port ab
+  (Zustand `no_port`, Sitzungsgrund `port_taken`, die History bleibt), und
+  das neue öffnet ihn. Das trennt die Verbindung des anderen Projekts — tu
+  es nur, wenn es den Port nicht mehr braucht. Der Ablauf für Firmware-Projekte
+  steht in [[howto_esp32#3. Board war vorher ein anderes Projekt]].
+- **Während eines Flashs** (das haltende Projekt hat den Port freigegeben,
+  Zustand `released`) lehnt der Daemon die Übernahme mit `port_released` ab
+  (Exit 4), damit der Flash nicht abbricht. Wiederhole den Befehl, sobald der
+  Port wieder verbunden ist.
+- **Web-UI:** Belegt ein anderes Projekt den Port, fragt die UI beim Anlegen,
+  Ändern und über „Apply“ in der Steuerleiste „COM3 belongs to X. Take
+  over?“. Bei „OK“ übernimmt sie den Port, bei „Abbrechen“ ändert sich nichts.
+- **Port von außen weggenommen:** Übernimmt ein anderes Projekt (per CLI, API
+  oder in einem anderen Tab) den Port des Projekts, das die UI gerade zeigt,
+  öffnet sie ein Popup „Port COM3 was taken over by project X. Switch to X?“
+  mit drei Knöpfen. „Yes“ wechselt zum übernehmenden Projekt, „No“ (oder
+  Escape) lässt die Ansicht stehen, „No for this session“ unterdrückt das
+  Popup für diesen Browser-Tab, bis du ihn schließt (danach erscheint nur noch
+  ein Hinweis; ein anderer Tab fragt weiter). Übernimmst du den Port selbst in
+  diesem Tab, bleibt das Popup aus.
+
+Ein Projekt ohne Port (`no_port`) kann weder `send`, `reset`, `acquire` noch
+`release`; setze zuerst einen Port.
 
 ### Projekt-ID und mehrere Rechner
 
@@ -138,7 +178,7 @@ uv run dbgmon project set wetter --id 6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33
 ```
 
 - `project add --id …` ist idempotent: Gibt es die `id` schon, bleibt das
-  Projekt unverändert (Hinweis „Projekt gibt es schon“, Exit 0). Ist der Name
+  Projekt unverändert (Hinweis „project already exists (id …) — unchanged“, Exit 0). Ist der Name
   schon an ein Projekt mit anderer `id` vergeben, endet `add` mit
   `name_taken` und nennt den passenden `project set`-Befehl.
 - `project set … --id …` **schlüsselt um**: Projekt, Zeilen und Sitzungen
@@ -155,9 +195,9 @@ mit der `id` an, die man einchecken kann. Das Vorgehen auf einem zweiten PC
 
 In der Web-UI wählst du das Projekt im Dropdown links in der Steuerleiste; die
 Knöpfe daneben legen Projekte an, ändern sie oder löschen sie (mit Rückfrage).
-Der Dialog hat ein Feld „ID“: Beim Anlegen kannst du eine UUID vorgeben (leer:
+Der Dialog hat ein Feld „ID (optional, UUID)“: Beim Anlegen kannst du eine UUID vorgeben (leer:
 der Daemon erzeugt eine; gibt es die `id` schon, bleibt das Projekt
-unverändert); beim Ändern zeigt es die `id` nur an, ein Knopf kopiert sie.
+unverändert); beim Ändern zeigt es die `id` nur an, der Knopf „Copy“ kopiert sie.
 Die Wahl bleibt über ein Neuladen erhalten (`localStorage`) und steht im
 Adressfeld als `#project=<name>`; ein Link mit diesem Hash öffnet das Projekt
 direkt und hat Vorrang vor der gemerkten Wahl.
@@ -169,13 +209,13 @@ Sitzungsnummern beginnen danach wieder bei 1. Andere Projekte bleiben
 unberührt.
 
 ```sh
-uv run dbgmon clear -p wetterstation          # fragt nach (j/N)
+uv run dbgmon clear -p wetterstation          # fragt nach ([y/N])
 uv run dbgmon clear -p wetterstation --yes    # ohne Rückfrage, für Skripte
 ```
 
 `project rm` und `clear` fragen nur an einem Terminal nach; ohne Terminal
-brauchen sie `--yes`, sonst tun sie nichts (Exit 4). In der Web-UI ist es der
-Knopf „Clear“ in der Steuerleiste (mit Rückfrage); auch andere offene Browser
+brauchen sie `--yes`, sonst tun sie nichts (Exit 4). Die Rückfrage akzeptiert
+nur `y` oder `yes`. In der Web-UI ist es der Knopf „Clear“ in der Steuerleiste (mit Rückfrage); auch andere offene Browser
 und ein laufendes `dbgmon tail -f` bekommen es mit.
 
 ### Daten einer älteren Datenbank
@@ -187,6 +227,13 @@ Start mit einer neuen Version ist trotzdem ratsam. Soll dieses Projekt die
 `id` eines Firmware-Projekts bekommen, schlüssele es um (`dbgmon project set
 default --id <uuid> --name <name>`, [[howto_esp32]]).
 
+Dasselbe gilt für eine Datenbank aus der Zeit vor dem Sitzungsfeld
+`end_reason` (Schema 2): Der Daemon hebt sie beim ersten Start automatisch auf
+Schema 3. **Ein Daemon einer älteren Version kann eine Schema-3-Datenbank
+danach nicht mehr öffnen** und bricht mit „unknown schema version“ ab. Willst
+du zur älteren Version zurück, brauchst du eine Sicherungskopie von
+`history.db` aus der Zeit vor dem Wechsel.
+
 ## Daemon stoppen
 
 Geordnet beenden — der Daemon schließt alle COM-Ports und die Datenbank:
@@ -195,7 +242,7 @@ Geordnet beenden — der Daemon schließt alle COM-Ports und die Datenbank:
 uv run dbgmon shutdown
 ```
 
-Oder in der Web-UI den Knopf „Daemon beenden“ (mit Rückfrage). Neustart:
+Oder in der Web-UI den Knopf „Stop daemon“ (mit Rückfrage). Neustart:
 `./run.sh` bzw. `run.bat`.
 
 Reagiert der Daemon nicht, bleibt `kill.sh` bzw. `kill.bat`:
@@ -251,7 +298,7 @@ Board-Zeit; das Zeilenformat steht in [[spec_protokoll]].
 
 ## Wenn etwas schiefgeht
 
-- **`run.sh`/`run.bat` meldet „Daemon antwortet nach 15 s nicht“:** Schau in
+- **`run.sh`/`run.bat` meldet „daemon not responding on … after 15 s“:** Schau in
   `data/server.err.log`; häufig belegt ein anderes Programm den HTTP-Port
   (`DBGMON_HTTP_PORT` ändern).
 - **Start bricht mit „Das Element wurde bereits hinzugefügt … LANG … lang“
@@ -262,21 +309,35 @@ Board-Zeit; das Zeilenformat steht in [[spec_protokoll]].
   tritt also nur auf, wenn du den Daemon auf anderem Weg aus einer solchen
   Umgebung startest — dann die Doppel zuvor entfernen oder `run.sh`/`run.bat`
   nutzen ([[decisions]]).
-- **Zustand bleibt `connecting` mit „Zugriff verweigert“:** Ein anderes
+- **Zustand bleibt `connecting` mit „Access is denied“ (Text des Betriebssystems):** Ein anderes
   Programm (Arduino-IDE, Flash-Werkzeug, Terminal) hält den COM-Port. Beende
   es oder gib den Port frei — der Daemon versucht es jede Sekunde neu.
 - **Port wird von einem Flash-Werkzeug gebraucht:** `dbgmon release`
   bzw. der Flash-Hook ([[howto_esp32]]).
-- **`port_in_use` beim Anlegen oder Ändern eines Projekts:** Ein anderes
-  Projekt hat denselben COM-Port konfiguriert (`dbgmon projects` zeigt es);
-  ein Port gehört höchstens einem Projekt. `loop://`-Ports sind ausgenommen.
-- **Der CLI-Befehl meldet „kein Projekt angegeben“:** Gib `-p NAME` an,
+- **`port_in_use` beim Anlegen oder Ändern eines Projekts (Exit 4):** Ein
+  anderes Projekt hat denselben COM-Port konfiguriert; die Meldung nennt es
+  (auch `dbgmon projects` zeigt es). Ein Port gehört höchstens einem Projekt;
+  `loop://`-Ports sind ausgenommen. Soll das neue Projekt ihn bekommen,
+  wiederhole den Befehl mit `--take-over` ([[#Port entfernen und übernehmen]]),
+  oder entferne den Port am anderen Projekt mit `--no-port`.
+- **`port_released` bei `--take-over`:** Das haltende Projekt hat den Port
+  gerade für einen Flash freigegeben. Warte, bis er fertig ist, und wiederhole
+  den Befehl.
+- **Zustand `no_port`:** Das Projekt hat keinen Port (neu ohne Port angelegt,
+  `--no-port` oder von einem anderen Projekt übernommen); `send`, `reset`,
+  `acquire` und `release` lehnen es ab. `dbgmon project set <name> --port
+  COMx` setzt einen.
+- **Daemon bricht mit „unknown schema version“ ab:** Die Datenbank hat eine
+  neuere Schema-Version, als dieser Daemon kennt (ein neuerer Daemon hat sie
+  angehoben). Starte die neuere Version oder stelle eine Sicherungskopie von
+  `history.db` wieder her.
+- **Der CLI-Befehl meldet „no project given“:** Gib `-p NAME` an,
   setze `DBGMON_PROJECT` oder arbeite in einem Verzeichnis mit
   `.dbgmon.json` (anlegen: `dbgmon init`, [[howto_esp32]]); die Meldung
   listet die vorhandenen Projekte.
 - **`name_taken` oder `id_taken` bei `project add --id`/`project set --id`:**
   Der Name gehört einem Projekt mit anderer `id` (dann `project set NAME --id
   UUID`), bzw. die `id` hat schon ein anderes Projekt.
-- **`kill.sh`/`kill.bat` beendet nichts („kein dbgmon-Daemon“):** Prüfe mit
+- **`kill.sh`/`kill.bat` beendet nichts („not a dbgmon daemon, not stopped“):** Prüfe mit
   `netstat -ano`, welches Programm auf dem Port lauscht, und beende es
   selbst, wenn es ein Altprozess ist.

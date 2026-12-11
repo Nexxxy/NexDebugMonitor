@@ -8,7 +8,7 @@ Ereignisse der Monitore gelangen über den ``Hub`` in die asyncio-Welt: Er verte
 Projekt an die Subscriber dieses Projekts. Wartende (``wait``, WebSocket) werden nur
 geweckt und lesen neue Zeilen dann aus dem Store — so ist die Reihenfolge immer die der
 ``id`` und es geht nichts verloren. Nicht-Zeilen-Ereignisse (``status``, ``cleared``,
-``project_deleted``) legt der Hub im veröffentlichenden Thread zusammen mit der
+``project_deleted``, ``port_taken``) legt der Hub im veröffentlichenden Thread zusammen mit der
 damaligen ``last_id`` ab; der WebSocket sendet erst die Zeilen bis zu dieser Grenze,
 dann das Ereignis. Damit kommt ``cleared`` vor allen Zeilen der neuen Sitzung.
 
@@ -73,10 +73,11 @@ _ERROR_STATUS = {
     "port_in_use": 409,
     "name_taken": 409,
     "id_taken": 409,
+    "port_released": 409,
     "internal": 500,
 }
 
-MISSING_PROJECT = "Parameter project fehlt (id oder name des Projekts)"
+MISSING_PROJECT = "Parameter project is missing (project id or name)"
 
 
 _NO_CACHE = {"Cache-Control": "no-cache"}
@@ -99,8 +100,10 @@ class ApiError(Exception):
         self.message = message
 
 
-def _error(status: int, code: str, message: str) -> JSONResponse:
-    return JSONResponse(status_code=status, content={"error": {"code": code, "message": message}})
+def _error(status: int, code: str, message: str, details: dict[str, Any] | None = None) -> JSONResponse:
+    """Fehlerformat; ``details`` sind zusätzliche Felder des Fehlerobjekts (z. B. ``held_by``)."""
+    error = {"code": code, "message": message, **(details or {})}
+    return JSONResponse(status_code=status, content={"error": error})
 
 
 # ---------------------------------------------------------------------- Hub
@@ -120,7 +123,11 @@ class Subscriber:
         self._lock = threading.Lock()
 
     def push(self, boundary: int, kind: str, payload: dict[str, Any]) -> None:
-        """Ereignis ablegen (beliebiger Thread)."""
+        """Ereignis ablegen (beliebiger Thread).
+
+        Über ``PENDING_EVENTS_MAX`` fällt nur das älteste ``status`` weg (ein neueres folgt);
+        ``cleared``, ``project_deleted`` und ``port_taken`` gehen nie verloren.
+        """
         if kind == "project_deleted":
             self.deleted = True
         if not self.keep_events:
@@ -214,13 +221,22 @@ class ProjectCreateBody(BaseModel):
     port: Annotated[str, Field(min_length=1)] | None = None
     baud: Annotated[int, Field(gt=0)] | None = None
     id: str | None = None  # kanonische UUID; prüft ProjectManager
+    take_over: bool | None = None  # Port von einem anderen Projekt übernehmen; null = false
 
 
 class ProjectPatchBody(BaseModel):
+    """JSON-Merge-Patch: ein fehlendes Feld bleibt; ``"port": null`` entfernt den Port."""
+
     name: str | None = None
     port: Annotated[str, Field(min_length=1)] | None = None
     baud: Annotated[int, Field(gt=0)] | None = None
     id: str | None = None
+    take_over: bool | None = None
+
+    @property
+    def clear_port(self) -> bool:
+        """``port`` ausdrücklich auf ``null`` gesetzt (nicht bloß weggelassen)."""
+        return "port" in self.model_fields_set and self.port is None
 
 
 class SendBody(BaseModel):
@@ -248,14 +264,14 @@ def _compile(name: str, value: str) -> re.Pattern[str]:
     try:
         return re.compile(value)
     except re.error as exc:
-        raise ApiError(400, "invalid_param", f"ungültige Regex in {name}: {exc}") from exc
+        raise ApiError(400, "invalid_param", f"invalid regex in {name}: {exc}") from exc
 
 
 def _levels(level: str | None) -> tuple[str, ...] | None:
     if level is None:
         return None
     if level not in ALL_LEVELS:
-        raise ApiError(400, "invalid_param", f"level muss einer von {', '.join(ALL_LEVELS)} sein")
+        raise ApiError(400, "invalid_param", f"level must be one of {', '.join(ALL_LEVELS)}")
     return levels_at_least(level)
 
 
@@ -264,7 +280,7 @@ def _sources(source: list[str] | None) -> tuple[str, ...] | None:
         return None
     for s in source:
         if s not in SOURCES:
-            raise ApiError(400, "invalid_param", f"source muss einer von {', '.join(SOURCES)} sein")
+            raise ApiError(400, "invalid_param", f"source must be one of {', '.join(SOURCES)}")
     return tuple(dict.fromkeys(source))
 
 
@@ -274,7 +290,7 @@ def _epoch(name: str, value: str | None) -> float | None:
     try:
         return epoch_of(value)
     except ValueError as exc:
-        raise ApiError(400, "invalid_param", f"{name} ist kein ISO-8601-Zeitpunkt: {value}") from exc
+        raise ApiError(400, "invalid_param", f"{name} is not an ISO 8601 timestamp: {value}") from exc
 
 
 def _int_param(name: str, value: str | None) -> int | None:
@@ -283,7 +299,7 @@ def _int_param(name: str, value: str | None) -> int | None:
     try:
         return int(value)
     except ValueError as exc:
-        raise ApiError(400, "invalid_param", f"{name} muss eine Ganzzahl sein") from exc
+        raise ApiError(400, "invalid_param", f"{name} must be an integer") from exc
 
 
 def _resolve_project(manager: ProjectManager, ref: str | None) -> Monitor:
@@ -304,9 +320,9 @@ def _validation_message(exc: RequestValidationError) -> str:
     parts = []
     for err in exc.errors():
         loc = ".".join(str(x) for x in err.get("loc", ()) if x not in ("query", "body", "path"))
-        msg = err.get("msg", "ungültig")
+        msg = err.get("msg", "invalid")
         parts.append(f"{loc}: {msg}" if loc else msg)
-    return "; ".join(parts) or "ungültige Parameter"
+    return "; ".join(parts) or "invalid parameters"
 
 
 # ---------------------------------------------------------------------- App
@@ -327,7 +343,7 @@ def create_app(
     async def shutdown_daemon() -> None:
         hub.close()
         if not await hub.drained(SHUTDOWN_DRAIN_S):
-            log.warning("Beenden: offene wait-/WebSocket-Aufrufe enden nicht rechtzeitig")
+            log.warning("Shutdown: open wait/WebSocket calls did not finish in time")
         await run_in_threadpool(manager.stop)
         if on_shutdown is not None:
             on_shutdown()
@@ -357,7 +373,7 @@ def create_app(
 
     @app.exception_handler(ProjectError)
     async def _project_error(_req: Request, exc: ProjectError) -> JSONResponse:
-        return _error(_ERROR_STATUS.get(exc.code, 500), exc.code, exc.message)
+        return _error(_ERROR_STATUS.get(exc.code, 500), exc.code, exc.message, exc.details)
 
     @app.exception_handler(LinkError)
     async def _link_error(_req: Request, exc: LinkError) -> JSONResponse:
@@ -370,7 +386,7 @@ def create_app(
     @app.exception_handler(StarletteHTTPException)
     async def _http_error(_req: Request, exc: StarletteHTTPException) -> JSONResponse:
         if exc.status_code == 404:
-            code, msg = "not_found", "unbekannter Pfad"
+            code, msg = "not_found", "unknown path"
         elif exc.status_code >= 500:
             code, msg = "internal", str(exc.detail)
         else:
@@ -389,11 +405,11 @@ def create_app(
         if value == "current":
             nr = store.current_session(mon.project_id)
             if nr is None:
-                raise ApiError(404, "not_found", "es gibt noch keine Sitzung")
+                raise ApiError(404, "not_found", "there is no session yet")
             return nr
         nr = _int_param("session", value)
         if nr is None or store.get_session(mon.project_id, nr) is None:
-            raise ApiError(404, "not_found", f"Sitzung {value} gibt es nicht")
+            raise ApiError(404, "not_found", f"session {value} does not exist")
         return nr
 
     # ------------------------------------------------------------------ daemonweit
@@ -428,8 +444,8 @@ def create_app(
     @app.post("/api/projects", status_code=201)
     def post_project(body: ProjectCreateBody, response: Response) -> dict[str, Any]:
         if body.id is None:
-            return manager.create(body.name, body.port, body.baud)
-        project, created = manager.ensure(body.id, body.name, body.port, body.baud)
+            return manager.create(body.name, body.port, body.baud, take_over=bool(body.take_over))
+        project, created = manager.ensure(body.id, body.name, body.port, body.baud, bool(body.take_over))
         if not created:  # mit id: das Projekt gab es schon, unverändert
             response.status_code = 200
         return project
@@ -440,7 +456,10 @@ def create_app(
 
     @app.patch("/api/projects/{p}")
     def patch_project(p: str, body: ProjectPatchBody) -> dict[str, Any]:
-        return manager.update(p, body.name, body.port, body.baud, body.id)
+        return manager.update(
+            p, body.name, body.port, body.baud, body.id,
+            clear_port=body.clear_port, take_over=bool(body.take_over),
+        )
 
     @app.delete("/api/projects/{p}")
     def delete_project(p: str) -> dict[str, Any]:
@@ -557,7 +576,7 @@ def create_app(
         assert number is not None
         sess = store.get_session(mon.project_id, number)
         if sess is None:
-            raise ApiError(404, "not_found", f"Sitzung {nr} gibt es nicht")
+            raise ApiError(404, "not_found", f"session {nr} does not exist")
         return sess
 
     # ------------------------------------------------------------------ Port, Board
@@ -580,7 +599,7 @@ def create_app(
         elif body.port:
             mon = manager.find_by_port(body.port)
         else:
-            raise ApiError(400, "invalid_param", "project (Query) oder port (Body) fehlt")
+            raise ApiError(400, "invalid_param", "project (query) or port (body) is missing")
         if mon is None or not mon.release(body.timeout_s, body.port):
             return not_released
         return {"released": True, "project": mon.project_id, "status": mon.status()}
@@ -655,6 +674,8 @@ def create_app(
                             await ws.send_json({"type": "status", "status": payload})
                         elif kind == "cleared":
                             await ws.send_json({"type": "cleared"})
+                        elif kind == "port_taken":  # Port an ein anderes Projekt abgegeben
+                            await ws.send_json({"type": "port_taken", **payload})
                         elif kind == "project_deleted":  # beim Umschlüsseln mit moved_to
                             await ws.send_json({"type": "project_deleted", **payload})
                             await ws.close(code=WS_CLOSE_NORMAL)

@@ -119,7 +119,7 @@ def test_unknown_asset_is_404(client: TestClient) -> None:
 
 def test_index_has_shutdown_controls(client: TestClient) -> None:
     html = client.get("/").text
-    assert 'id="btn-shutdown"' in html and "Daemon beenden" in html
+    assert 'id="btn-shutdown"' in html and "Stop daemon" in html
     assert 'id="daemon-down"' in html and 'id="btn-reconnect"' in html
     assert "./run.sh" in html
 
@@ -152,7 +152,7 @@ def test_index_has_project_dialog_and_empty_state(client: TestClient) -> None:
         assert f'id="{elem_id}"' in html, elem_id
     assert 'list="pd-port-list"' in html  # Port: Auswahl aus /api/ports plus freie Eingabe
     assert "ID (optional, UUID)" in html
-    assert 'id="no-project"' in html and 'id="btn-create-first"' in html and "Projekt anlegen" in html
+    assert 'id="no-project"' in html and 'id="btn-create-first"' in html and "Create project" in html
 
 
 def test_index_ids_used_by_app_js_exist(client: TestClient) -> None:
@@ -168,10 +168,10 @@ def test_index_ids_used_by_app_js_exist(client: TestClient) -> None:
 
 def test_app_js_handles_shutdown() -> None:
     source = _app_js()
-    assert "'/api/shutdown'" in source and "reason: 'Web-UI'" in source
+    assert "'/api/shutdown'" in source and "reason: 'web UI'" in source
     assert "msg.type === 'shutdown'" in source  # WebSocket-Nachricht beendet die Live-Ansicht
     assert "window.confirm(SHUTDOWN_CONFIRM)" in source
-    assert "Neustart mit ./run.sh" in source
+    assert "Restart with ./run.sh" in source
     assert "'/api/status'" in source  # „Erneut verbinden“ prüft den Status
 
 
@@ -232,8 +232,8 @@ def test_app_js_project_id_handling() -> None:
 
 def test_app_js_confirms_destructive_actions() -> None:
     source = _app_js()
-    assert "window.confirm(`Alle Zeilen und Sitzungen von ${name} löschen?`)" in source
-    assert "window.confirm(`Projekt ${name} samt allen Zeilen und Sitzungen endgültig löschen?`)" in source
+    assert "window.confirm(`Delete all lines and sessions of ${name}?`)" in source
+    assert "window.confirm(`Permanently delete project ${name} with all its lines and sessions?`)" in source
 
 
 def test_app_js_remembers_selection() -> None:
@@ -242,6 +242,74 @@ def test_app_js_remembers_selection() -> None:
     assert "prefs.project = p.id" in source
     assert "#project=${encodeURIComponent(name)}" in source
     assert "'hashchange'" in source
+
+
+def test_app_js_port_take_over_and_no_port(client: TestClient) -> None:
+    source = _app_js()
+    # port_in_use: Rückfrage mit dem haltenden Projekt, bei Ja erneut mit take_over
+    assert "e.code !== 'port_in_use'" in source and "e.details.held_by" in source
+    assert "belongs to ${held.name || 'another project'}. Take over?" in source
+    assert source.count("if (takeOver) body.take_over = true;") == 3  # Anlegen, Ändern, Übernehmen
+    assert "withTakeOver(port, request, target)" in source and "withTakeOver(\n        body.port," in source
+    assert "taken_from: takenFrom" in source and "taken over from project ${takenFrom.name}" in source
+    # port_released: eigene Meldung
+    assert "e.code === 'port_released'" in source
+    # „no port“ im Ändern-Dialog schickt "port": null; Zustand no_port wird angezeigt
+    assert "if (dom.pdNoPort.checked && cur.port) body.port = null;" in source
+    assert "no_port: 'no port'" in source and "no_port: '–'" in source
+    html = client.get("/").text
+    assert 'id="pd-no-port-row"' in html and 'id="pd-no-port" type="checkbox"' in html
+    css = client.get("/ui/style.css").text
+    for rule in (".badge.state-no_port", ".dot.state-no_port", "#project-select option.state-no_port"):
+        assert rule in css, rule
+
+
+def test_index_has_port_taken_dialog(client: TestClient) -> None:
+    html = client.get("/").text
+    m = re.search(r'<dialog id="port-taken-dialog".*?</dialog>', html, flags=re.S)
+    assert m, "Dialog port-taken-dialog fehlt"
+    dialog = m.group(0)
+    for elem_id in ("pt-title", "pt-text", "pt-yes", "pt-no", "pt-no-session"):
+        assert f'id="{elem_id}"' in dialog, elem_id
+    # drei Knöpfe, „Yes“ zuletzt (primär, rechts)
+    buttons = re.findall(r'<button id="(pt-[\w-]+)"[^>]*>([^<]+)</button>', dialog)
+    assert buttons == [("pt-no-session", "No for this session"), ("pt-no", "No"), ("pt-yes", "Yes")]
+    css = client.get("/ui/style.css").text
+    assert "#pt-yes" in css and ".dialog-text" in css
+
+
+def test_app_js_handles_port_taken() -> None:
+    source = _app_js()
+    code = _app_js_code()
+    # WS-Nachricht port_taken → Dialog (kein window.confirm: drei Knöpfe)
+    assert "msg.type === 'port_taken'" in source and "onPortTaken(pid, msg)" in source
+    assert "dom.ptDialog.showModal()" in code and "if (!dom.ptDialog.open)" in code  # nicht stapeln
+    assert "was taken over by project ${name}. Switch to ${name}?" in source
+    body = code[code.index("function onPortTaken(") : code.index("function closePortTaken(")]
+    assert "window.confirm" not in body
+    # Yes: Liste ggf. neu laden, dann wechseln wie im Dropdown; sonst Toast
+    yes = code[code.index("async function portTakenYes(") : code.index("function portTakenNoForSession(")]
+    assert "await refreshProjects()" in yes and "selectProject(p.id)" in yes and "toast(" in yes
+    # No for this session: sessionStorage (nur dieser Tab), danach nur Toast
+    assert "'dbgmon.ui.portTakenQuiet'" in source
+    assert "sessionStorage.setItem(PORT_TAKEN_QUIET_KEY, '1')" in code
+    assert "sessionStorage.getItem(PORT_TAKEN_QUIET_KEY)" in code
+    assert "toast(`Port ${port} was taken over by project ${name}`, 'info')" in code
+    # Escape/Schließen = No; Knöpfe verdrahtet
+    assert "dom.ptDialog.addEventListener('close'" in code
+    for wiring in (
+        "dom.ptYes.addEventListener('click', portTakenYes)",
+        "dom.ptNo.addEventListener('click', closePortTaken)",
+        "dom.ptNoSession.addEventListener('click', portTakenNoForSession)",
+    ):
+        assert wiring in code, wiring
+    # eigene take_over-Anfragen öffnen keinen Dialog (vor dem erneuten Senden gemerkt)
+    with_take_over = code[code.index("async function withTakeOver(") : code.index("function lower(")]
+    assert with_take_over.index("rememberOwnTakeOver(port, target)") < with_take_over.index("send(true)")
+    assert "if (isOwnTakeOver(port, by)) return;" in code
+    assert "OWN_TAKE_OVER_MS = 5000" in code
+    # Projektwechsel durch den Nutzer schließt den Dialog
+    assert "if (S.portTaken && S.portTaken.pid !== p.id) closePortTaken();" in code
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node nicht installiert")
@@ -339,6 +407,19 @@ def test_ui_project_id_calls_against_daemon(two) -> None:
         assert msg == {"type": "project_deleted", "moved_to": new}
     projects = c.get("/api/projects").json()["projects"]
     assert [p["name"] for p in projects if p["id"] == new] == ["a"]
+
+
+def test_ui_port_taken_against_daemon(two) -> None:
+    """port_taken im Strom des gezeigten Projekts; ``by.id`` steht danach in der Projektliste."""
+    c, a, _b, _factory = two
+    with c.websocket_connect(f"/api/stream?project={a}") as ws:
+        assert ws.receive_json()["type"] == "status"
+        new = c.post("/api/projects", json={"name": "neu", "port": "COM3", "take_over": True}).json()
+        msg = ws.receive_json()
+        while msg["type"] != "port_taken":
+            msg = ws.receive_json()
+    assert msg["port"] == "COM3" and msg["by"] == {"id": new["id"], "name": "neu"}
+    assert new["id"] in [p["id"] for p in c.get("/api/projects").json()["projects"]]
 
 
 def test_status_without_projects(client: TestClient) -> None:

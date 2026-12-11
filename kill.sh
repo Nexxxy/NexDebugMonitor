@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# kill.sh — debugMonitor-Daemon auf dem HTTP-Port beenden.
+# kill.sh — stop the debugMonitor daemon on the HTTP port.
 #
-# Aufruf:  ./kill.sh
+# Usage:  ./kill.sh
 #
-# Umgebung:
-#   DBGMON_HTTP_PORT   HTTP-Port des Daemons (Standard 3333)
+# Environment:
+#   DBGMON_HTTP_PORT   HTTP port of the daemon (default 3333)
 #
-# Ermittelt den Prozess, der auf 127.0.0.1:<port> lauscht (netstat), geht dessen
-# Elternkette hoch (python -> dbgmon.exe -> uv.exe, wie von `uv run` erzeugt) und
-# beendet den obersten Prozess samt Kindern per taskkill //T //F — alle Projekte des
-# Daemons zugleich. Beendet wird nur ein dbgmon-Prozess: erkannt an der Kommandozeile
-# oder daran, dass der Port auf GET /api/status mit {"version", "projects": […]} antwortet.
+# Finds the process listening on 127.0.0.1:<port> (netstat), walks up its parent
+# chain (python -> dbgmon.exe -> uv.exe, as created by `uv run`) and kills the topmost
+# process including its children via taskkill //T //F — all projects of the daemon at
+# once. Only a dbgmon process is stopped: recognized by its command line or by the
+# port answering GET /api/status with {"version", "projects": […]}.
 
 set -euo pipefail
 
 HTTP_PORT="${DBGMON_HTTP_PORT:-3333}"
 if [[ ! "$HTTP_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( HTTP_PORT > 65535 )); then
-    echo "Fehler: DBGMON_HTTP_PORT ist kein gültiger Port: $HTTP_PORT" >&2
+    echo "Error: DBGMON_HTTP_PORT is not a valid port: $HTTP_PORT" >&2
     exit 2
 fi
 WAIT_S=5
@@ -38,7 +38,7 @@ process_alive() {
 
 pids="$(listen_pids)"
 if [[ -z "$pids" ]]; then
-    echo "Kein Daemon auf Port $HTTP_PORT — nichts zu tun."
+    echo "No daemon on port $HTTP_PORT — nothing to do."
     exit 0
 fi
 
@@ -65,7 +65,7 @@ foreach (\$id in @($ps_ids)) {
 " | tr -d '\r')"
 
 if [[ -z "$tree" ]]; then
-    echo "Prozess auf Port $HTTP_PORT nicht mehr gefunden."
+    echo "Process on port $HTTP_PORT no longer found."
 fi
 
 # Antwortet der Port als dbgmon? (Fallback, falls die Kommandozeile kein „dbgmon“ enthält)
@@ -79,13 +79,13 @@ all_chain=""
 while read -r pid leaf root root_name is_dbg chain; do
     [[ -n "${pid:-}" ]] || continue
     if [[ ! "$leaf" =~ ^python[0-9.]*w?\.exe$ ]] || [[ "$is_dbg" != "1" && "$status_ok" != "1" ]]; then
-        echo "Warnung: Auf Port $HTTP_PORT lauscht $leaf (PID $pid) — kein dbgmon-Daemon, nicht beendet." >&2
+        echo "Warning: $leaf (PID $pid) is listening on port $HTTP_PORT — not a dbgmon daemon, not stopped." >&2
         rc=1
         continue
     fi
-    echo "Beende $root_name (PID $root) mit Kindern — lauschend: $leaf (PID $pid), Kette: ${chain//;/ <- }"
+    echo "Stopping $root_name (PID $root) with children — listening: $leaf (PID $pid), chain: ${chain//;/ <- }"
     if ! out="$(taskkill //PID "$root" //T //F 2>&1)"; then
-        echo "Fehler: taskkill PID $root fehlgeschlagen: $out" >&2
+        echo "Error: taskkill PID $root failed: $out" >&2
         rc=1
     fi
     all_chain+="${chain//;/ } "
@@ -102,13 +102,13 @@ for p in $all_chain; do
     if process_alive "$p"; then left+="$p "; fi
 done
 if [[ -n "$left" ]]; then
-    echo "Fehler: Prozesse laufen noch: $left" >&2
+    echo "Error: processes still running: $left" >&2
     rc=1
 fi
 
 if [[ -n "$(listen_pids)" ]]; then
-    echo "Fehler: Port $HTTP_PORT ist weiterhin belegt (PID $(listen_pids | tr '\n' ' '))." >&2
+    echo "Error: port $HTTP_PORT is still in use (PID $(listen_pids | tr '\n' ' '))." >&2
     exit 1
 fi
-echo "Port $HTTP_PORT ist frei."
+echo "Port $HTTP_PORT is free."
 exit "$rc"

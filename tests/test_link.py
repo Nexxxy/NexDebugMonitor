@@ -6,7 +6,7 @@ import pytest
 import serial
 
 from conftest import FakeFactory, wait_until
-from dbgmon.link import CONNECTED, CONNECTING, RELEASED, Link, LinkError, open_serial
+from dbgmon.link import CONNECTED, CONNECTING, NO_PORT, RELEASED, Link, LinkError, open_serial
 
 
 class Recorder:
@@ -111,7 +111,7 @@ def test_connects_and_reports_state(make_link, rec: Recorder, factory: FakeFacto
     st = link.status()
     assert st.port == "COM3" and st.open_port == "COM3" and st.last_error is None
     assert rec.opened == [("COM3", 115200)]
-    assert any("Zustand connected" in t for t in rec.texts())
+    assert any("State connected" in t for t in rec.texts())
     factory.current.inject(b"abc")
     wait_until(lambda: bytes(rec.data) == b"abc")
 
@@ -126,7 +126,7 @@ def test_open_failure_retries_every_interval(make_link, rec: Recorder, factory: 
     assert st.state == CONNECTING
     assert "Zugriff verweigert" in st.last_error
     # derselbe Fehler wird nur einmal protokolliert
-    assert sum("lässt sich nicht öffnen" in t for t in rec.texts()) == 1
+    assert sum("Cannot open port" in t for t in rec.texts()) == 1
     factory.fail = None
     wait_until(lambda: link.status().state == CONNECTED)
     assert link.status().last_error is None
@@ -150,10 +150,79 @@ def test_unplug_goes_to_connecting_and_reconnects(make_link, rec: Recorder, fact
 def test_no_port_configured(make_link) -> None:
     link = make_link(port=None)
     st = link.status()
-    assert st.state == CONNECTING and st.last_error == "kein Port konfiguriert"
+    assert st.state == NO_PORT and st.last_error is None
     with pytest.raises(LinkError) as ei:
         link.acquire().result(2)
     assert ei.value.code == "no_port_configured"
+    with pytest.raises(LinkError) as ei:
+        link.release(5).result(2)
+    assert ei.value.code == "no_port_configured"
+    for cmd in (link.reset, lambda: link.send(b"x")):
+        with pytest.raises(LinkError) as ei:
+            cmd().result(2)
+        assert ei.value.code == "port_not_connected"
+    assert link.status().state == NO_PORT
+
+
+def test_no_port_never_opens(make_link, rec: Recorder, factory: FakeFactory) -> None:
+    link = make_link(port=None)
+    threading.Event().wait(0.3)  # retry_interval 0.05
+    assert factory.attempts == 0 and rec.opened == []
+    assert link.status().state == NO_PORT and link.status().last_error is None
+    assert not any("Cannot open port" in t for t in rec.texts())
+
+
+def test_drop_port_goes_to_no_port(make_link, rec: Recorder, factory: FakeFactory) -> None:
+    link = make_link()
+    wait_until(lambda: link.status().state == CONNECTED)
+    ser = factory.current
+    st = link.drop_port(baud=9600).result(2)
+    assert st.state == NO_PORT and st.port is None and st.baud == 9600 and st.last_error is None
+    assert not ser.is_open
+    assert rec.texts()[-2:] == ["Port COM3 removed", "State no_port: no port configured"]
+    attempts = factory.attempts
+    threading.Event().wait(0.3)
+    assert factory.attempts == attempts
+    # neue Konfiguration mit Port verbindet wieder
+    link.configure("COM5").result(2)
+    wait_until(lambda: link.status().state == CONNECTED)
+    assert factory.current.port == "COM5"
+
+
+def test_drop_port_from_connecting_clears_error(make_link, factory: FakeFactory) -> None:
+    factory.fail = serial.SerialException("could not open port 'COM3'")
+    link = make_link()
+    wait_until(lambda: link.status().last_error is not None)
+    st = link.drop_port(note="Port COM3 handed over to project x").result(2)
+    assert st.state == NO_PORT and st.last_error is None
+
+
+def test_drop_port_while_released(make_link, rec: Recorder) -> None:
+    link = make_link()
+    wait_until(lambda: link.status().state == CONNECTED)
+    link.release(60).result(2)
+    with pytest.raises(LinkError) as ei:
+        link.drop_port(refuse_released=True).result(2)
+    assert ei.value.code == "port_released"
+    assert link.status().state == RELEASED and link.status().port == "COM3"
+    # ohne refuse_released endet die Freigabe
+    assert link.drop_port().result(2).state == NO_PORT
+
+
+def test_configure_without_port_goes_to_no_port(make_link, rec: Recorder) -> None:
+    link = make_link()
+    wait_until(lambda: link.status().state == CONNECTED)
+    link.configure(baud=9600).result(2)
+    wait_until(lambda: link.status().state == CONNECTED)
+    st = link.drop_port().result(2)
+    assert st.state == NO_PORT
+    n = len(rec.events)
+    assert link.drop_port(baud=4800).result(2).baud == 4800  # schon ohne Port: keine Zeile
+    assert len(rec.events) == n
+    link.configure(baud=57600, note="Hinweis").result(2)
+    st = link.status()
+    assert st.state == NO_PORT and st.baud == 57600
+    assert rec.texts()[-2:] == ["Hinweis", "Configuration: no port configured, 57600 baud"]
 
 
 # ---------------------------------------------------------------- Freigabe / Lease
@@ -196,7 +265,7 @@ def test_lease_expires(make_link, rec: Recorder) -> None:
     link.release(0.2).result(2)
     assert link.status().state == RELEASED
     wait_until(lambda: link.status().state == CONNECTED)
-    assert any("Freigabe abgelaufen" in t for t in rec.texts())
+    assert any("release expired" in t for t in rec.texts())
     assert link.status().lease_remaining_s is None
 
 

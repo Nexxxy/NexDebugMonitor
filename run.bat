@@ -1,6 +1,6 @@
 @echo off
-rem run.bat - debugMonitor-Daemon starten und die Web-UI oeffnen (ohne Git Bash).
-rem Aufruf: run.bat [COMx oder loop://] [baud]   - Logik und Details: run.ps1
+rem run.bat - start the debugMonitor daemon and open the web UI (without Git Bash).
+rem Usage: run.bat [COMx or loop://] [baud]   - logic and details: run.ps1
 setlocal
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0run.ps1" %*
 exit /b %ERRORLEVEL%

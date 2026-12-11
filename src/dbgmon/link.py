@@ -7,6 +7,10 @@ greift nie mehr als ein Thread gleichzeitig auf den Port zu, und ``release`` kan
 antworten, wenn der Port wirklich geschlossen ist.
 
 Ereignisse meldet der Link an einen ``LinkListener`` (Aufruf im Worker-Thread).
+
+Ohne Port steht der Link im Zustand ``no_port``: Er öffnet nichts, versucht nichts erneut
+und hat keinen ``last_error``. ``drop_port`` schließt den Port und entfernt ihn (Port
+entfernen, Port-Übernahme durch ein anderes Projekt).
 """
 
 from __future__ import annotations
@@ -26,8 +30,9 @@ import serial
 CONNECTED = "connected"
 CONNECTING = "connecting"
 RELEASED = "released"
+NO_PORT = "no_port"
 
-NO_PORT_ERROR = "kein Port konfiguriert"
+NO_PORT_TEXT = "no port configured"
 READ_TIMEOUT = 0.05
 RESET_PULSE_S = 0.1
 
@@ -133,10 +138,10 @@ class Link:
         self._lock = threading.Lock()  # schützt die Statusfelder für Leser anderer Threads
         self._port = port
         self._baud = baud
-        self._state = CONNECTING
+        self._state = CONNECTING if port else NO_PORT
         self._state_since = datetime.now().astimezone()
         self._lease_until: float | None = None
-        self._last_error: str | None = None if port else NO_PORT_ERROR
+        self._last_error: str | None = None
         self._open_port: str | None = None
 
     # ------------------------------------------------------------------ öffentlich
@@ -169,8 +174,20 @@ class Link:
                 open_port=self._open_port,
             )
 
-    def configure(self, port: str | None = None, baud: int | None = None) -> Future[LinkStatus]:
-        return self._submit("configure", port, baud)
+    def configure(
+        self, port: str | None = None, baud: int | None = None, note: str | None = None
+    ) -> Future[LinkStatus]:
+        """Port/Baud setzen (``None``: unverändert) und neu öffnen; ``note`` als Zeile davor."""
+        return self._submit("configure", port, baud, note)
+
+    def drop_port(
+        self, note: str | None = None, baud: int | None = None, refuse_released: bool = False
+    ) -> Future[LinkStatus]:
+        """Port schließen und entfernen → ``no_port``; ``note`` ersetzt „Port … entfernt“.
+
+        ``refuse_released``: im Zustand ``released`` nichts tun, ``LinkError(port_released)``.
+        """
+        return self._submit("drop_port", note, baud, refuse_released)
 
     def release(self, timeout_s: float, port: str | None = None) -> Future[bool]:
         return self._submit("release", timeout_s, port)
@@ -189,7 +206,7 @@ class Link:
     def _submit(self, name: str, *args: Any) -> Future[Any]:
         fut: Future[Any] = Future()
         if self._thread is None and name != "stop":
-            fut.set_exception(LinkError("internal", "Link läuft nicht"))
+            fut.set_exception(LinkError("internal", "Link is not running"))
             return fut
         self._cmds.put(_Cmd(name, args, fut))
         return fut
@@ -209,7 +226,10 @@ class Link:
                 if self._state == RELEASED:
                     remaining = (self._lease_until or now) - now
                     if remaining <= 0:
-                        self._set_state(CONNECTING, "Freigabe abgelaufen")
+                        if self._port is None:  # Sicherheitsnetz: release verlangt einen Port
+                            self._set_state(NO_PORT, "release expired")
+                            continue
+                        self._set_state(CONNECTING, "release expired")
                         self._try_open()
                         continue
                     wait = remaining
@@ -227,14 +247,14 @@ class Link:
                     continue
                 self._handle(cmd)
         finally:
-            self._close("Daemon beendet", new_state=None)
+            self._close("daemon stopped", new_state=None)
             while True:
                 try:
                     cmd = self._cmds.get_nowait()
                 except queue.Empty:
                     break
                 if not cmd.future.done():
-                    cmd.future.set_exception(LinkError("internal", "Link wurde beendet"))
+                    cmd.future.set_exception(LinkError("internal", "Link was stopped"))
 
     def _drain_commands(self) -> None:
         while True:
@@ -263,7 +283,7 @@ class Link:
             # USB gezogen o. ä.: Port weg, neu versuchen
             self._close(None, new_state=None)
             self._set_error(_error_text(exc))
-            self._set_state(CONNECTING, f"Verbindung verloren: {self._last_error}", level="warn")
+            self._set_state(CONNECTING, f"connection lost: {self._last_error}", level="warn")
             self._next_attempt = self._clock() + self._retry_interval
             return
         if data:
@@ -281,14 +301,14 @@ class Link:
             msg = _error_text(exc)
             if msg != self._last_error:
                 self._set_error(msg)
-                self._listener.link_event(f"Port {port} lässt sich nicht öffnen: {msg}", "warn", True)
+                self._listener.link_event(f"Cannot open port {port}: {msg}", "warn", True)
             return
         self._ser = ser
         with self._lock:
             self._open_port = port
             self._last_error = None
         self._listener.link_opened(port, self._baud)
-        self._set_state(CONNECTED, f"{port} mit {self._baud} Baud geöffnet")
+        self._set_state(CONNECTED, f"{port} opened at {self._baud} baud")
 
     def _close(self, detail: str | None, new_state: str | None) -> None:
         """Port schließen (falls offen); optional Zustand wechseln."""
@@ -318,7 +338,7 @@ class Link:
             if state != RELEASED:
                 self._lease_until = None
         if changed:
-            text = f"Zustand {state}"
+            text = f"State {state}"
             if detail:
                 text += f": {detail}"
             self._listener.link_event(text, level, True)
@@ -331,43 +351,70 @@ class Link:
     def _cmd_release(self, timeout_s: float, port: str | None) -> bool:
         if port is not None and (self._port is None or port.casefold() != self._port.casefold()):
             return False
+        if self._port is None:
+            raise LinkError("no_port_configured", "No port is configured — nothing to release")
         was_released = self._state == RELEASED
         until = self._clock() + timeout_s
         self._close(None, new_state=None)
         with self._lock:
             self._lease_until = until
         if was_released:
-            self._listener.link_event(f"Freigabe verlängert auf {timeout_s:g} s", "info", True)
+            self._listener.link_event(f"Release extended to {timeout_s:g} s", "info", True)
         else:
-            self._set_state(RELEASED, f"Port {self._port} freigegeben für {timeout_s:g} s")
+            self._set_state(RELEASED, f"port {self._port} released for {timeout_s:g} s")
         return True
 
     def _cmd_acquire(self) -> LinkStatus:
         if self._port is None:
-            raise LinkError("no_port_configured", "Es ist kein Port konfiguriert")
+            raise LinkError("no_port_configured", "No port is configured")
         if self._state == RELEASED:
-            self._set_state(CONNECTING, "Freigabe beendet")
+            self._set_state(CONNECTING, "release ended")
             self._try_open()
         return self.status()
 
-    def _cmd_configure(self, port: str | None, baud: int | None) -> LinkStatus:
+    def _cmd_configure(self, port: str | None, baud: int | None, note: str | None = None) -> LinkStatus:
         with self._lock:
             if port is not None:
                 self._port = port
             if baud is not None:
                 self._baud = baud
         self._close(None, new_state=None)
-        self._listener.link_event(f"Konfiguration: Port {self._port}, {self._baud} Baud", "info", False)
+        if note:
+            self._listener.link_event(note, "info", False)
+        where = f"port {self._port}" if self._port else NO_PORT_TEXT
+        self._listener.link_event(f"Configuration: {where}, {self._baud} baud", "info", False)
+        self._set_error(None)
+        if self._port is None:  # nur die Baudrate eines Projekts ohne Port geändert
+            self._set_state(NO_PORT, NO_PORT_TEXT)
+            return self.status()
         if self._state != CONNECTING:
-            self._set_state(CONNECTING, "neue Konfiguration")
-        self._set_error(None if self._port else NO_PORT_ERROR)
+            self._set_state(CONNECTING, "new configuration")
         self._try_open()
+        return self.status()
+
+    def _cmd_drop_port(self, note: str | None, baud: int | None, refuse_released: bool) -> LinkStatus:
+        if refuse_released and self._state == RELEASED:
+            raise LinkError("port_released", f"Port {self._port} is currently released")
+        old = self._port
+        if old is None:  # schon ohne Port: nur die Baudrate übernehmen, keine Zeile
+            with self._lock:
+                if baud is not None:
+                    self._baud = baud
+            return self.status()
+        self._close(None, new_state=None)
+        with self._lock:
+            self._port = None
+            if baud is not None:
+                self._baud = baud
+            self._last_error = None
+        self._listener.link_event(note or f"Port {old} removed", "info", False)
+        self._set_state(NO_PORT, NO_PORT_TEXT)
         return self.status()
 
     def _require_open(self) -> SerialLike:
         if self._ser is None:
             port = self._port or "-"
-            raise LinkError("port_not_connected", f"Port {port} ist nicht verbunden (Zustand: {self._state})")
+            raise LinkError("port_not_connected", f"Port {port} is not connected (state: {self._state})")
         return self._ser
 
     def _cmd_send(self, data: bytes) -> int:
@@ -383,7 +430,7 @@ class Link:
         ser.rts = True
         time.sleep(RESET_PULSE_S)
         ser.rts = False
-        self._listener.link_event("Reset ausgelöst (RTS 100 ms)", "info", False)
+        self._listener.link_event("Reset triggered (RTS 100 ms)", "info", False)
 
 
 def _error_text(exc: BaseException) -> str:

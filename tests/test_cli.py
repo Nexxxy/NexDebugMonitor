@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ import uvicorn
 from conftest import FakeFactory, wait_until
 from dbgmon import cli, projectfile
 from dbgmon import server as server_mod
+from dbgmon.monitor import CLEARED_TEXT
 from dbgmon.projects import ProjectManager
 from dbgmon.server import create_app
 from dbgmon.store import LineFilter, Store
@@ -167,6 +169,7 @@ def test_command_required_exits_4(capsys) -> None:
         ["project", "set", "x", "--baud", "-1"],
         ["project", "add", "x", "--id", "kaputt"],
         ["project", "set", "x", "--id", "6f1c0a528d3e4b7a9c215e0d4f7a1b33"],
+        ["project", "set", "x", "--no-port", "--port", "COM5"],
         ["init", "--baud", "0"],
         ["init", "a", "b"],
         ["project", "rm"],
@@ -180,13 +183,13 @@ def test_parameter_errors_exit_4(capsys, argv) -> None:
     with pytest.raises(SystemExit) as exc:
         cli.main(argv)
     assert exc.value.code == cli.EXIT_ERROR
-    assert "Fehler" in capsys.readouterr().err
+    assert "error:" in capsys.readouterr().err
 
 
 def test_flash_without_command_exits_4(capsys) -> None:
     rc, _, err = _run(capsys, "flash", "--")
     assert rc == cli.EXIT_ERROR
-    assert "BEFEHL fehlt" in err
+    assert "COMMAND missing" in err
 
 
 def test_json_flag_before_or_after_command() -> None:
@@ -259,19 +262,19 @@ def test_no_color_when_not_a_terminal(capsys) -> None:
 
 def test_format_status_project() -> None:
     rows = cli.format_status(PROJECT)
-    assert rows[0] == f"Projekt:   wetterstation ({PROJECT['id']})"
-    assert "Port:      COM3 @ 115200 Baud" in rows
-    assert "Sitzung:   (keine)" in rows
-    assert "Lease:     noch 42 s" in rows
+    assert rows[0] == f"Project: wetterstation ({PROJECT['id']})"
+    assert "Port:    COM3 @ 115200 baud" in rows
+    assert "Session: (none)" in rows
+    assert "Lease:   42 s left" in rows
 
 
 def test_format_projects_table() -> None:
     other = {**PROJECT, "name": "b", "id": "x", "port": None, "state": "connecting", "session": 3,
              "lease_remaining_s": None, "last_error": "kein Port konfiguriert"}
     rows = cli.format_projects([PROJECT, other])
-    assert rows[0].split() == ["PROJEKT", "ZUSTAND", "PORT", "BAUD", "SITZUNG", "HINWEIS"]
+    assert rows[0].split() == ["PROJECT", "STATE", "PORT", "BAUD", "SESSION", "NOTE"]
     assert rows[1].split()[:5] == ["wetterstation", "released", "COM3", "115200", "-"]
-    assert rows[1].endswith("Lease noch 42 s")
+    assert rows[1].endswith("lease 42 s left")
     assert rows[2].split()[:5] == ["b", "connecting", "-", "115200", "3"]
     assert rows[2].endswith("kein Port konfiguriert")
     assert "ID" in cli.format_projects([PROJECT], with_id=True)[0].split()
@@ -284,7 +287,7 @@ def test_unreachable_exits_3(capsys, no_daemon) -> None:
     rc, out, err = _run(capsys, "status")
     assert rc == cli.EXIT_UNREACHABLE
     assert out == ""
-    assert "nicht erreichbar" in err and no_daemon in err
+    assert "not reachable" in err and no_daemon in err
 
 
 def test_url_off_exits_3(capsys, monkeypatch) -> None:
@@ -299,7 +302,7 @@ def test_missing_project_without_daemon_exits_4(capsys, no_daemon) -> None:
     assert rc == cli.EXIT_ERROR
     assert out == ""
     assert "-p/--project" in err and "DBGMON_PROJECT" in err
-    assert "Vorhandene Projekte" not in err
+    assert "Existing projects" not in err
 
 
 # ---------------------------------------------------------------- Projektangabe
@@ -330,7 +333,7 @@ def test_project_required(capsys, daemon, monkeypatch, argv) -> None:
     assert rc == cli.EXIT_ERROR
     assert out == ""
     assert "-p/--project" in err and "DBGMON_PROJECT" in err
-    assert "Vorhandene Projekte" in err
+    assert "Existing projects" in err
     assert re.search(rf"^\s+a\s+{daemon.a}\s+connected\s+COM3", err, re.M)
     assert re.search(rf"^\s+b\s+{daemon.b}\s", err, re.M)
     if argv[0] in ("release", "flash"):
@@ -345,7 +348,7 @@ def test_project_required_without_projects(capsys, daemon, monkeypatch) -> None:
         daemon.manager.delete(name)
     rc, _, err = _run(capsys, "lines")
     assert rc == cli.EXIT_ERROR
-    assert "noch keine Projekte" in err and "project add" in err
+    assert "no projects yet" in err and "project add" in err
 
 
 def test_project_option_overrides_env(capsys, daemon) -> None:
@@ -378,7 +381,7 @@ def test_status_all_projects(capsys, daemon, monkeypatch) -> None:
     rc, out, _ = _run(capsys, "status")
     assert rc == 0
     rows = out.splitlines()
-    assert rows[0].split()[:2] == ["PROJEKT", "ZUSTAND"]
+    assert rows[0].split()[:2] == ["PROJECT", "STATE"]
     assert rows[1].split()[:4] == ["a", "connected", "COM3", "115200"]
     assert rows[2].split()[:4] == ["b", "connected", "COM4", "115200"]
     assert rows[-1].startswith("dbgmon ")
@@ -402,7 +405,7 @@ def test_ports(capsys, daemon, monkeypatch) -> None:
     monkeypatch.setattr(server_mod.list_ports, "comports", lambda: fake)
     rc, out, _ = _run(capsys, "ports")
     assert rc == 0
-    assert "COM3" in out and "CP210x" in out and "geöffnet von Projekt a" in out
+    assert "COM3" in out and "CP210x" in out and "opened by project a" in out
     rc, out, _ = _run(capsys, "--json", "ports")
     assert _json_lines(out) == [
         {
@@ -419,7 +422,7 @@ def test_projects(capsys, daemon) -> None:
     rc, out, _ = _run(capsys, "projects")
     assert rc == 0
     rows = out.splitlines()
-    assert rows[0].split()[:3] == ["PROJEKT", "ID", "ZUSTAND"]
+    assert rows[0].split()[:3] == ["PROJECT", "ID", "STATE"]
     assert rows[1].split()[:3] == ["a", daemon.a, "connected"]
     assert rows[2].split()[:3] == ["b", daemon.b, "connected"]
     rc, out, _ = _run(capsys, "projects", "--json")
@@ -430,7 +433,7 @@ def test_projects_empty(capsys, daemon) -> None:
     for name in ("a", "b"):
         daemon.manager.delete(name)
     rc, out, _ = _run(capsys, "projects")
-    assert rc == 0 and "keine Projekte" in out
+    assert rc == 0 and "no projects" in out
     rc, out, _ = _run(capsys, "projects", "--json")
     assert rc == 0 and out == ""
 
@@ -446,7 +449,7 @@ def test_project_add(capsys, daemon) -> None:
     wait_until(lambda: _state(daemon.manager, "neu") == "connected")
     rc, out, _ = _run(capsys, "project", "add", "ohne")
     assert rc == 0
-    assert re.match(r"Projekt:\s+ohne \(", out) and "(keiner) @ 115200 Baud" in out
+    assert re.match(r"Project:\s+ohne \(", out) and "(none) @ 115200 baud" in out
 
 
 def test_project_add_errors(capsys, daemon) -> None:
@@ -472,11 +475,61 @@ def test_project_set(capsys, daemon) -> None:
 
 def test_project_set_errors(capsys, daemon) -> None:
     rc, _, err = _run(capsys, "project", "set", "b")
-    assert rc == cli.EXIT_ERROR and "nichts zu ändern" in err
+    assert rc == cli.EXIT_ERROR and "nothing to change" in err
     rc, _, err = _run(capsys, "project", "set", "zzz", "--baud", "9600")
     assert rc == cli.EXIT_ERROR and "not_found" in err
     rc, _, err = _run(capsys, "project", "set", "b", "--port", "COM3")
     assert rc == cli.EXIT_ERROR and "port_in_use" in err
+
+
+def test_project_set_no_port(capsys, daemon) -> None:
+    rc, out, _ = _run(capsys, "project", "set", "b", "--no-port", "--baud", "9600", "--json")
+    assert rc == 0
+    st = _json_lines(out)[0]
+    assert st["port"] is None and st["state"] == "no_port" and st["baud"] == 9600
+    assert st["last_error"] is None and st["taken_from"] is None
+    assert not daemon.factory.port("COM4").is_open
+    rc, out, _ = _run(capsys, "projects")
+    row = next(x for x in out.splitlines() if x.startswith("b "))
+    assert rc == 0 and "no_port" in row
+    rc, out, _ = _run(capsys, "-p", "b", "sessions")
+    assert rc == 0 and "(port_removed)" in out
+
+
+def test_project_add_take_over(capsys, daemon) -> None:
+    rc, out, err = _run(capsys, "project", "add", "c", "--port", "COM3")
+    assert rc == cli.EXIT_ERROR and out == ""
+    assert "port_in_use" in err and "project a" in err
+    assert "dbgmon project add c --port COM3 --take-over" in err
+    assert "c" not in [m.name for m in daemon.manager.monitors]
+
+    rc, out, err = _run(capsys, "project", "add", "c", "--port", "COM3", "--take-over", "--json")
+    assert rc == 0, err
+    st = _json_lines(out)[0]
+    assert st["taken_from"] == {"id": daemon.a, "name": "a"}
+    assert "Port COM3 taken over from project a" in err
+    wait_until(lambda: _state(daemon.manager, "c") == "connected")
+    assert _state(daemon.manager, "a") == "no_port"
+    rc, out, _ = _run(capsys, "sessions")  # Projekt a (DBGMON_PROJECT)
+    assert rc == 0 and "(port_taken)" in out
+
+
+def test_project_set_take_over(capsys, daemon) -> None:
+    rc, _, err = _run(capsys, "project", "set", "b", "--port", "COM3", "--baud", "9600")
+    assert rc == cli.EXIT_ERROR and "project a" in err
+    assert "dbgmon project set b --port COM3 --baud 9600 --take-over" in err
+    rc, out, err = _run(capsys, "project", "set", "b", "--port", "COM3", "--take-over")
+    assert rc == 0, err
+    assert "Port COM3 taken over from project a" in err
+    wait_until(lambda: _state(daemon.manager, "b") == "connected")
+    assert daemon.manager.get("b").port == "COM3" and daemon.manager.get("a").port is None
+
+
+def test_project_set_take_over_while_released(capsys, daemon) -> None:
+    assert _run(capsys, "release", "--timeout", "60")[0] == 0  # Projekt a
+    rc, _, err = _run(capsys, "project", "set", "b", "--port", "COM3", "--take-over")
+    assert rc == cli.EXIT_ERROR and "port_released" in err
+    assert daemon.manager.get("b").port == "COM4" and daemon.manager.get("a").port == "COM3"
 
 
 def test_project_rm_needs_confirmation_without_tty(capsys, daemon) -> None:
@@ -488,7 +541,7 @@ def test_project_rm_needs_confirmation_without_tty(capsys, daemon) -> None:
 
 def test_project_rm_yes(capsys, daemon) -> None:
     rc, out, _ = _run(capsys, "project", "rm", "b", "--yes")
-    assert rc == 0 and out.strip() == "Projekt b gelöscht"
+    assert rc == 0 and out.strip() == "Project b deleted"
     assert not daemon.manager.exists(daemon.b)
     rc, out, _ = _run(capsys, "project", "rm", daemon.a, "--yes", "--json")
     assert _json_lines(out) == [{"deleted": True}]
@@ -500,11 +553,15 @@ def test_project_rm_prompt(capsys, daemon, monkeypatch) -> None:
     monkeypatch.setattr(sys, "stdin", _Tty("n\n"))
     rc, _, err = _run(capsys, "project", "rm", "b")
     assert rc == cli.EXIT_ERROR
-    assert "Projekt b samt allen Zeilen und Sitzungen" in err and "abgebrochen" in err
+    assert "delete project b with all its lines and sessions? [y/N]" in err and "aborted" in err
     assert daemon.manager.exists(daemon.b)
-    monkeypatch.setattr(sys, "stdin", _Tty("j\n"))
+    monkeypatch.setattr(sys, "stdin", _Tty("j\n"))  # nur englische Antworten zählen
+    rc, _, err = _run(capsys, "project", "rm", "b")
+    assert rc == cli.EXIT_ERROR and "aborted" in err
+    assert daemon.manager.exists(daemon.b)
+    monkeypatch.setattr(sys, "stdin", _Tty("y\n"))
     rc, out, _ = _run(capsys, "project", "rm", "b")
-    assert rc == 0 and "gelöscht" in out
+    assert rc == 0 and "deleted" in out
     assert not daemon.manager.exists(daemon.b)
 
 
@@ -518,7 +575,7 @@ def test_project_add_with_id(capsys, daemon) -> None:
     assert (st["id"], st["name"], st["port"]) == (ID_X, "fw", "COM9")
     rc, out, err = _run(capsys, "project", "add", "anders", "--id", ID_X, "--port", "COM8")
     assert rc == 0
-    assert "Projekt gibt es schon" in err and ID_X in err
+    assert "project already exists" in err and ID_X in err
     assert f"fw ({ID_X})" in out and "COM9" in out  # unverändert
     assert daemon.manager.get(ID_X).port == "COM9"
 
@@ -618,7 +675,7 @@ def test_broken_project_file_exits_4(capsys, daemon, monkeypatch) -> None:
     monkeypatch.delenv("DBGMON_PROJECT")
     rc, out, err = _run(capsys, "lines")
     assert rc == cli.EXIT_ERROR and out == ""
-    assert str(path) in err and "ungültig" in err
+    assert str(path) in err and "invalid" in err
     # mit -p oder DBGMON_PROJECT wird die Datei gar nicht gelesen
     assert _run(capsys, "-p", "a", "lines")[0] == 0
     monkeypatch.setenv("DBGMON_PROJECT", "a")
@@ -670,7 +727,7 @@ def test_init_new_file_and_project(capsys, daemon, monkeypatch) -> None:
     assert rc == 0, err
     pf = projectfile.read_project_file(d / projectfile.PROJECT_FILE)
     assert pf.name == "wetterstation" and uuid.UUID(pf.id).version == 4
-    assert "neu angelegt" in out and "Projekt angelegt" in out and f"wetterstation ({pf.id})" in out
+    assert "(created)" in out and "project created" in out and f"wetterstation ({pf.id})" in out
     mon = daemon.manager.get(pf.id)
     assert mon.name == "wetterstation" and mon.port == "COM8" and mon.status()["baud"] == 9600
     assert "port" not in json.loads((d / projectfile.PROJECT_FILE).read_text(encoding="utf-8"))
@@ -699,7 +756,7 @@ def test_init_existing_file_twice(capsys, daemon, monkeypatch) -> None:
     assert not (sub / projectfile.PROJECT_FILE).exists()
     assert (d / projectfile.PROJECT_FILE).read_bytes() == content
     rc, out, _ = _run(capsys, "init", "wetter")  # gleicher Name, andere Schreibweise: ok
-    assert rc == 0 and "vorhanden" in out and "Projekt gab es schon" in out
+    assert rc == 0 and "(found)" in out and "project already existed" in out
     assert [m.name for m in daemon.manager.monitors].count("Wetter") == 1
 
 
@@ -725,12 +782,51 @@ def test_init_port_on_existing_project(capsys, daemon, monkeypatch) -> None:
     assert daemon.factory.port("COM8").baudrate == 115200
 
 
+def test_init_take_over_new_project(capsys, daemon, monkeypatch) -> None:
+    d = _fw_dir(monkeypatch)
+    rc, out, err = _run(capsys, "init", "--port", "COM3")
+    assert rc == cli.EXIT_ERROR and out == ""
+    assert "project a" in err and "dbgmon init --port COM3 --take-over" in err
+    pf = projectfile.read_project_file(d / projectfile.PROJECT_FILE)
+    assert not daemon.manager.exists(pf.id)  # Datei ja, Projekt nicht
+
+    rc, out, err = _run(capsys, "init", "--port", "COM3", "--take-over", "--json")
+    assert rc == 0, err
+    resp = _json_lines(out)[0]
+    assert resp["project_created"] is True and resp["project"]["id"] == pf.id
+    assert resp["project"]["taken_from"] == {"id": daemon.a, "name": "a"}
+    assert "Port COM3 taken over from project a" in err
+    wait_until(lambda: _state(daemon.manager, pf.id) == "connected")
+    assert _state(daemon.manager, "a") == "no_port"
+
+
+def test_init_take_over_existing_project(capsys, daemon, monkeypatch) -> None:
+    """Board wechselt zu einem Projekt, das es auf diesem Rechner schon gibt (B)."""
+    d = _fw_dir(monkeypatch)
+    _write_file(d, ID_X, "fw")
+    daemon.manager.create("fw", "COM8", None, ID_X)
+    wait_until(lambda: _state(daemon.manager, "fw") == "connected")
+    rc, _, err = _run(capsys, "init", "--port", "COM3")
+    assert rc == cli.EXIT_ERROR and "project a" in err and "--take-over" in err
+    assert daemon.manager.get("fw").port == "COM8"
+
+    rc, out, err = _run(capsys, "init", "--port", "COM3", "--take-over", "--json")
+    assert rc == 0, err
+    resp = _json_lines(out)[0]
+    assert resp["project_created"] is False and resp["project"]["taken_from"]["name"] == "a"
+    wait_until(lambda: _state(daemon.manager, "fw") == "connected")
+    assert daemon.manager.get("fw").port == "COM3" and daemon.manager.get("a").port is None
+    # der Flash-Hook findet per Port das neue Projekt
+    rc, out, _ = _run(capsys, "release", "--port", "COM3", "--json")
+    assert rc == 0 and _json_lines(out)[0]["project"] == ID_X
+
+
 def test_init_existing_project_with_other_name_hints(capsys, daemon, monkeypatch) -> None:
     d = _fw_dir(monkeypatch)
     _write_file(d, daemon.b, "fw")
     rc, out, err = _run(capsys, "init")
-    assert rc == 0 and "Projekt gab es schon" in out
-    assert "heißt im Daemon b" in err
+    assert rc == 0 and "project already existed" in out
+    assert "named b in the daemon" in err
 
 
 def test_init_name_taken(capsys, daemon, monkeypatch) -> None:
@@ -750,14 +846,14 @@ def test_init_without_daemon_writes_file(capsys, no_daemon, monkeypatch) -> None
     rc, out, err = _run(capsys, "init")
     assert rc == cli.EXIT_UNREACHABLE and out == ""
     path = d / projectfile.PROJECT_FILE
-    assert path.is_file() and str(path) in err and "nicht erreichbar" in err
+    assert path.is_file() and str(path) in err and "not reachable" in err
     assert projectfile.read_project_file(path).name == "wetterstation"
 
 
 def test_init_invalid_default_name(capsys, no_daemon, monkeypatch) -> None:
     d = _fw_dir(monkeypatch, "x" * 41)
     rc, _, err = _run(capsys, "init")
-    assert rc == cli.EXIT_ERROR and "NAME angeben" in err
+    assert rc == cli.EXIT_ERROR and "specify NAME" in err
     assert not (d / projectfile.PROJECT_FILE).exists()
 
 
@@ -780,10 +876,10 @@ def test_clear_yes(capsys, daemon) -> None:
     assert resp["cleared"]["lines"] >= 3 and resp["cleared"]["sessions"] >= 1
     assert resp["project"]["id"] == daemon.a
     texts = [x["text"] for x in _all_lines(daemon)]
-    assert "sensor dead" not in texts and "Verlauf gelöscht" in texts
+    assert "sensor dead" not in texts and CLEARED_TEXT in texts
     assert "in b" in [x["text"] for x in _all_lines(daemon, "b")]
     rc, out, _ = _run(capsys, "-p", "b", "clear", "--yes")
-    assert rc == 0 and re.fullmatch(r"Projekt b geleert: \d+ Zeilen, \d+ Sitzungen gelöscht\n", out)
+    assert rc == 0 and re.fullmatch(r"Project b cleared: \d+ lines, \d+ sessions deleted\n", out)
 
 
 def test_clear_needs_confirmation(capsys, daemon, monkeypatch) -> None:
@@ -792,11 +888,11 @@ def test_clear_needs_confirmation(capsys, daemon, monkeypatch) -> None:
     assert rc == cli.EXIT_ERROR and out == "" and "--yes" in err
     monkeypatch.setattr(sys, "stdin", _Tty("\n"))  # Vorgabe: nein
     rc, _, err = _run(capsys, "clear")
-    assert rc == cli.EXIT_ERROR and "Alle Zeilen und Sitzungen von a" in err
+    assert rc == cli.EXIT_ERROR and "all lines and sessions of a" in err
     assert "sensor dead" in [x["text"] for x in _all_lines(daemon)]
-    monkeypatch.setattr(sys, "stdin", _Tty("ja\n"))
+    monkeypatch.setattr(sys, "stdin", _Tty("yes\n"))
     rc, out, _ = _run(capsys, "clear")
-    assert rc == 0 and "geleert" in out
+    assert rc == 0 and "cleared" in out
     assert "sensor dead" not in [x["text"] for x in _all_lines(daemon)]
 
 
@@ -849,7 +945,7 @@ def test_lines_truncated_hint(capsys, daemon) -> None:
     _fill(daemon)
     rc, out, err = _run(capsys, "lines", "--last", "1")
     assert rc == 0 and len(out.splitlines()) == 1
-    assert "gekürzt" in err
+    assert "truncated" in err
 
 
 def test_lines_api_errors_exit_4(capsys, daemon) -> None:
@@ -909,20 +1005,35 @@ def test_tail_follow_lost_connection_exits_3(capsys, daemon, monkeypatch) -> Non
     monkeypatch.setattr(ws_client, "connect", lambda *a, **k: FakeWs())
     rc, _, err = _run(capsys, "tail", "-f")
     assert rc == cli.EXIT_UNREACHABLE
-    assert "getrennt" in err
+    assert "connection to the daemon lost" in err
 
 
 def test_tail_follow_cleared_and_project_deleted(capsys, daemon) -> None:
     def later() -> None:
         daemon.manager.clear("a")
-        wait_until(lambda: "Verlauf gelöscht" in [x["text"] for x in _all_lines(daemon)])
+        wait_until(lambda: CLEARED_TEXT in [x["text"] for x in _all_lines(daemon)])
         daemon.manager.delete("a")
 
     _later(0.5, later)
     rc, out, err = _run(capsys, "tail", "-f", "-n", "1")
     assert rc == cli.EXIT_ERROR
-    assert "Verlauf des Projekts wurde gelöscht" in err and "Projekt wurde gelöscht" in err
-    assert "Verlauf gelöscht" in out
+    assert "the project's history was cleared" in err and "project was deleted" in err
+    assert CLEARED_TEXT in out
+
+
+def test_tail_follow_ignores_port_taken(capsys, daemon) -> None:
+    """port_taken bricht ``tail -f`` nicht ab; die system-Zeile „handed over“ erscheint."""
+    def later() -> None:
+        daemon.manager.create("c", "COM3", take_over=True)
+        wait_until(lambda: "Port COM3 handed over to project c" in [x["text"] for x in _all_lines(daemon)])
+        time.sleep(0.3)  # port_taken geht vor dem Löschen hinaus
+        daemon.manager.delete("a")
+
+    _later(0.5, later)
+    rc, out, err = _run(capsys, "tail", "-f", "-n", "1")
+    assert rc == cli.EXIT_ERROR  # erst project_deleted beendet den Strom
+    assert "Port COM3 handed over to project c" in out
+    assert "project was deleted" in err and "port_taken" not in err + out
 
 
 # ---------------------------------------------------------------- wait
@@ -947,14 +1058,14 @@ def test_wait_match_json(capsys, daemon) -> None:
 def test_wait_ignores_other_project(capsys, daemon) -> None:
     _later(0.2, lambda: _ser(daemon, "COM4").inject(b"ready\r\n"))
     rc, _, err = _run(capsys, "wait", "ready", "--timeout", "1")
-    assert rc == cli.EXIT_WAIT_TIMEOUT and "Timeout" in err
+    assert rc == cli.EXIT_WAIT_TIMEOUT and "timeout after" in err
 
 
 def test_wait_fail_pattern(capsys, daemon) -> None:
     _later(0.3, lambda: _ser(daemon).inject(b"Guru Meditation Error\r\nWiFi connected\r\n"))
     rc, out, err = _run(capsys, "wait", "WiFi", "--fail", "Guru", "--timeout", "5")
     assert rc == cli.EXIT_WAIT_FAIL
-    assert "Guru Meditation Error" in out and "Fehlschlag" in err
+    assert "Guru Meditation Error" in out and "failure" in err
 
 
 def test_wait_fail_on_error(capsys, daemon) -> None:
@@ -966,7 +1077,7 @@ def test_wait_fail_on_error(capsys, daemon) -> None:
 def test_wait_timeout(capsys, daemon) -> None:
     rc, out, err = _run(capsys, "wait", "never", "--timeout", "0.3")
     assert rc == cli.EXIT_WAIT_TIMEOUT
-    assert out == "" and "Timeout" in err
+    assert out == "" and "timeout after" in err
 
 
 def test_wait_after_uses_backlog(capsys, daemon) -> None:
@@ -993,7 +1104,7 @@ def test_sessions_and_session(capsys, daemon) -> None:
     assert sessions[0]["port"] == "COM3"
     rc, out, _ = _run(capsys, "session", "current")
     assert rc == 0
-    assert out.startswith("Sitzung 1 ") and "laufend" in out and "COM3" in out
+    assert out.startswith("Session 1 ") and "running" in out and "COM3" in out
     rc, out, _ = _run(capsys, "-p", "b", "session", "1", "--json")
     s = _json_lines(out)[0]
     assert s["session"] == 1 and s["port"] == "COM4"
@@ -1045,7 +1156,7 @@ def test_reset(capsys, daemon) -> None:
 def test_release_by_port_and_acquire(capsys, daemon, monkeypatch) -> None:
     monkeypatch.setenv("DBGMON_PROJECT", "b")  # --port genügt; das Projekt aus der Umgebung zählt nicht
     rc, out, _ = _run(capsys, "release", "--port", "com3", "--timeout", "60")
-    assert rc == 0 and out.strip() == "Port COM3 von Projekt a freigegeben (Lease 60 s)"
+    assert rc == 0 and out.strip() == "Port COM3 of project a released (lease 60 s)"
     assert _state(daemon.manager, "a") == "released"
     assert _state(daemon.manager, "b") == "connected"
     rc, out, _ = _run(capsys, "-p", "a", "status")
@@ -1066,7 +1177,7 @@ def test_release_by_project(capsys, daemon) -> None:
 
 def test_release_unknown_port_changes_nothing(capsys, daemon) -> None:
     rc, out, _ = _run(capsys, "release", "--port", "COM9")
-    assert rc == 0 and "kein Projekt hat Port COM9" in out
+    assert rc == 0 and "no project has port COM9" in out
     rc, out, _ = _run(capsys, "release", "--port", "COM9", "--json")
     assert _json_lines(out)[0] == {"released": False, "project": None, "status": None}
     assert _state(daemon.manager, "a") == "connected"
@@ -1085,10 +1196,10 @@ def test_shutdown_text(capsys, daemon) -> None:
     ser = _ser(daemon)
     rc, out, _ = _run(capsys, "shutdown")
     assert rc == 0
-    assert out.strip() == "Daemon wird beendet"
+    assert out.strip() == "Daemon is shutting down"
     for name in ("a", "b"):
         texts = [x["text"] for x in _all_lines(daemon, name) if x["source"] == "system"]
-        assert texts[-1] == "Daemon wird beendet (CLI)"
+        assert texts[-1] == "Daemon shutting down (CLI)"
     wait_until(lambda: not ser.is_open)
 
 
@@ -1101,14 +1212,14 @@ def test_shutdown_json(capsys, daemon) -> None:
 def test_shutdown_unreachable_exits_3(capsys, no_daemon) -> None:
     rc, out, err = _run(capsys, "shutdown")
     assert rc == cli.EXIT_UNREACHABLE
-    assert out == "" and "nicht erreichbar" in err
+    assert out == "" and "not reachable" in err
 
 
 def test_tail_follow_ends_on_shutdown_message(capsys, daemon) -> None:
     _later(0.5, lambda: cli.Client().post("/api/shutdown", {"reason": "Test"}))
     rc, _, err = _run(capsys, "tail", "-f", "-n", "1")
     assert rc == cli.EXIT_UNREACHABLE
-    assert "beendet" in err
+    assert "daemon was shut down" in err
 
 
 def test_serve_process_exits_after_shutdown(capsys, tmp_path, monkeypatch) -> None:
@@ -1135,7 +1246,7 @@ def test_serve_process_exits_after_shutdown(capsys, tmp_path, monkeypatch) -> No
 
         wait_until(up, timeout=30, interval=0.2)
         rc, out, _ = _run(capsys, "shutdown")
-        assert rc == 0 and "Daemon wird beendet" in out
+        assert rc == 0 and "Daemon is shutting down" in out
         assert proc.wait(timeout=10) == 0
     finally:
         if proc.poll() is None:
@@ -1149,7 +1260,7 @@ def test_serve_process_exits_after_shutdown(capsys, tmp_path, monkeypatch) -> No
         texts = [x["text"] for x in s.query_lines(LineFilter(sources=("system",)), 100)[0]]
     finally:
         s.close()
-    assert "Daemon wird beendet (CLI)" in texts
+    assert "Daemon shutting down (CLI)" in texts
 
 
 # ---------------------------------------------------------------- flash
@@ -1234,7 +1345,7 @@ def test_flash_acquires_after_ctrl_c(capsys, daemon, monkeypatch) -> None:
 def test_flash_unknown_port_not_released(capsys, daemon) -> None:
     rc, _, err = _run(capsys, "flash", "--port", "COM9", "--", sys.executable, "-c", _CHILD, "a")
     assert rc == 5  # Daemon hat COM3 behalten
-    assert "nicht freigegeben" in err
+    assert "port not released" in err
     assert _host_texts(daemon) == [] and _host_texts(daemon, "b") == []  # ohne Freigabe keine Marker
     assert _state(daemon.manager, "a") == "connected"
 
@@ -1243,24 +1354,24 @@ def test_flash_project_without_port(capsys, daemon) -> None:
     daemon.manager.create("ohne")
     rc, _, err = _run(capsys, "-p", "ohne", "flash", "--", sys.executable, "-c", "import sys; sys.exit(6)")
     assert rc == 6
-    assert "hat keinen Port" in err
+    assert "has no port" in err
     assert _host_texts(daemon, "ohne") == []
 
 
 def test_flash_unknown_project_runs_command(capsys, daemon) -> None:
     rc, _, err = _run(capsys, "-p", "zzz", "flash", "--", sys.executable, "-c", "import sys; sys.exit(8)")
     assert rc == 8
-    assert "kein Monitor" in err
+    assert "no monitor" in err
 
 
 def test_flash_without_daemon_runs_command(capsys, no_daemon) -> None:
     exit7 = (sys.executable, "-c", "import sys; sys.exit(7)")
     rc, _, err = _run(capsys, "flash", "--port", "COM3", "--", *exit7)
     assert rc == 7
-    assert "kein Monitor" in err
+    assert "no monitor" in err
     rc, _, err = _run(capsys, "-p", "a", "flash", "--", *exit7)
     assert rc == 7
-    assert "kein Monitor" in err
+    assert "no monitor" in err
 
 
 def test_flash_url_off_runs_command_without_requests(capsys, daemon, monkeypatch) -> None:
@@ -1285,7 +1396,7 @@ def test_flash_command_not_found(capsys, monkeypatch) -> None:
     monkeypatch.setenv("DBGMON_URL", "off")
     rc, _, err = _run(capsys, "flash", "--port", "COM3", "--", "dbgmon-gibt-es-nicht-xyz")
     assert rc == 127
-    assert "nicht gefunden" in err
+    assert "command not found" in err
 
 
 @pytest.mark.skipif(shutil.which("powershell") is None, reason="nur mit Windows PowerShell")

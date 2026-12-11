@@ -8,7 +8,12 @@ API-Threads). Lesezugriffe öffnen je Abfrage eine eigene Verbindung; im WAL-Mod
 blockieren sie den Schreiber nicht.
 
 Schema-Version über ``PRAGMA user_version``: 0 mit Tabelle ``lines`` ist der Stand vor
-den Projekten (v1) und wird beim Öffnen in einer Transaktion nach v2 migriert.
+den Projekten (v1), 2 der Stand ohne ``sessions.end_reason``; beide werden beim Öffnen
+in einer Transaktion auf die aktuelle Version (3) gebracht.
+
+Port-Übernahme: ``create_project``, ``update_project`` und ``rekey_project`` nehmen
+``take_port_from`` (``id`` des abgebenden Projekts) an — dessen Port wird in derselben
+Transaktion auf ``NULL`` gesetzt, in der das Zielprojekt ihn bekommt.
 """
 
 from __future__ import annotations
@@ -30,11 +35,15 @@ from .parser import ALL_LEVELS
 
 SOURCES = ("device", "host", "system")
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_BAUD = 115200
 DEFAULT_PROJECT = "default"
 
-_TABLES_V2 = f"""
+# Sitzungsende ohne Nachfolge-Sitzung (Feld ``end_reason``)
+END_PORT_REMOVED = "port_removed"
+END_PORT_TAKEN = "port_taken"
+
+_TABLES = f"""
 CREATE TABLE projects (
     id      TEXT PRIMARY KEY,
     name    TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -70,11 +79,12 @@ CREATE TABLE sessions (
     n_warn      INTEGER NOT NULL DEFAULT 0,
     n_error     INTEGER NOT NULL DEFAULT 0,
     n_raw       INTEGER NOT NULL DEFAULT 0,
+    end_reason  TEXT,
     PRIMARY KEY (project, session)
 )
 """
 
-_INDEXES_V2 = """
+_INDEXES = """
 CREATE INDEX lines_project ON lines(project, id);
 CREATE INDEX lines_session ON lines(project, session, id);
 CREATE INDEX lines_ts ON lines(ts_epoch)
@@ -197,6 +207,7 @@ def _row_to_session(row: sqlite3.Row) -> dict[str, Any]:
         "session": row["session"],
         "start": row["start"],
         "end": row["end"],
+        "end_reason": row["end_reason"],
         "reason": row["reason"],
         "boot_reason": row["boot_reason"],
         "port": row["port"],
@@ -208,6 +219,17 @@ def _row_to_session(row: sqlite3.Row) -> dict[str, Any]:
 
 def _row_to_project(row: Sequence[Any]) -> dict[str, Any]:
     return {"id": row[0], "name": row[1], "port": row[2], "baud": row[3], "created": row[4]}
+
+
+def _project_fields(
+    name: str | None, port: str | None, baud: int | None, clear_port: bool
+) -> dict[str, Any]:
+    """Zu ändernde Projektspalten: ``None`` heißt unverändert, ``clear_port`` setzt ``port = NULL``."""
+    given = (("name", name), ("port", port), ("baud", baud))
+    fields: dict[str, Any] = {k: v for k, v in given if v is not None}
+    if clear_port:
+        fields["port"] = None
+    return fields
 
 
 def _statements(script: str) -> list[str]:
@@ -252,7 +274,7 @@ class Store:
     # ------------------------------------------------------------------ Schema
 
     def _ensure_schema(self) -> None:
-        """Frische DB anlegen bzw. v1 migrieren — beides in einer Transaktion, idempotent."""
+        """Frische DB anlegen bzw. v1/v2 migrieren — jeweils in einer Transaktion, idempotent."""
         db = self._db
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -261,12 +283,15 @@ class Store:
                 if self._has_table("lines"):
                     self._migrate_v1()
                 else:
-                    for stmt in _statements(_TABLES_V2) + _statements(_INDEXES_V2):
+                    for stmt in _statements(_TABLES) + _statements(_INDEXES):
                         db.execute(stmt)
+                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            elif version == 2:  # v2 → v3: Sitzungsende ohne Nachfolgerin
+                db.execute("ALTER TABLE sessions ADD COLUMN end_reason TEXT")
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             elif version != SCHEMA_VERSION:
                 raise SchemaError(
-                    f"{self.path}: Schema-Version {version} ist unbekannt (erwartet {SCHEMA_VERSION})"
+                    f"{self.path}: unknown schema version {version} (expected {SCHEMA_VERSION})"
                 )
             db.commit()
         except BaseException:
@@ -278,7 +303,7 @@ class Store:
         return row.fetchone() is not None
 
     def _migrate_v1(self) -> None:
-        """v1 (ohne Projekte) → v2: alles gehört danach dem Projekt ``default``.
+        """v1 (ohne Projekte) → aktuelles Schema: alles gehört danach dem Projekt ``default``.
 
         Port und Baudrate kommen aus der Tabelle ``config``, die danach entfällt. Läuft
         innerhalb der Transaktion von ``_ensure_schema``.
@@ -302,7 +327,7 @@ class Store:
         db.execute("ALTER TABLE lines RENAME TO lines_v1")
         if self._has_table("sessions"):
             db.execute("ALTER TABLE sessions RENAME TO sessions_v1")
-        for stmt in _statements(_TABLES_V2):
+        for stmt in _statements(_TABLES):
             db.execute(stmt)
 
         pid = str(uuid.uuid4())
@@ -329,7 +354,7 @@ class Store:
             db.execute("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'lines'", (seq,))
         elif seq:
             db.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('lines', ?)", (seq,))
-        for stmt in _statements(_INDEXES_V2):
+        for stmt in _statements(_INDEXES):
             db.execute(stmt)
 
     def _load_last_id(self) -> int:
@@ -364,33 +389,63 @@ class Store:
         return _row_to_project(row) if row else None
 
     def create_project(
-        self, name: str, port: str | None = None, baud: int = DEFAULT_BAUD, project_id: str | None = None
+        self,
+        name: str,
+        port: str | None = None,
+        baud: int = DEFAULT_BAUD,
+        project_id: str | None = None,
+        take_port_from: str | None = None,
     ) -> dict[str, Any]:
         """Projekt anlegen; ``project_id`` vorgegeben (geprüft vom Aufrufer), sonst neue UUID4.
 
-        ``sqlite3.IntegrityError`` bei vergebenem Namen oder vergebener ``id``.
+        ``take_port_from``: diesem Projekt in derselben Transaktion den Port nehmen.
+        ``sqlite3.IntegrityError`` (nichts geändert) bei vergebenem Namen oder ``id``.
         """
         project = {"id": project_id or str(uuid.uuid4()), "name": name, "port": port, "baud": baud,
                    "created": iso(now_local())}
+        db = self._db
         with self._lock:
-            self._db.execute(
-                f"INSERT INTO projects ({_PROJECT_COLS}) VALUES (?, ?, ?, ?, ?)",
-                tuple(project[k] for k in ("id", "name", "port", "baud", "created")),
-            )
-            self._db.commit()
+            try:
+                self._take_port(take_port_from)
+                db.execute(
+                    f"INSERT INTO projects ({_PROJECT_COLS}) VALUES (?, ?, ?, ?, ?)",
+                    tuple(project[k] for k in ("id", "name", "port", "baud", "created")),
+                )
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
         return project
 
     def update_project(
-        self, project: str, name: str | None = None, port: str | None = None, baud: int | None = None
+        self,
+        project: str,
+        name: str | None = None,
+        port: str | None = None,
+        baud: int | None = None,
+        clear_port: bool = False,
+        take_port_from: str | None = None,
     ) -> dict[str, Any] | None:
-        """Nur die übergebenen Felder ändern; ``None`` bei unbekanntem Projekt."""
-        fields = {k: v for k, v in (("name", name), ("port", port), ("baud", baud)) if v is not None}
-        if fields:
-            assignments = ", ".join(f"{k} = ?" for k in fields)
-            args = (*fields.values(), project)
+        """Nur die übergebenen Felder ändern — eine Transaktion; ``None`` bei unbekanntem Projekt.
+
+        ``clear_port`` entfernt den Port; ``take_port_from`` nimmt diesem Projekt seinen
+        Port (für die Übernahme durch ``project``).
+        """
+        fields = _project_fields(name=name, port=port, baud=baud, clear_port=clear_port)
+        if fields or take_port_from:
+            db = self._db
             with self._lock:
-                self._db.execute(f"UPDATE projects SET {assignments} WHERE id = ?", args)
-                self._db.commit()
+                try:
+                    self._take_port(take_port_from)
+                    if fields:
+                        assignments = ", ".join(f"{k} = ?" for k in fields)
+                        db.execute(
+                            f"UPDATE projects SET {assignments} WHERE id = ?", (*fields.values(), project)
+                        )
+                    db.commit()
+                except BaseException:
+                    db.rollback()
+                    raise
         return self.get_project(project)
 
     def rekey_project(
@@ -400,19 +455,23 @@ class Store:
         name: str | None = None,
         port: str | None = None,
         baud: int | None = None,
+        clear_port: bool = False,
+        take_port_from: str | None = None,
     ) -> dict[str, Any] | None:
         """Projekt samt Zeilen und Sitzungen auf ``new_id`` umstellen — eine Transaktion.
 
-        ``name``/``port``/``baud`` (sofern nicht ``None``) werden in derselben Transaktion
-        gespeichert. ``None``, wenn es das Projekt nicht gibt; ``sqlite3.IntegrityError``
-        (nichts geändert), wenn ``new_id`` oder ``name`` schon vergeben ist.
+        ``name``/``port``/``baud`` (sofern nicht ``None``), ``clear_port`` und
+        ``take_port_from`` gelten in derselben Transaktion. ``None``, wenn es das Projekt
+        nicht gibt; ``sqlite3.IntegrityError`` (nichts geändert), wenn ``new_id`` oder
+        ``name`` schon vergeben ist.
         """
-        fields = {"id": new_id}
-        fields.update({k: v for k, v in (("name", name), ("port", port), ("baud", baud)) if v is not None})
+        fields: dict[str, Any] = {"id": new_id}
+        fields.update(_project_fields(name=name, port=port, baud=baud, clear_port=clear_port))
         assignments = ", ".join(f"{k} = ?" for k in fields)
         db = self._db
         with self._lock:
             try:
+                self._take_port(take_port_from)
                 found = db.execute(
                     f"UPDATE projects SET {assignments} WHERE id = ?", (*fields.values(), project)
                 ).rowcount
@@ -429,6 +488,11 @@ class Store:
             if current is not None:
                 self._sessions[new_id] = current
         return self.get_project(new_id)
+
+    def _take_port(self, project: str | None) -> None:
+        """Port des Projekts entfernen — innerhalb der Transaktion des Aufrufers (unter ``_lock``)."""
+        if project is not None:
+            self._db.execute("UPDATE projects SET port = NULL WHERE id = ?", (project,))
 
     def clear_project(self, project: str) -> tuple[int, int]:
         """Alle Zeilen und Sitzungen des Projekts löschen; liefert ``(zeilen, sitzungen)``."""
@@ -463,9 +527,9 @@ class Store:
         when: datetime | None = None,
     ) -> dict[str, Any]:
         if source not in SOURCES:
-            raise ValueError(f"unbekannte Quelle: {source}")
+            raise ValueError(f"unknown source: {source}")
         if level not in ALL_LEVELS:
-            raise ValueError(f"unbekanntes Level: {level}")
+            raise ValueError(f"unknown level: {level}")
         when = when or now_local()
         ts = iso(when)
         raw = text if raw is None else raw
@@ -519,6 +583,25 @@ class Store:
             self._db.commit()
             self._sessions[project] = nr
         return nr
+
+    def end_session(self, project: str, reason: str) -> int | None:
+        """Laufende Sitzung des Projekts ohne Nachfolgerin beenden (``end`` + ``end_reason``).
+
+        Liefert ihre Nummer; ``None``, wenn es keine laufende gibt (keine Sitzung oder schon
+        beendet). Sie bleibt die höchste Sitzung des Projekts (``current_session``).
+        """
+        ts = iso(now_local())
+        with self._lock:
+            current = self._sessions.get(project)
+            if current is None:
+                return None
+            cur = self._db.execute(
+                'UPDATE sessions SET "end" = ?, end_reason = ?'
+                ' WHERE project = ? AND session = ? AND "end" IS NULL',
+                (ts, reason, project, current),
+            )
+            self._db.commit()
+        return current if cur.rowcount else None
 
     def set_boot_reason(self, project: str, boot_reason: str) -> None:
         """Boot-Grund an der laufenden Sitzung des Projekts speichern."""

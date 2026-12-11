@@ -20,7 +20,7 @@ def wait_until(cond: Callable[[], bool], timeout: float = 3.0, interval: float =
         if cond():
             return
         time.sleep(interval)
-    raise AssertionError("Bedingung nicht rechtzeitig erfüllt")
+    raise AssertionError("condition not met in time")
 
 
 class FakeSerial:

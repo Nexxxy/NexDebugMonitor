@@ -136,8 +136,8 @@ Board <-> pyserial <-> Link (Worker-Thread je Projekt)
 2. uvicorn startet auf `127.0.0.1`. Im Lifespan der App wird der Hub an
    die Event-Loop gebunden, der Server als Listener des `ProjectManager`
    registriert und der `ProjectManager` gestartet: je Projekt eine
-   `system`-Zeile „Daemon gestartet …“, dann dessen Link-Thread. Projekte,
-   die später entstehen, starten sofort („Projekt angelegt …“).
+   `system`-Zeile „Daemon started, …“, dann dessen Link-Thread. Projekte,
+   die später entstehen, starten sofort („Project created, …“).
 3. Beim Beenden entfernt der Lifespan den Listener und stoppt den
    `ProjectManager`; jeder Link-Worker schließt seinen Port, eine
    angefangene Zeile wird als Teilzeile abgeschlossen. Das Beenden löst
@@ -153,7 +153,8 @@ Start und Stopp gibt es als zwei gleichwertige Skript-Paare: `run.sh`/`kill.sh`
 für Git Bash und `run.bat`/`kill.bat` für cmd, PowerShell und Doppelklick.
 Beide lesen dieselben Umgebungsvariablen, schreiben dieselben Logdateien
 (`data/server.log`, `data/server.err.log`; bei anderem HTTP-Port
-`data/server-<port>.*`) und melden dieselben Texte und Exit-Codes.
+`data/server-<port>.*`) und melden dieselben (englischen) Texte und
+Exit-Codes.
 
 - **Wrapper und Logik:** Die `.bat`-Dateien sind dünne Wrapper
   (`powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0run.ps1" %*`);

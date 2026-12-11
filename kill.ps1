@@ -1,20 +1,20 @@
-﻿# kill.ps1 — debugMonitor-Daemon auf dem HTTP-Port beenden (Windows PowerShell 5.1).
+﻿# kill.ps1 — stop the debugMonitor daemon on the HTTP port (Windows PowerShell 5.1).
 #
-# Aufruf:  kill.bat
-#          (oder: powershell -NoProfile -ExecutionPolicy Bypass -File kill.ps1)
+# Usage:  kill.bat
+#         (or: powershell -NoProfile -ExecutionPolicy Bypass -File kill.ps1)
 #
-# Windows-Gegenstück zu kill.sh, gleiches Verhalten ohne Git Bash.
+# Windows counterpart of kill.sh, same behavior without Git Bash.
 #
-# Umgebung:
-#   DBGMON_HTTP_PORT   HTTP-Port des Daemons (Standard 3333)
+# Environment:
+#   DBGMON_HTTP_PORT   HTTP port of the daemon (default 3333)
 #
-# Ermittelt den Prozess, der auf 127.0.0.1:<port> lauscht (netstat), geht dessen
-# Elternkette hoch (python -> dbgmon.exe -> uv.exe, wie von `uv run` erzeugt) und
-# beendet den obersten Prozess samt Kindern per taskkill /T /F — alle Projekte des
-# Daemons zugleich. Beendet wird nur ein dbgmon-Prozess: erkannt an der Kommandozeile
-# oder daran, dass der Port auf GET /api/status mit {"version", "projects": […]} antwortet.
-# Per Doppelklick gestartet (Elternprozess explorer.exe), wartet das Fenster am Ende
-# auf einen Tastendruck.
+# Finds the process listening on 127.0.0.1:<port> (netstat), walks up its parent
+# chain (python -> dbgmon.exe -> uv.exe, as created by `uv run`) and kills the topmost
+# process including its children via taskkill /T /F — all projects of the daemon at
+# once. Only a dbgmon process is stopped: recognized by its command line or by the
+# port answering GET /api/status with {"version", "projects": […]}.
+# When started by double-click (parent process explorer.exe), the window waits for a
+# key press at the end.
 
 $ErrorActionPreference = 'Stop'
 
@@ -63,7 +63,7 @@ function Exit-Kill([int]$Code) {
 }
 
 trap {
-    Write-ErrLine "Fehler: $($_.Exception.Message)"
+    Write-ErrLine "Error: $($_.Exception.Message)"
     Exit-Kill 1
 }
 
@@ -71,7 +71,7 @@ trap {
 
 $HttpPort = if ($env:DBGMON_HTTP_PORT) { $env:DBGMON_HTTP_PORT } else { '3333' }
 if ($HttpPort -notmatch '^[1-9][0-9]{0,4}$' -or [int]$HttpPort -gt 65535) {
-    Write-ErrLine "Fehler: DBGMON_HTTP_PORT ist kein gültiger Port: $HttpPort"
+    Write-ErrLine "Error: DBGMON_HTTP_PORT is not a valid port: $HttpPort"
     Exit-Kill 2
 }
 
@@ -115,7 +115,7 @@ function Test-DbgmonStatus {
 
 $pids = Get-ListenPids
 if ($pids.Count -eq 0) {
-    Write-Out "Kein Daemon auf Port $HttpPort — nichts zu tun."
+    Write-Out "No daemon on port $HttpPort — nothing to do."
     Exit-Kill 0
 }
 
@@ -145,7 +145,7 @@ foreach ($id in $pids) {
 }
 
 if ($tree.Count -eq 0) {
-    Write-Out "Prozess auf Port $HttpPort nicht mehr gefunden."
+    Write-Out "Process on port $HttpPort no longer found."
 }
 
 $statusOk = Test-DbgmonStatus
@@ -156,14 +156,14 @@ $rc = 0
 $killed = @()
 foreach ($t in $tree) {
     if ($t.Leaf -notmatch '^python[0-9.]*w?\.exe$' -or (-not $t.IsDbg -and -not $statusOk)) {
-        Write-ErrLine "Warnung: Auf Port $HttpPort lauscht $($t.Leaf) (PID $($t.Pid)) — kein dbgmon-Daemon, nicht beendet."
+        Write-ErrLine "Warning: $($t.Leaf) (PID $($t.Pid)) is listening on port $HttpPort — not a dbgmon daemon, not stopped."
         $rc = 1
         continue
     }
-    Write-Out "Beende $($t.RootName) (PID $($t.Root)) mit Kindern — lauschend: $($t.Leaf) (PID $($t.Pid)), Kette: $($t.Chain -join ' <- ')"
+    Write-Out "Stopping $($t.RootName) (PID $($t.Root)) with children — listening: $($t.Leaf) (PID $($t.Pid)), chain: $($t.Chain -join ' <- ')"
     $out = & taskkill.exe /PID $t.Root /T /F 2>&1
     if ($LASTEXITCODE -ne 0) {
-        Write-ErrLine "Fehler: taskkill PID $($t.Root) fehlgeschlagen: $(($out | ForEach-Object { [string]$_ }) -join ' ')"
+        Write-ErrLine "Error: taskkill PID $($t.Root) failed: $(($out | ForEach-Object { [string]$_ }) -join ' ')"
         $rc = 1
     }
     $killed += $t.Chain
@@ -177,14 +177,14 @@ while ($killed.Count -gt 0 -and (Get-ListenPids).Count -gt 0 -and $watch.Elapsed
 
 $left = @($killed | Where-Object { Test-ProcessAlive $_ })
 if ($left.Count -gt 0) {
-    Write-ErrLine "Fehler: Prozesse laufen noch: $($left -join ' ')"
+    Write-ErrLine "Error: processes still running: $($left -join ' ')"
     $rc = 1
 }
 
 $still = Get-ListenPids
 if ($still.Count -gt 0) {
-    Write-ErrLine "Fehler: Port $HttpPort ist weiterhin belegt (PID $($still -join ' '))."
+    Write-ErrLine "Error: port $HttpPort is still in use (PID $($still -join ' '))."
     Exit-Kill 1
 }
-Write-Out "Port $HttpPort ist frei."
+Write-Out "Port $HttpPort is free."
 Exit-Kill $rc

@@ -1,6 +1,6 @@
 @echo off
-rem kill.bat - debugMonitor-Daemon auf dem HTTP-Port beenden (ohne Git Bash).
-rem Aufruf: kill.bat   - Logik und Details: kill.ps1
+rem kill.bat - stop the debugMonitor daemon on the HTTP port (without Git Bash).
+rem Usage: kill.bat   - logic and details: kill.ps1
 setlocal
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0kill.ps1" %*
 exit /b %ERRORLEVEL%

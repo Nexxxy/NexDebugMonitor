@@ -45,13 +45,17 @@ class Unreachable(ClientError):
 
 
 class ApiError(ClientError):
-    """HTTP-Fehler mit dem Fehlerformat ``{"error": {"code", "message"}}``."""
+    """HTTP-Fehler mit dem Fehlerformat ``{"error": {"code", "message"}}``.
 
-    def __init__(self, status: int, code: str, message: str):
+    ``details`` sind die übrigen Felder des Fehlerobjekts (z. B. ``held_by``).
+    """
+
+    def __init__(self, status: int, code: str, message: str, details: dict[str, Any] | None = None):
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
+        self.details = details or {}
 
 
 class _Connection(http.client.HTTPConnection):
@@ -109,7 +113,7 @@ class Client:
     ) -> tuple[int, Any]:
         """Wie ``request``, liefert aber ``(HTTP-Status, Body)`` (z. B. 200 vs. 201)."""
         if is_off(self.base_url):
-            raise Unreachable(f"{URL_ENV}={URL_OFF} — Daemon abgeschaltet")
+            raise Unreachable(f"{URL_ENV}={URL_OFF} — daemon disabled")
         url = self.base_url + path
         qs = _query_string(query or {})
         if qs:
@@ -126,9 +130,9 @@ class Client:
         except urllib.error.HTTPError as exc:
             raise _api_error(exc) from exc
         except urllib.error.URLError as exc:
-            raise Unreachable(f"Daemon unter {self.base_url} nicht erreichbar ({exc.reason})") from exc
+            raise Unreachable(f"daemon at {self.base_url} not reachable ({exc.reason})") from exc
         except (TimeoutError, ConnectionError, http.client.HTTPException, OSError) as exc:
-            raise Unreachable(f"Daemon unter {self.base_url} nicht erreichbar ({exc})") from exc
+            raise Unreachable(f"daemon at {self.base_url} not reachable ({exc})") from exc
 
     def get(self, path: str, query: dict[str, Any] | None = None, timeout: float = READ_TIMEOUT_S) -> Any:
         return self.request("GET", path, query=query, timeout=timeout)
@@ -184,6 +188,7 @@ def _api_error(exc: urllib.error.HTTPError) -> ApiError:
     try:
         body = json.loads(exc.read().decode("utf-8"))
         err = body["error"]
-        return ApiError(exc.code, str(err["code"]), str(err["message"]))
-    except (ValueError, KeyError, TypeError, OSError):
+        details = {k: v for k, v in err.items() if k not in ("code", "message")}
+        return ApiError(exc.code, str(err["code"]), str(err["message"]), details)
+    except (ValueError, KeyError, TypeError, AttributeError, OSError):
         return ApiError(exc.code, "http_error", f"HTTP {exc.code} {exc.reason}")

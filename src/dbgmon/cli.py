@@ -73,12 +73,12 @@ DEFAULT_TAIL = 20
 DEFAULT_WAIT_TIMEOUT_S = 10.0
 DEFAULT_LEASE_S = 120.0
 LEASE_MIN_S, LEASE_MAX_S = 1.0, 3600.0
-LEASE_HELP = "Lease in Sekunden, 1–3600 (Standard 120)"
-JSON_HELP = "Ausgabe als JSON (eine Zeile je Datensatz)"
-PROJECT_HELP = f"Projekt (Name oder UUID), Vorgabe aus {PROJECT_ENV}, sonst id aus {PROJECT_FILE}"
-INIT_HINT = f"dbgmon init (legt {PROJECT_FILE} an und das Projekt im Daemon)"
-YES_HELP = "ohne Rückfrage löschen"
-YES_ANSWERS = ("j", "ja", "y", "yes")
+LEASE_HELP = "lease in seconds, 1–3600 (default 120)"
+JSON_HELP = "output as JSON (one line per record)"
+PROJECT_HELP = f"project (name or UUID); default from {PROJECT_ENV}, else the id in {PROJECT_FILE}"
+INIT_HINT = f"dbgmon init (creates {PROJECT_FILE} and the project in the daemon)"
+YES_HELP = "delete without asking"
+YES_ANSWERS = ("y", "yes")
 
 # Flash-Hook (spec_rest): 0,5 s Verbindungs-Timeout; die Antwort auf release kommt
 # erst nach dem Schließen des Ports, dafür reicht die Kommando-Frist des Daemons.
@@ -101,7 +101,7 @@ class CliParser(argparse.ArgumentParser):
 
     def error(self, message: str) -> NoReturn:
         self.print_usage(sys.stderr)
-        self.exit(EXIT_ERROR, f"{self.prog}: Fehler: {message}\n")
+        self.exit(EXIT_ERROR, f"{self.prog}: error: {message}\n")
 
 
 class UsageError(Exception):
@@ -205,29 +205,29 @@ def format_line(line: dict[str, Any], color: bool = False) -> str:
 def format_status(st: dict[str, Any]) -> list[str]:
     """Ein ``Project``-Objekt als ``Feld: Wert``-Zeilen."""
     rows = [
-        ("Projekt", f"{st.get('name')} ({st.get('id')})"),
-        ("Zustand", f"{st.get('state')} seit {_clock(st.get('state_since'))}"),
-        ("Port", f"{st.get('port') or '(keiner)'} @ {st.get('baud')} Baud"),
-        ("Sitzung", "(keine)" if st.get("session") is None else str(st["session"])),
-        ("Letzte ID", str(st.get("last_id"))),
+        ("Project", f"{st.get('name')} ({st.get('id')})"),
+        ("State", f"{st.get('state')} since {_clock(st.get('state_since'))}"),
+        ("Port", f"{st.get('port') or '(none)'} @ {st.get('baud')} baud"),
+        ("Session", "(none)" if st.get("session") is None else str(st["session"])),
+        ("Last ID", str(st.get("last_id"))),
     ]
     if st.get("lease_remaining_s") is not None:
-        rows.append(("Lease", f"noch {st['lease_remaining_s']:.0f} s"))
+        rows.append(("Lease", f"{st['lease_remaining_s']:.0f} s left"))
     if st.get("last_error"):
-        rows.append(("Letzter Fehler", str(st["last_error"])))
+        rows.append(("Last error", str(st["last_error"])))
     width = max(len(k) for k, _ in rows) + 1
     return [f"{k + ':':<{width}} {v}" for k, v in rows]
 
 
 def _project_note(p: dict[str, Any]) -> str:
     if p.get("lease_remaining_s") is not None:
-        return f"Lease noch {p['lease_remaining_s']:.0f} s"
+        return f"lease {p['lease_remaining_s']:.0f} s left"
     return str(p.get("last_error") or "")
 
 
 def format_projects(projects: list[dict[str, Any]], with_id: bool = False) -> list[str]:
     """Projekte als Tabelle (Kopfzeile + eine Zeile je Projekt)."""
-    header = ["PROJEKT", *(["ID"] if with_id else []), "ZUSTAND", "PORT", "BAUD", "SITZUNG", "HINWEIS"]
+    header = ["PROJECT", *(["ID"] if with_id else []), "STATE", "PORT", "BAUD", "SESSION", "NOTE"]
     rows = [header]
     for p in projects:
         session = "-" if p.get("session") is None else str(p["session"])
@@ -249,14 +249,16 @@ def format_projects(projects: list[dict[str, Any]], with_id: bool = False) -> li
 def format_session(s: dict[str, Any]) -> str:
     start = _datetime(s.get("start"))
     if s.get("end") is None:
-        end = "laufend"
+        end = "running"
     else:
         same_day = (s.get("start") or "")[:10] == (s.get("end") or "")[:10]
         end = _clock(s["end"])[:8] if same_day else _datetime(s["end"])
+        if s.get("end_reason"):
+            end += f" ({s['end_reason']})"
     first, last = s.get("first_id"), s.get("last_id")
-    ids = f"#{first}–#{last}" if first is not None else "keine Zeilen"
+    ids = f"#{first}–#{last}" if first is not None else "no lines"
     counts = " ".join(f"{k}={v}" for k, v in (s.get("counts") or {}).items())
-    return f"Sitzung {s.get('session')}  {start} – {end}  {s.get('reason')}  {s.get('port')}  {ids}  {counts}"
+    return f"Session {s.get('session')}  {start} – {end}  {s.get('reason')}  {s.get('port')}  {ids}  {counts}"
 
 
 def _err(message: str) -> None:
@@ -270,9 +272,9 @@ def _positive_int(value: str) -> int:
     try:
         n = int(value)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"keine Ganzzahl: {value!r}") from None
+        raise argparse.ArgumentTypeError(f"not an integer: {value!r}") from None
     if n <= 0:
-        raise argparse.ArgumentTypeError(f"muss positiv sein: {value}")
+        raise argparse.ArgumentTypeError(f"must be positive: {value}")
     return n
 
 
@@ -280,16 +282,16 @@ def _seconds(value: str) -> float:
     try:
         s = float(value)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"keine Zahl: {value!r}") from None
+        raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
     if not s > 0:
-        raise argparse.ArgumentTypeError(f"muss positiv sein: {value}")
+        raise argparse.ArgumentTypeError(f"must be positive: {value}")
     return s
 
 
 def _lease(value: str) -> float:
     s = _seconds(value)
     if not LEASE_MIN_S <= s <= LEASE_MAX_S:
-        raise argparse.ArgumentTypeError(f"muss zwischen {LEASE_MIN_S:.0f} und {LEASE_MAX_S:.0f} liegen")
+        raise argparse.ArgumentTypeError(f"must be between {LEASE_MIN_S:.0f} and {LEASE_MAX_S:.0f}")
     return s
 
 
@@ -297,7 +299,7 @@ def _uuid_arg(value: str) -> str:
     pid = canonical_uuid(value)
     if pid is None:
         raise argparse.ArgumentTypeError(
-            f"keine UUID in kanonischer Form (8-4-4-4-12 Hex-Ziffern): {value!r}"
+            f"not a UUID in canonical form (8-4-4-4-12 hex digits): {value!r}"
         )
     return pid
 
@@ -368,7 +370,7 @@ def _project_from_file(start: Path | None = None) -> ProjectFile | None:
     try:
         return read_project_file(path)
     except ProjectFileError as exc:
-        raise UsageError(f"Projekt-Datei {exc.path} ist ungültig: {exc.message}") from exc
+        raise UsageError(f"project file {exc.path} is invalid: {exc.message}") from exc
 
 
 def _file_hint(args: argparse.Namespace, exc: ClientError) -> str:
@@ -376,7 +378,7 @@ def _file_hint(args: argparse.Namespace, exc: ClientError) -> str:
     pf: ProjectFile | None = getattr(args, "project_file", None)
     if pf is None or not isinstance(exc, ApiError) or exc.code != "not_found" or pf.id not in exc.message:
         return ""
-    return f" — Projekt aus {pf.path} ist dem Daemon unbekannt; anlegen mit {INIT_HINT}"
+    return f" — the project from {pf.path} is unknown to the daemon; create it with {INIT_HINT}"
 
 
 def _require_project(args: argparse.Namespace, alternative: str = "") -> str:
@@ -389,19 +391,19 @@ def _require_project(args: argparse.Namespace, alternative: str = "") -> str:
 
 def _missing_project_message(alternative: str) -> str:
     lines = [
-        f"kein Projekt angegeben — -p/--project NAME|UUID oder Umgebungsvariable {PROJECT_ENV} setzen"
+        f"no project given — set -p/--project NAME|UUID or the environment variable {PROJECT_ENV}"
         + alternative
-        + f", oder im Firmware-Projekt {INIT_HINT}"
+        + f", or run {INIT_HINT} in the firmware project"
     ]
     try:
         projects = Client().get("/api/projects")["projects"]
     except ClientError:
         return lines[0]  # Daemon nicht erreichbar: nur die Meldung
     if projects:
-        lines.append("Vorhandene Projekte:")
+        lines.append("Existing projects:")
         lines += [f"  {row}" for row in format_projects(projects, with_id=True)]
     else:
-        lines.append("Es gibt noch keine Projekte (anlegen: dbgmon project add NAME).")
+        lines.append("There are no projects yet (create one: dbgmon project add NAME).")
     return "\n".join(lines)
 
 
@@ -419,13 +421,13 @@ def _confirm(question: str, assume_yes: bool) -> bool:
     except (AttributeError, ValueError):
         interactive = False
     if not interactive:
-        _err("keine Bestätigung möglich (kein Terminal) — mit --yes ohne Rückfrage löschen")
+        _err("cannot ask for confirmation (no terminal) — use --yes to delete without asking")
         return False
-    print(f"{question} [j/N] ", end="", file=sys.stderr, flush=True)
+    print(f"{question} [y/N] ", end="", file=sys.stderr, flush=True)
     answer = sys.stdin.readline().strip().casefold()
     if answer in YES_ANSWERS:
         return True
-    _err("abgebrochen — nichts gelöscht")
+    _err("aborted — nothing deleted")
     return False
 
 
@@ -433,19 +435,19 @@ def _confirm(question: str, assume_yes: bool) -> bool:
 
 
 def _add_serve(sub: SubParsers) -> None:
-    p = _add(sub, "serve", "Daemon und Web-UI starten", cmd_serve, json_flag=False)
+    p = _add(sub, "serve", "start the daemon and web UI", cmd_serve, json_flag=False)
     p.add_argument(
         "--project",
         metavar="NAME",
-        help="Projekt, für das --port/--baud gelten (wird angelegt, falls es fehlt)",
+        help="project that --port/--baud apply to (created if missing)",
     )
-    p.add_argument("--port", help="COM-Port, z. B. COM3 (sonst der gespeicherte des Projekts)")
+    p.add_argument("--port", help="COM port, e.g. COM3 (otherwise the project's stored port)")
     p.add_argument(
-        "--baud", type=int, help=f"Baudrate (sonst die gespeicherte des Projekts, Standard {DEFAULT_BAUD})"
+        "--baud", type=int, help=f"baud rate (otherwise the project's stored rate, default {DEFAULT_BAUD})"
     )
-    p.add_argument("--http-port", type=int, default=DEFAULT_HTTP_PORT, help="HTTP-Port auf 127.0.0.1")
+    p.add_argument("--http-port", type=int, default=DEFAULT_HTTP_PORT, help="HTTP port on 127.0.0.1")
     p.add_argument(
-        "--db", type=Path, help="Pfad der History-Datenbank (sonst DBGMON_DB bzw. %%LOCALAPPDATA%%)"
+        "--db", type=Path, help="path of the history database (otherwise DBGMON_DB or %%LOCALAPPDATA%%)"
     )
 
 
@@ -458,7 +460,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from .store import Store, default_db_path
 
     if args.baud is not None and args.baud <= 0:
-        print("Fehler: --baud muss eine positive Ganzzahl sein", file=sys.stderr)
+        print("Error: --baud must be a positive integer", file=sys.stderr)
         return EXIT_ERROR
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -468,7 +470,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         try:
             _prepare_projects(manager, args.project, args.port, args.baud)
         except ProjectError as exc:
-            print(f"Fehler: {exc.message}", file=sys.stderr)
+            print(f"Error: {exc.message}", file=sys.stderr)
             return EXIT_ERROR
         server: uvicorn.Server | None = None
 
@@ -490,7 +492,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         )
         print(f"dbgmon {__version__}: http://127.0.0.1:{args.http_port}  DB: {store.path}", flush=True)
         for mon in manager.monitors:
-            print(f"  Projekt {mon.name}: {mon.port or '(kein Port)'}", flush=True)
+            print(f"  Project {mon.name}: {mon.port or '(no port)'}", flush=True)
         with suppress(KeyboardInterrupt):  # Strg+C beendet den Daemon regulär
             server.run()
         if not server.started:  # z. B. HTTP-Port belegt (wie uvicorn.run)
@@ -530,7 +532,7 @@ def _prepare_projects(
             return
         if len(monitors) > 1:
             names = ", ".join(m.name for m in monitors)
-            message = f"--port/--baud: mehrere Projekte vorhanden ({names}) — --project NAME angeben"
+            message = f"--port/--baud: several projects exist ({names}) — specify --project NAME"
             raise ProjectError("invalid_param", message)
         mon = monitors[0]
     if port is not None or baud is not None:
@@ -543,7 +545,7 @@ def _start_exit_watchdog(seconds: float) -> None:
     def guard() -> None:
         time.sleep(seconds)
         logging.getLogger(__name__).error(
-            "Daemon endet nach %.0f s nicht von selbst — Prozess wird hart beendet", seconds
+            "daemon did not exit on its own within %.0f s — killing the process", seconds
         )
         logging.shutdown()
         os._exit(EXIT_ERROR)
@@ -564,14 +566,14 @@ def _print_status(out: Output, st: dict[str, Any]) -> None:
 
 def _print_projects(out: Output, projects: list[dict[str, Any]], with_id: bool) -> None:
     if not projects:
-        out.text("keine Projekte (anlegen: dbgmon project add NAME)")
+        out.text("no projects (create one: dbgmon project add NAME)")
         return
     for row in format_projects(projects, with_id):
         out.text(row)
 
 
 def _add_status(sub: SubParsers) -> None:
-    _add(sub, "status", "Zustand aller Projekte bzw. des Projekts (-p)", cmd_status, project_flag=True)
+    _add(sub, "status", "state of all projects, or of the project (-p)", cmd_status, project_flag=True)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -590,7 +592,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def _add_ports(sub: SubParsers) -> None:
-    _add(sub, "ports", "verfügbare serielle Ports", cmd_ports)
+    _add(sub, "ports", "available serial ports", cmd_ports)
 
 
 def cmd_ports(args: argparse.Namespace) -> int:
@@ -600,10 +602,10 @@ def cmd_ports(args: argparse.Namespace) -> int:
         if out.as_json:
             out.json(p)
         else:
-            mark = f"  (geöffnet von Projekt {p.get('used_by')})" if p.get("in_use") else ""
+            mark = f"  (opened by project {p.get('used_by')})" if p.get("in_use") else ""
             out.text(f"{p.get('port')}  {p.get('description')}  {p.get('hwid')}{mark}")
     if not ports and not out.as_json:
-        _err("keine seriellen Ports gefunden")
+        _err("no serial ports found")
     return EXIT_OK
 
 
@@ -611,7 +613,7 @@ def cmd_ports(args: argparse.Namespace) -> int:
 
 
 def _add_projects(sub: SubParsers) -> None:
-    _add(sub, "projects", "Projekte auflisten", cmd_projects)
+    _add(sub, "projects", "list projects", cmd_projects)
 
 
 def cmd_projects(args: argparse.Namespace) -> int:
@@ -626,28 +628,35 @@ def cmd_projects(args: argparse.Namespace) -> int:
 
 
 def _add_project(sub: SubParsers) -> None:
-    p = sub.add_parser("project", help="Projekt anlegen, ändern, löschen", description="Projektverwaltung")
-    psub = p.add_subparsers(dest="project_command", metavar="AKTION", required=True)
+    p = sub.add_parser("project", help="create, change, delete projects", description="project management")
+    psub = p.add_subparsers(dest="project_command", metavar="ACTION", required=True)
 
-    add = _add(psub, "add", "Projekt anlegen (die Verbindung startet sofort)", cmd_project_add)
-    add.add_argument("name", metavar="NAME", help="Projektname (1–40 Zeichen)")
+    add = _add(psub, "add", "create a project (the connection starts immediately)", cmd_project_add)
+    add.add_argument("name", metavar="NAME", help="project name (1–40 characters)")
     add.add_argument(
-        "--id", type=_uuid_arg, metavar="UUID", help="Projekt-id vorgeben (gibt es sie schon: unverändert)"
+        "--id", type=_uuid_arg, metavar="UUID", help="use this project id (if it already exists: unchanged)"
     )
-    add.add_argument("--port", help="COM-Port, z. B. COM3")
-    add.add_argument("--baud", type=_positive_int, help=f"Baudrate (Standard {DEFAULT_BAUD})")
+    add.add_argument("--port", help="COM port, e.g. COM3")
+    add.add_argument("--baud", type=_positive_int, help=f"baud rate (default {DEFAULT_BAUD})")
+    _take_over_flag(add)
 
-    upd = _add(psub, "set", "Name, Port, Baudrate oder id eines Projekts ändern", cmd_project_set)
-    upd.add_argument("ref", metavar="PROJEKT", help="Name oder UUID des Projekts")
+    upd = _add(psub, "set", "change name, port, baud rate or id of a project", cmd_project_set)
+    upd.add_argument("ref", metavar="PROJECT", help="name or UUID of the project")
     upd.add_argument(
-        "--id", type=_uuid_arg, metavar="UUID", help="neue Projekt-id (Projekt samt History umschlüsseln)"
+        "--id",
+        type=_uuid_arg,
+        metavar="UUID",
+        help="new project id (re-keys the project including its history)",
     )
-    upd.add_argument("--name", help="neuer Name")
-    upd.add_argument("--port", help="neuer COM-Port, z. B. COM5")
-    upd.add_argument("--baud", type=_positive_int, help="neue Baudrate")
+    upd.add_argument("--name", help="new name")
+    port_group = upd.add_mutually_exclusive_group()
+    port_group.add_argument("--port", help="new COM port, e.g. COM5")
+    port_group.add_argument("--no-port", action="store_true", help="remove the port (state no_port)")
+    upd.add_argument("--baud", type=_positive_int, help="new baud rate")
+    _take_over_flag(upd)
 
-    rm = _add(psub, "rm", "Projekt samt Zeilen und Sitzungen löschen", cmd_project_rm)
-    rm.add_argument("ref", metavar="PROJEKT", help="Name oder UUID des Projekts")
+    rm = _add(psub, "rm", "delete a project with all its lines and sessions", cmd_project_rm)
+    rm.add_argument("ref", metavar="PROJECT", help="name or UUID of the project")
     rm.add_argument("--yes", action="store_true", help=YES_HELP)
 
 
@@ -664,6 +673,44 @@ def _rekey_hint(name: str, project_id: str) -> str:
     return f"dbgmon project set {_shell_arg(name)} --id {project_id}"
 
 
+TAKE_OVER_HELP = "take the port over from the project that has it configured"
+
+
+def _take_over_flag(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--take-over", action="store_true", help=TAKE_OVER_HELP)
+
+
+def _with_take_over(args: argparse.Namespace, body: dict[str, Any]) -> dict[str, Any]:
+    """``"take_over": true`` nur bei ``--take-over`` (sonst fehlt das Feld)."""
+    return {**body, "take_over": True} if getattr(args, "take_over", False) else body
+
+
+def _port_conflict(exc: ApiError, port: str | None, command: str) -> ApiError:
+    """``port_in_use``: Meldung mit dem haltenden Projekt und dem Befehl mit ``--take-over``."""
+    if exc.code != "port_in_use":
+        return exc
+    held = exc.details.get("held_by") or {}
+    holder = held.get("name") if isinstance(held, dict) else None
+    who = f"project {holder}" if holder else "another project"
+    message = f"Port {port} is already configured in {who} — take it over with: {command} --take-over"
+    return ApiError(exc.status, exc.code, message, exc.details)
+
+
+def _report_taken(project: dict[str, Any]) -> None:
+    taken = project.get("taken_from")
+    if isinstance(taken, dict):
+        _err(f"Port {project.get('port')} taken over from project {taken.get('name')}")
+
+
+def _command_hint(*parts: str | None) -> str:
+    """Befehlsvorschlag aus Teilen (``None`` entfällt, Werte bei Bedarf in Anführungszeichen)."""
+    return " ".join(p for p in parts if p is not None)
+
+
+def _opt(flag: str, value: Any) -> str | None:
+    return None if value is None else f"{flag} {_shell_arg(str(value))}"
+
+
 def _post_project(client: Client, body: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     """``POST /api/projects``: ``(Project, angelegt)``; ``name_taken`` bei neuer id mit Abhilfe."""
     try:
@@ -672,8 +719,8 @@ def _post_project(client: Client, body: dict[str, Any]) -> tuple[dict[str, Any],
         if exc.code == "name_taken" and "id" in body:
             hint = _rekey_hint(body["name"], body["id"])
             message = (
-                f"Ein Projekt namens {body['name']} gibt es im Daemon schon mit einer anderen id"
-                f" — auf die id {body['id']} umstellen (samt History): {hint}"
+                f"A project named {body['name']} already exists in the daemon with a different id"
+                f" — switch it to id {body['id']} (including its history): {hint}"
             )
             raise ApiError(exc.status, exc.code, message) from exc
         raise
@@ -681,19 +728,40 @@ def _post_project(client: Client, body: dict[str, Any]) -> tuple[dict[str, Any],
 
 
 def cmd_project_add(args: argparse.Namespace) -> int:
-    body = {"name": args.name, **_fields(args, ("id", "port", "baud"))}
-    project, created = _post_project(Client(), body)
+    body = _with_take_over(args, {"name": args.name, **_fields(args, ("id", "port", "baud"))})
+    try:
+        project, created = _post_project(Client(), body)
+    except ApiError as exc:
+        command = _command_hint(
+            "dbgmon project add", _shell_arg(args.name), _opt("--id", args.id),
+            _opt("--port", args.port), _opt("--baud", args.baud),
+        )
+        raise _port_conflict(exc, args.port, command) from exc
     if not created:
-        _err(f"Projekt gibt es schon (id {project.get('id')}) — unverändert")
+        _err(f"project already exists (id {project.get('id')}) — unchanged")
+    _report_taken(project)
     _print_status(_output(args), project)
     return EXIT_OK
 
 
 def cmd_project_set(args: argparse.Namespace) -> int:
-    body = _fields(args, ("id", "name", "port", "baud"))
+    body: dict[str, Any] = _fields(args, ("id", "name", "port", "baud"))
+    if args.no_port:
+        body["port"] = None  # Port entfernen (JSON-Merge-Patch)
     if not body:
-        raise UsageError("project set: nichts zu ändern — --id, --name, --port oder --baud angeben")
-    _print_status(_output(args), Client().patch(project_path(args.ref), body))
+        raise UsageError(
+            "project set: nothing to change — specify --id, --name, --port, --no-port or --baud"
+        )
+    try:
+        project = Client().patch(project_path(args.ref), _with_take_over(args, body))
+    except ApiError as exc:
+        command = _command_hint(
+            "dbgmon project set", _shell_arg(args.ref), _opt("--id", args.id), _opt("--name", args.name),
+            _opt("--port", args.port), _opt("--baud", args.baud),
+        )
+        raise _port_conflict(exc, args.port, command) from exc
+    _report_taken(project)
+    _print_status(_output(args), project)
     return EXIT_OK
 
 
@@ -704,17 +772,18 @@ def _add_init(sub: SubParsers) -> None:
     p = _add(
         sub,
         "init",
-        f"Firmware-Projekt einrichten: {PROJECT_FILE} lesen bzw. anlegen, Projekt im Daemon sicherstellen",
+        f"set up a firmware project: read or create {PROJECT_FILE}, ensure the project exists in the daemon",
         cmd_init,
     )
     p.add_argument(
         "name",
         nargs="?",
         metavar="NAME",
-        help=f"Projektname für eine neue {PROJECT_FILE} (Standard: Name des aktuellen Verzeichnisses)",
+        help=f"project name for a new {PROJECT_FILE} (default: name of the current directory)",
     )
-    p.add_argument("--port", help="COM-Port, z. B. COM3 (nur im Daemon, nicht in der Datei)")
-    p.add_argument("--baud", type=_positive_int, help=f"Baudrate (Standard {DEFAULT_BAUD})")
+    p.add_argument("--port", help="COM port, e.g. COM3 (daemon only, not stored in the file)")
+    p.add_argument("--baud", type=_positive_int, help=f"baud rate (default {DEFAULT_BAUD})")
+    _take_over_flag(p)
 
 
 def init_project_file(name: str | None, cwd: Path | None = None) -> tuple[ProjectFile, bool]:
@@ -731,15 +800,15 @@ def init_project_file(name: str | None, cwd: Path | None = None) -> tuple[Projec
     if pf is not None:
         if name is not None and name.strip().casefold() != pf.name.casefold():
             raise UsageError(
-                f"NAME {name!r} weicht vom name {pf.name!r} in {pf.path} ab"
-                " — NAME weglassen oder die Datei anpassen"
+                f"NAME {name!r} differs from the name {pf.name!r} in {pf.path}"
+                " — omit NAME or edit the file"
             )
         return pf, False
     wanted = name if name is not None else here.absolute().name
     try:
         wanted = validate_name(wanted)
     except ProjectError as exc:
-        raise UsageError(f"kein gültiger Projektname {wanted!r}: {exc.message} — NAME angeben") from exc
+        raise UsageError(f"not a valid project name {wanted!r}: {exc.message} — specify NAME") from exc
     return write_project_file(here / PROJECT_FILE, str(uuid.uuid4()), wanted), True
 
 
@@ -749,13 +818,21 @@ def cmd_init(args: argparse.Namespace) -> int:
     settings = _fields(args, ("port", "baud"))
     client = Client()
     try:
-        project, created = _post_project(client, {"id": pf.id, "name": pf.name, **settings})
+        body = _with_take_over(args, {"id": pf.id, "name": pf.name, **settings})
+        project, created = _post_project(client, body)
         if not created and settings:  # gab es schon: Port/Baud dieses Rechners nachtragen
-            project = client.patch(project_path(pf.id), settings)
+            project = client.patch(project_path(pf.id), _with_take_over(args, settings))
     except Unreachable:
-        state = "angelegt" if file_created else "vorhanden"
-        _err(f"Projekt-Datei {pf.path} {state} — Projekt im Daemon nicht angelegt (später: dbgmon init)")
+        state = "created" if file_created else "found"
+        _err(f"project file {pf.path} {state} — project not created in the daemon (later: dbgmon init)")
         raise
+    except ApiError as exc:
+        command = _command_hint(
+            "dbgmon init", _shell_arg(args.name) if args.name is not None else None,
+            _opt("--port", args.port), _opt("--baud", args.baud),
+        )
+        raise _port_conflict(exc, args.port, command) from exc
+    _report_taken(project)
     if out.as_json:
         out.json(
             {
@@ -766,13 +843,13 @@ def cmd_init(args: argparse.Namespace) -> int:
             }
         )
     else:
-        out.text(f"Projekt-Datei: {pf.path} ({'neu angelegt' if file_created else 'vorhanden'})")
-        out.text(f"Daemon:        {'Projekt angelegt' if created else 'Projekt gab es schon'}")
+        out.text(f"Project file: {pf.path} ({'created' if file_created else 'found'})")
+        out.text(f"Daemon:       {'project created' if created else 'project already existed'}")
         for row in format_status(project):
             out.text(row)
     daemon_name = str(project.get("name"))
     if daemon_name.casefold() != pf.name.casefold():
-        _err(f"Hinweis: das Projekt heißt im Daemon {daemon_name}, in {pf.path} {pf.name}")
+        _err(f"note: the project is named {daemon_name} in the daemon, {pf.name} in {pf.path}")
     return EXIT_OK
 
 
@@ -780,19 +857,19 @@ def cmd_project_rm(args: argparse.Namespace) -> int:
     out = _output(args)
     client = Client()
     project = client.get(project_path(args.ref))
-    question = f"Projekt {project['name']} samt allen Zeilen und Sitzungen endgültig löschen?"
+    question = f"Permanently delete project {project['name']} with all its lines and sessions?"
     if not _confirm(question, args.yes):
         return EXIT_ERROR
     resp = client.delete(project_path(project["id"]))
     if out.as_json:
         out.json(resp)
     else:
-        out.text(f"Projekt {project['name']} gelöscht")
+        out.text(f"Project {project['name']} deleted")
     return EXIT_OK
 
 
 def _add_clear(sub: SubParsers) -> None:
-    p = _add(sub, "clear", "alle Zeilen und Sitzungen des Projekts löschen", cmd_clear, project_flag=True)
+    p = _add(sub, "clear", "delete all lines and sessions of the project", cmd_clear, project_flag=True)
     p.add_argument("--yes", action="store_true", help=YES_HELP)
 
 
@@ -800,7 +877,7 @@ def cmd_clear(args: argparse.Namespace) -> int:
     out = _output(args)
     client = Client()
     project = client.get(project_path(_require_project(args)))
-    question = f"Alle Zeilen und Sitzungen von {project['name']} endgültig löschen?"
+    question = f"Permanently delete all lines and sessions of {project['name']}?"
     if not _confirm(question, args.yes):
         return EXIT_ERROR
     resp = client.post(project_path(project["id"], "/clear"))
@@ -809,8 +886,8 @@ def cmd_clear(args: argparse.Namespace) -> int:
     else:
         cleared = resp.get("cleared") or {}
         out.text(
-            f"Projekt {project['name']} geleert: {cleared.get('lines')} Zeilen, "
-            f"{cleared.get('sessions')} Sitzungen gelöscht"
+            f"Project {project['name']} cleared: {cleared.get('lines')} lines, "
+            f"{cleared.get('sessions')} sessions deleted"
         )
     return EXIT_OK
 
@@ -819,16 +896,16 @@ def cmd_clear(args: argparse.Namespace) -> int:
 
 
 def _add_lines(sub: SubParsers) -> None:
-    p = _add(sub, "lines", "Zeilen aus der History", cmd_lines, project_flag=True)
-    p.add_argument("--last", type=_positive_int, help="höchstens N neueste Treffer (Standard 100)")
-    p.add_argument("--after", type=int, metavar="ID", help="nur Zeilen mit id > ID")
-    p.add_argument("--before", type=int, metavar="ID", help="nur Zeilen mit id < ID")
-    p.add_argument("--since", metavar="T", help="nur Zeilen ab Zeitpunkt T (ISO 8601)")
-    p.add_argument("--until", metavar="T", help="nur Zeilen vor Zeitpunkt T (ISO 8601)")
-    p.add_argument("--session", type=_session_ref, metavar="S", help="Sitzungsnummer oder current")
-    p.add_argument("--level", choices=LEVELS, help="Mindest-Level (raw: nur raw-Zeilen)")
-    p.add_argument("--source", choices=SOURCES, action="append", help="Quelle, mehrfach angebbar")
-    p.add_argument("--grep", metavar="RE", help="Regex auf den Text")
+    p = _add(sub, "lines", "lines from the history", cmd_lines, project_flag=True)
+    p.add_argument("--last", type=_positive_int, help="at most N newest matches (default 100)")
+    p.add_argument("--after", type=int, metavar="ID", help="only lines with id > ID")
+    p.add_argument("--before", type=int, metavar="ID", help="only lines with id < ID")
+    p.add_argument("--since", metavar="T", help="only lines from time T on (ISO 8601)")
+    p.add_argument("--until", metavar="T", help="only lines before time T (ISO 8601)")
+    p.add_argument("--session", type=_session_ref, metavar="S", help="session number or current")
+    p.add_argument("--level", choices=LEVELS, help="minimum level (raw: only raw lines)")
+    p.add_argument("--source", choices=SOURCES, action="append", help="source, can be given multiple times")
+    p.add_argument("--grep", metavar="RE", help="regex on the text")
 
 
 def cmd_lines(args: argparse.Namespace) -> int:
@@ -849,22 +926,22 @@ def cmd_lines(args: argparse.Namespace) -> int:
     for line in data["lines"]:
         out.line(line)
     if data.get("truncated") and not out.as_json:
-        _err("Ausgabe gekürzt — ältere Treffer fehlen (--last erhöhen)")
+        _err("output truncated — older matches are missing (increase --last)")
     return EXIT_OK
 
 
 def _add_tail(sub: SubParsers) -> None:
-    p = _add(sub, "tail", "neueste Zeilen, mit -f live", cmd_tail, project_flag=True)
-    p.add_argument("-f", "--follow", action="store_true", help="danach live weiterlesen (Strg+C beendet)")
+    p = _add(sub, "tail", "newest lines, live with -f", cmd_tail, project_flag=True)
+    p.add_argument("-f", "--follow", action="store_true", help="then keep reading live (Ctrl+C stops)")
     p.add_argument(
         "-n",
         "--last",
         type=_positive_int,
         default=DEFAULT_TAIL,
-        help=f"Anzahl Zeilen (Standard {DEFAULT_TAIL})",
+        help=f"number of lines (default {DEFAULT_TAIL})",
     )
-    p.add_argument("--level", choices=LEVELS, help="Mindest-Level (raw: nur raw-Zeilen)")
-    p.add_argument("--grep", metavar="RE", help="Regex auf den Text")
+    p.add_argument("--level", choices=LEVELS, help="minimum level (raw: only raw lines)")
+    p.add_argument("--grep", metavar="RE", help="regex on the text")
 
 
 def cmd_tail(args: argparse.Namespace) -> int:
@@ -890,7 +967,7 @@ def _follow(url: str, out: Output) -> int:
     try:
         ws = connect(url, proxy=None, open_timeout=CONNECT_TIMEOUT_S, close_timeout=1)
     except (OSError, TimeoutError, InvalidHandshake, InvalidURI) as exc:
-        raise Unreachable(f"Live-Strom {url} nicht erreichbar ({exc})") from exc
+        raise Unreachable(f"live stream {url} not reachable ({exc})") from exc
     with ws:
         while True:
             try:
@@ -899,8 +976,10 @@ def _follow(url: str, out: Output) -> int:
             except TimeoutError:
                 continue
             except ConnectionClosed as exc:
-                raise Unreachable(f"Verbindung zum Daemon getrennt ({exc})") from exc
+                raise Unreachable(f"connection to the daemon lost ({exc})") from exc
             msg = json.loads(frame)
+            # status, port_taken (die system-Zeile „handed over“ zeigt es) und unbekannte
+            # Typen werden ignoriert
             kind = msg.get("type")
             if kind == "line":
                 out.line(msg["line"])
@@ -908,11 +987,11 @@ def _follow(url: str, out: Output) -> int:
                 err = msg.get("error") or {}
                 raise ApiError(400, str(err.get("code")), str(err.get("message")))
             elif kind == "shutdown":
-                raise Unreachable("Daemon wurde beendet")
+                raise Unreachable("daemon was shut down")
             elif kind == "cleared":
-                _err("Verlauf des Projekts wurde gelöscht")
+                _err("the project's history was cleared")
             elif kind == "project_deleted":
-                raise ApiError(404, "not_found", "Projekt wurde gelöscht")
+                raise ApiError(404, "not_found", "project was deleted")
 
 
 # ---------------------------------------------------------------------- wait
@@ -922,21 +1001,23 @@ def _add_wait(sub: SubParsers) -> None:
     p = _add(
         sub,
         "wait",
-        "auf eine Ausgabe warten (Exit 0 Treffer, 1 Timeout, 2 Fehlschlag)",
+        "wait for output (exit 0 match, 1 timeout, 2 failure)",
         cmd_wait,
         project_flag=True,
     )
-    p.add_argument("pattern", metavar="PATTERN", help="Regex auf den Text")
+    p.add_argument("pattern", metavar="PATTERN", help="regex on the text")
     p.add_argument(
         "--timeout",
         type=_seconds,
         default=DEFAULT_WAIT_TIMEOUT_S,
         metavar="S",
-        help=f"Sekunden, 0,1–600 (Standard {DEFAULT_WAIT_TIMEOUT_S:.0f})",
+        help=f"seconds, 0.1–600 (default {DEFAULT_WAIT_TIMEOUT_S:.0f})",
     )
-    p.add_argument("--fail", metavar="RE", help="Regex, deren Treffer als Fehlschlag gilt")
-    p.add_argument("--fail-on-error", action="store_true", help="jede error-Zeile ist ein Fehlschlag")
-    p.add_argument("--after", type=int, metavar="ID", help="Suche nach dieser id beginnen (sonst ab jetzt)")
+    p.add_argument("--fail", metavar="RE", help="regex whose match counts as failure")
+    p.add_argument("--fail-on-error", action="store_true", help="any error line is a failure")
+    p.add_argument(
+        "--after", type=int, metavar="ID", help="start searching after this id (otherwise from now)"
+    )
 
 
 def cmd_wait(args: argparse.Namespace) -> int:
@@ -959,13 +1040,13 @@ def cmd_wait(args: argparse.Namespace) -> int:
         return EXIT_OK
     if result == "fail":
         if not out.as_json:
-            _err("Fehlschlag")
+            _err("failure")
         return EXIT_WAIT_FAIL
     if result == "timeout":
         if not out.as_json:
-            _err(f"Timeout nach {resp.get('waited_s')} s")
+            _err(f"timeout after {resp.get('waited_s')} s")
         return EXIT_WAIT_TIMEOUT
-    _err(f"unerwartetes Ergebnis vom Daemon: {result!r}")
+    _err(f"unexpected result from the daemon: {result!r}")
     return EXIT_ERROR
 
 
@@ -973,8 +1054,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
 
 
 def _add_sessions(sub: SubParsers) -> None:
-    p = _add(sub, "sessions", "Sitzungen auflisten (neueste zuerst)", cmd_sessions, project_flag=True)
-    p.add_argument("--last", type=_positive_int, help="höchstens N Sitzungen (Standard 20)")
+    p = _add(sub, "sessions", "list sessions (newest first)", cmd_sessions, project_flag=True)
+    p.add_argument("--last", type=_positive_int, help="at most N sessions (default 20)")
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
@@ -989,8 +1070,8 @@ def cmd_sessions(args: argparse.Namespace) -> int:
 
 
 def _add_session(sub: SubParsers) -> None:
-    p = _add(sub, "session", "eine Sitzung anzeigen", cmd_session, project_flag=True)
-    p.add_argument("nr", type=_session_ref, metavar="NR|current", help="Sitzungsnummer oder current")
+    p = _add(sub, "session", "show one session", cmd_session, project_flag=True)
+    p.add_argument("nr", type=_session_ref, metavar="NR|current", help="session number or current")
 
 
 def cmd_session(args: argparse.Namespace) -> int:
@@ -1007,9 +1088,9 @@ def cmd_session(args: argparse.Namespace) -> int:
 
 
 def _add_send(sub: SubParsers) -> None:
-    p = _add(sub, "send", "Text ans Board senden", cmd_send, project_flag=True)
+    p = _add(sub, "send", "send text to the board", cmd_send, project_flag=True)
     p.add_argument("text", metavar="TEXT")
-    p.add_argument("--no-eol", action="store_true", help="ohne Zeilenende (Standard: \\r\\n)")
+    p.add_argument("--no-eol", action="store_true", help="no line ending (default: \\r\\n)")
 
 
 def cmd_send(args: argparse.Namespace) -> int:
@@ -1027,7 +1108,7 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 
 def _add_mark(sub: SubParsers) -> None:
-    p = _add(sub, "mark", "Marker in die History schreiben", cmd_mark, project_flag=True)
+    p = _add(sub, "mark", "write a marker into the history", cmd_mark, project_flag=True)
     p.add_argument("text", metavar="TEXT")
 
 
@@ -1044,7 +1125,7 @@ def cmd_mark(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------- release, acquire, reset
 
 
-PORT_ALTERNATIVE = " (oder --port COMn)"
+PORT_ALTERNATIVE = " (or --port COMn)"
 
 
 def _release_request(timeout_s: float, port: str | None, project: str | None) -> tuple[dict, dict | None]:
@@ -1056,10 +1137,10 @@ def _release_request(timeout_s: float, port: str | None, project: str | None) ->
 
 
 def _add_release(sub: SubParsers) -> None:
-    p = _add(sub, "release", "Port eines Projekts freigeben (Lease)", cmd_release, project_flag=True)
+    p = _add(sub, "release", "release a project's port (lease)", cmd_release, project_flag=True)
     p.add_argument("--timeout", type=_lease, default=DEFAULT_LEASE_S, metavar="S", help=LEASE_HELP)
     p.add_argument(
-        "--port", metavar="COMn", help="das Projekt mit genau diesem Port freigeben (statt -p)"
+        "--port", metavar="COMn", help="release the project with exactly this port (instead of -p)"
     )
 
 
@@ -1074,14 +1155,14 @@ def cmd_release(args: argparse.Namespace) -> int:
         out.json(resp)
     elif resp.get("released"):
         st = resp.get("status") or {}
-        out.text(f"Port {st.get('port')} von Projekt {st.get('name')} freigegeben (Lease {args.timeout:g} s)")
+        out.text(f"Port {st.get('port')} of project {st.get('name')} released (lease {args.timeout:g} s)")
     else:
-        out.text(f"nicht freigegeben: kein Projekt hat Port {args.port} konfiguriert")
+        out.text(f"not released: no project has port {args.port} configured")
     return EXIT_OK
 
 
 def _add_acquire(sub: SubParsers) -> None:
-    _add(sub, "acquire", "Port des Projekts zurückholen", cmd_acquire, project_flag=True)
+    _add(sub, "acquire", "reacquire the project's port", cmd_acquire, project_flag=True)
 
 
 def cmd_acquire(args: argparse.Namespace) -> int:
@@ -1091,7 +1172,7 @@ def cmd_acquire(args: argparse.Namespace) -> int:
 
 
 def _add_reset(sub: SubParsers) -> None:
-    _add(sub, "reset", "Board des Projekts zurücksetzen (RTS-Puls)", cmd_reset, project_flag=True)
+    _add(sub, "reset", "reset the project's board (RTS pulse)", cmd_reset, project_flag=True)
 
 
 def cmd_reset(args: argparse.Namespace) -> int:
@@ -1103,7 +1184,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
 
 
 def _add_shutdown(sub: SubParsers) -> None:
-    _add(sub, "shutdown", "Daemon beenden (gibt den COM-Port frei)", cmd_shutdown)
+    _add(sub, "shutdown", "shut down the daemon (releases the COM ports)", cmd_shutdown)
 
 
 def cmd_shutdown(args: argparse.Namespace) -> int:
@@ -1112,7 +1193,7 @@ def cmd_shutdown(args: argparse.Namespace) -> int:
     if out.as_json:
         out.json(resp)
     else:
-        out.text("Daemon wird beendet")
+        out.text("Daemon is shutting down")
     return EXIT_OK
 
 
@@ -1123,16 +1204,16 @@ def _add_flash(sub: SubParsers) -> None:
     p = _add(
         sub,
         "flash",
-        "BEFEHL ausführen, während der Daemon den Port freigibt (Flash-Hook)",
+        "run COMMAND while the daemon releases the port (flash hook)",
         cmd_flash,
         json_flag=False,
         project_flag=True,
     )
     p.add_argument("--timeout", type=_lease, default=DEFAULT_LEASE_S, metavar="S", help=LEASE_HELP)
     p.add_argument(
-        "--port", metavar="COMn", help="Flash-Port; gibt das Projekt mit diesem Port frei (statt -p)"
+        "--port", metavar="COMn", help="flash port; releases the project with this port (instead of -p)"
     )
-    p.add_argument("command", nargs=argparse.REMAINDER, metavar="-- BEFEHL …", help="auszuführender Befehl")
+    p.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND …", help="command to run")
 
 
 def _hint(message: str) -> None:
@@ -1144,7 +1225,7 @@ def cmd_flash(args: argparse.Namespace) -> int:
     if command and command[0] == "--":
         command = command[1:]
     if not command:
-        _err("flash: BEFEHL fehlt (dbgmon flash [--timeout S] [--port COMn | -p PROJEKT] -- BEFEHL …)")
+        _err("flash: COMMAND missing (dbgmon flash [--timeout S] [--port COMn | -p PROJECT] -- COMMAND …)")
         return EXIT_ERROR
     # Flash-Port: --port, sonst der Port des Projekts (-p bzw. DBGMON_PROJECT)
     project = None if args.port else _require_project(args, PORT_ALTERNATIVE)
@@ -1153,7 +1234,7 @@ def cmd_flash(args: argparse.Namespace) -> int:
     client: Client | None = None
     released_project: str | None = None  # id des freigegebenen Projekts
     if is_off(url):
-        _hint("DBGMON_URL=off — ohne Monitor")
+        _hint("DBGMON_URL=off — without monitor")
     else:
         client = Client(url, connect_timeout=FLASH_CONNECT_TIMEOUT_S)
         released_project = _flash_release(client, args.timeout, args.port, project, args)
@@ -1177,7 +1258,7 @@ def _flash_acquire(client: Client, project_id: str) -> None:
     try:
         client.post("/api/port/acquire", query=_pq(project_id), timeout=FLASH_READ_TIMEOUT_S)
     except ClientError as exc:
-        _hint(f"Port zurückholen fehlgeschlagen ({exc}); der Lease läuft ab")
+        _hint(f"reacquiring the port failed ({exc}); the lease will expire")
 
 
 def _flash_release(
@@ -1196,19 +1277,19 @@ def _flash_release(
             assert project is not None
             port = client.get(project_path(project), timeout=FLASH_READ_TIMEOUT_S).get("port")
             if not port:
-                _hint(f"Projekt {project} hat keinen Port — weiter ohne Monitor")
+                _hint(f"project {project} has no port — continuing without monitor")
                 return None
         body, query = _release_request(timeout_s, port, project)
         resp = client.post("/api/port/release", body, query, timeout=FLASH_READ_TIMEOUT_S)
     except ClientError as exc:
         hint = _file_hint(args, exc) if args is not None else ""
-        _hint(f"kein Monitor ({exc}){hint} — weiter ohne")
+        _hint(f"no monitor ({exc}){hint} — continuing without")
         return None
     if resp.get("released") is not True or not resp.get("project"):
         if project is None:
-            _hint(f"Port nicht freigegeben (kein Projekt hat {port} konfiguriert)")
+            _hint(f"port not released (no project has {port} configured)")
         else:
-            _hint(f"Port nicht freigegeben (Projekt {project} hat nicht mehr {port} konfiguriert)")
+            _hint(f"port not released (project {project} no longer has {port} configured)")
         return None
     return str(resp["project"])
 
@@ -1217,7 +1298,7 @@ def _try_mark(client: Client, project: str, text: str) -> None:
     try:
         client.post("/api/mark", {"text": text}, _pq(project), timeout=FLASH_READ_TIMEOUT_S)
     except ClientError as exc:
-        _hint(f"Marker {text!r} nicht geschrieben ({exc})")
+        _hint(f"marker {text!r} not written ({exc})")
 
 
 def _run(command: list[str]) -> int:
@@ -1230,10 +1311,10 @@ def _run(command: list[str]) -> int:
     try:
         proc = subprocess.Popen(command)
     except FileNotFoundError:
-        _hint(f"Befehl nicht gefunden: {command[0]}")
+        _hint(f"command not found: {command[0]}")
         return 127
     except OSError as exc:
-        _hint(f"Befehl nicht startbar: {command[0]} ({exc})")
+        _hint(f"command cannot be started: {command[0]} ({exc})")
         return 126
     while True:
         try:
@@ -1242,7 +1323,7 @@ def _run(command: list[str]) -> int:
             continue
         except KeyboardInterrupt:
             # Strg+C erreicht auch BEFEHL; ihm Zeit geben, sich selbst zu beenden
-            _hint("abgebrochen — warte auf BEFEHL")
+            _hint("interrupted — waiting for COMMAND")
             try:
                 return _exit_code(proc.wait(timeout=FLASH_GRACE_S))
             except (subprocess.TimeoutExpired, KeyboardInterrupt):
@@ -1258,11 +1339,11 @@ def _exit_code(rc: int) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = CliParser(prog="dbgmon", description="debugMonitor — serieller Monitor für ESP32/Arduino")
+    parser = CliParser(prog="dbgmon", description="debugMonitor — serial monitor for ESP32/Arduino")
     parser.add_argument("--version", action="version", version=f"dbgmon {__version__}")
     parser.add_argument("--json", action="store_true", help=JSON_HELP)
     parser.add_argument("-p", "--project", metavar="NAME|UUID", help=PROJECT_HELP)
-    sub = parser.add_subparsers(dest="command_name", metavar="BEFEHL", required=True)
+    sub = parser.add_subparsers(dest="command_name", metavar="COMMAND", required=True)
     for add in (
         _add_serve,
         _add_status,
@@ -1302,16 +1383,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return handler(args)
     except Unreachable as exc:
-        _err(f"{exc} — läuft `dbgmon serve`? (Adresse über {URL_ENV})")
+        _err(f"{exc} — is `dbgmon serve` running? (address via {URL_ENV})")
         return EXIT_UNREACHABLE
     except ApiError as exc:
-        _err(f"Fehler: {exc.message} ({exc.code}){_file_hint(args, exc)}")
+        _err(f"error: {exc.message} ({exc.code}){_file_hint(args, exc)}")
         return EXIT_ERROR
     except UsageError as exc:
-        _err(f"Fehler: {exc}")
+        _err(f"error: {exc}")
         return EXIT_ERROR
     except KeyboardInterrupt:
-        _err("abgebrochen")
+        _err("aborted")
         return EXIT_ERROR
     except BrokenPipeError:
         _silence_stdout()

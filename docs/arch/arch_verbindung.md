@@ -30,12 +30,12 @@ laufende Freigabe endet.
 | `SerialFactory` | `(port, baud) -> Serial`; austauschbar, die Tests setzen ein `FakeSerial` ein |
 | `LinkListener` | Protokoll der Rückrufe: `link_opened`, `link_closed`, `link_data`, `link_idle`, `link_event` |
 | `LinkStatus` | unveränderlicher Schnappschuss des Zustands für Leser anderer Threads |
-| `LinkError` | Fehler einer Operation mit API-Fehlercode (`port_not_connected`, `no_port_configured`, `internal`) |
+| `LinkError` | Fehler einer Operation mit API-Fehlercode (`port_not_connected`, `no_port_configured`, `port_released`, `internal`) |
 
 ## Worker-Thread und Kommandos
 
 Ein einziger Worker-Thread (`dbgmon-link`) besitzt das Serial-Objekt.
-`release`, `acquire`, `configure`, `send`, `reset` und `stop` anderer Threads
+`release`, `acquire`, `configure`, `drop_port`, `send`, `reset` und `stop` anderer Threads
 laufen als Kommando über eine Queue; jeder Aufruf liefert ein
 `concurrent.futures.Future`. Dadurch greifen nie zwei Threads gleichzeitig
 auf den Port zu, und `release` antwortet erst, wenn der Port wirklich
@@ -61,21 +61,26 @@ API markiert ihn in `/api/ports` als `in_use`).
 | Auslöser | Übergang |
 |---|---|
 | Start mit Port | `connecting`, sofort erster Öffnungsversuch |
-| Start ohne Port | `connecting`, `last_error` „kein Port konfiguriert“ |
+| Start ohne Port | `no_port` (kein Öffnungsversuch, keine Wiederholung, `last_error` leer) |
 | Öffnen gelingt | `link_opened` (Parser zurücksetzen, Sitzung `connect`), dann `connected` |
 | Öffnen scheitert | bleibt `connecting`; neuer Versuch jede Sekunde; Fehlertext in `last_error`; die `system`-Zeile (`warn`) entsteht nur, wenn sich der Fehlertext ändert |
-| Lesefehler (z. B. USB gezogen) | Port schließen, `connecting` („Verbindung verloren“, `warn`), nächster Versuch nach einer Sekunde |
+| Lesefehler (z. B. USB gezogen) | Port schließen, `connecting` („connection lost: …“, `warn`), nächster Versuch nach einer Sekunde |
 | `release` | Port schließen (`link_closed`), `released`, Lease-Ende merken; Antwort danach |
 | `release` im Zustand `released` | Lease auf den neuen Timeout verlängern, `system`-Zeile |
 | `release` mit nicht passendem `port` | Antwort `false`, nichts ändert sich (Vergleich ohne Groß-/Kleinschreibung) |
-| Lease abgelaufen | `connecting` („Freigabe abgelaufen“), sofort ein Öffnungsversuch |
-| `acquire` im Zustand `released` | `connecting` („Freigabe beendet“), sofort ein Öffnungsversuch |
+| Lease abgelaufen | `connecting` („release expired“), sofort ein Öffnungsversuch |
+| `acquire` im Zustand `released` | `connecting` („release ended“), sofort ein Öffnungsversuch |
 | `acquire` sonst | keine Wirkung; ohne Port `no_port_configured` |
-| `configure` | Port/Baudrate setzen, Port schließen, `connecting`, `last_error` zurücksetzen (bzw. „kein Port konfiguriert“), sofort ein Öffnungsversuch |
+| `configure` mit Port | Port/Baudrate setzen, Port schließen, `connecting`, `last_error` zurücksetzen, sofort ein Öffnungsversuch |
+| `configure` ohne Port (nur Baudrate eines Projekts ohne Port) | Baudrate setzen, `no_port` |
+| `drop_port` | Port schließen und entfernen: `system`-Zeile „Port COM3 removed“ (oder der übergebene Text), `last_error` leer, `no_port`; eine laufende Freigabe endet. Hatte der Link keinen Port, ändert sich nur die Baudrate (keine Zeile) |
+| `drop_port` mit `refuse_released` | im Zustand `released` keine Änderung, `LinkError port_released`; die Prüfung läuft im Worker-Thread, ein gleichzeitiges `release` kann also nicht dazwischenkommen |
 | `stop` | Schleife beenden, Port schließen; noch offene Futures enden mit `LinkError internal` |
 
 `release` ist auch im Zustand `connecting` möglich (es gibt dann nur nichts
-zu schließen).
+zu schließen). Ohne konfigurierten Port ist `release` mit `port`-Filter eine
+Antwort `false`, sonst `LinkError no_port_configured`; ein Link ohne Port
+wird nie `released`.
 
 ## Öffnen
 
@@ -92,7 +97,7 @@ nicht zurück. Ein Port-Name mit `://` (z. B. `loop://`) geht über
 - `reset` setzt `dtr=False`, `rts=True`, wartet 100 ms und setzt
   `rts=False` — alles im Worker-Thread. Das ist der Auto-Reset-Puls von
   ESP32-Boards (EN folgt RTS, solange DTR inaktiv ist). Der Link schreibt
-  eine `system`-Zeile „Reset ausgelöst (RTS 100 ms)“; die neue Sitzung
+  eine `system`-Zeile „Reset triggered (RTS 100 ms)“; die neue Sitzung
   entsteht erst über die Boot-Erkennung des Parsers
   ([[arch_protokoll#Boot-Erkennung]]).
 
@@ -112,6 +117,6 @@ Sitzungswechsel und eine Zeile nie ineinandergreifen
 | `link_closed` | angefangene Zeile als Teilzeile abschließen |
 | `link_event` | `system`-Zeile schreiben (Level `info` oder `warn`); bei Zustandswechsel zusätzlich Status melden |
 
-Die `system`-Zeilen sind der Text der Zustandswechsel („Zustand
-connected: COM3 mit 115200 Baud geöffnet“, „Port COM3 lässt sich nicht
-öffnen: …“, „Freigabe abgelaufen“ u. a.).
+Die `system`-Zeilen sind der Text der Zustandswechsel („State
+connected: COM3 opened at 115200 baud“, „Cannot open port COM3: …“,
+„State connecting: release expired“ u. a.).

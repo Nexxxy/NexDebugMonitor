@@ -31,6 +31,7 @@
   --state-connected: #15803d;
   --state-connecting: #b45309;
   --state-released: #4b5d7a;
+  --state-no_port: #6b7280;
   --state-unknown: #6b7280;
   --danger: #c81e1e;
 
@@ -38,6 +39,7 @@
   --dot-connected: #16a34a;
   --dot-connecting: #eab308;
   --dot-released: #9ca3af;
+  --dot-no_port: #d1d5db;
 
   --toast-error-bg: #c81e1e;
   --toast-ok-bg: #15803d;
@@ -77,12 +79,14 @@
     --state-connected: #16a34a;
     --state-connecting: #c27a0e;
     --state-released: #5b6f91;
+    --state-no_port: #5b6370;
     --state-unknown: #5b6370;
     --danger: #dc2626;
 
     --dot-connected: #22c55e;
     --dot-connecting: #facc15;
     --dot-released: #8d95a0;
+    --dot-no_port: #4b5260;
 
     --toast-error-bg: #b91c1c;
     --toast-ok-bg: #15803d;
@@ -172,6 +176,7 @@ header { flex: none; border-bottom: 1px solid var(--border); background: var(--b
 .badge.state-connected { background: var(--state-connected); }
 .badge.state-connecting { background: var(--state-connecting); }
 .badge.state-released { background: var(--state-released); }
+.badge.state-no_port { background: var(--state-no_port); }
 
 header.stale .badge { opacity: 0.5; }
 
@@ -274,6 +279,7 @@ fieldset label.lvl-error { color: var(--lvl-error); }
 .dot.state-connected { background: var(--dot-connected); }
 .dot.state-connecting { background: var(--dot-connecting); }
 .dot.state-released { background: var(--dot-released); }
+.dot.state-no_port { background: var(--dot-no_port); }
 header.stale .dot { opacity: 0.5; }
 
 /* Farbe in der aufgeklappten Liste (nicht jeder Browser zeigt sie; das Symbol
@@ -282,6 +288,7 @@ header.stale .dot { opacity: 0.5; }
 #project-select option.state-connected { color: var(--dot-connected); }
 #project-select option.state-connecting { color: var(--lvl-warn); }
 #project-select option.state-released { color: var(--muted); }
+#project-select option.state-no_port { color: var(--muted); }
 
 button.icon { padding: 3px 7px; min-width: 2.2em; }
 
@@ -306,6 +313,7 @@ dialog form {
 dialog h2 { grid-column: 1 / -1; margin: 0 0 4px; font-size: 15px; }
 dialog form > input { width: 100%; }
 #pd-port { font-family: var(--mono); }
+.pd-check { grid-column: 2; display: flex; gap: 6px; align-items: center; }
 .pd-id-row { display: flex; gap: 6px; }
 .pd-id-row input { flex: 1; min-width: 36ch; font-family: var(--mono); }
 #pd-id[readonly] { color: var(--muted); background: var(--bg-bar); }
@@ -325,7 +333,14 @@ dialog form > input { width: 100%; }
   gap: 8px;
   margin-top: 6px;
 }
-#pd-submit { font-weight: 600; border-color: var(--accent); }
+#pd-submit, #pt-yes { font-weight: 600; border-color: var(--accent); }
+
+.dialog-text {
+  grid-column: 1 / -1;
+  margin: 0;
+  max-width: 52ch;
+  overflow-wrap: anywhere;
+}
 
 /* ------------------------------------------------------------------ Log-Liste */
 

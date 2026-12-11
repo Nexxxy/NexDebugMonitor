@@ -16,14 +16,17 @@ Board-Reset.
 
 Port eines Projekts freigeben (z. B. zum Flashen). Ist er bereits
 freigegeben, wird der Lease auf den neuen Timeout gesetzt. Die Freigabe ist
-in jedem Zustand möglich, auch in `connecting` (z. B. wenn der Port belegt
-ist).
+in jedem Zustand mit konfiguriertem Port möglich, auch in `connecting` (z. B.
+wenn der Port belegt ist). Ein Projekt im Zustand `no_port` hat nichts
+freizugeben: mit `project` ohne `port` 409 `no_port_configured`, über `port`
+wird es nie gefunden (`released: false`).
 
 Das Projekt wird angegeben **entweder** über den Query-Parameter `project`
 **oder** über das Body-Feld `port`. Flash-Werkzeuge kennen den Port, nicht
 das Projekt: Mit `port` ohne `project` sucht der Daemon das Projekt, dessen
-konfigurierter Port passt (Vergleich ohne Beachtung der Schreibweise).
-Weder `project` noch `port`: 400 `invalid_param`.
+konfigurierter Port passt (Vergleich ohne Beachtung der Schreibweise) — nach
+einer Port-Übernahme ([[spec_rest_projekte#Port-Übernahme (take_over)]]) also
+das neue Projekt. Weder `project` noch `port`: 400 `invalid_param`.
 
 **Request** (Body optional, wenn `project` gegeben ist; sonst mit `port`):
 
@@ -49,12 +52,14 @@ Weder `project` noch `port`: 400 `invalid_param`.
   `port` passt nicht zum Port des angegebenen Projekts); der Daemon ändert
   nichts, `project` und `status` sind `null`.
 
-**Fehler:** 400 `invalid_param`, 404 `not_found` (unbekanntes `project`)
+**Fehler:** 400 `invalid_param`, 404 `not_found` (unbekanntes `project`),
+409 `no_port_configured` (`project` ohne `port`, Projekt ohne Port)
 
 ## `POST /api/port/acquire`
 
 Freigabe beenden, Port des Projekts (Query-Parameter `project`, **Pflicht**)
-wieder öffnen. Im Zustand `connected` oder `connecting` ohne Wirkung.
+wieder öffnen. Im Zustand `connected` oder `connecting` ohne Wirkung; im
+Zustand `no_port` 409 `no_port_configured`.
 
 **Response 200:** `Project` — der Zustand ist danach `connected` oder, wenn
 der Port noch belegt ist, `connecting`.

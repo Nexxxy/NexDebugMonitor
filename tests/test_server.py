@@ -216,7 +216,7 @@ def test_wait_timeout(ctx) -> None:
 
 def test_wait_ignores_system_lines_by_default(ctx) -> None:
     _later(0.1, lambda: ctx.monitor.release(5))
-    r = ctx.client.get(q("/api/wait?pattern=Zustand&timeout=0.6")).json()
+    r = ctx.client.get(q("/api/wait?pattern=State&timeout=0.6")).json()
     assert r["result"] == "timeout"
     assert any(x["source"] == "system" for x in r["lines"])  # Kontext enthält alle Zeilen
 
@@ -302,9 +302,14 @@ def test_acquire_without_port(store: Store, factory: FakeFactory) -> None:
     _manager, client = _make(store, factory, port=None)
     with client:
         st = client.get(f"/api/projects/{NAME}").json()
-        assert st["port"] is None and st["state"] == "connecting"
-        assert st["last_error"] == "kein Port konfiguriert"
+        assert st["port"] is None and st["state"] == "no_port"
+        assert st["last_error"] is None
         _assert_error(client.post(q("/api/port/acquire")), 409, "no_port_configured")
+        _assert_error(client.post(q("/api/port/release")), 409, "no_port_configured")
+        _assert_error(client.post(q("/api/reset")), 409, "port_not_connected")
+        _assert_error(
+            client.post(q("/api/send"), json={"text": "x"}), 409, "port_not_connected"
+        )
 
 
 def test_reset(ctx) -> None:
@@ -423,7 +428,7 @@ def test_shutdown_answers_logs_stops_and_calls_hook(stopping) -> None:
     ser = stopping.factory.current
     r = stopping.client.post("/api/shutdown", json={"reason": "Test"})
     assert r.status_code == 200 and r.json() == {"shutting_down": True}
-    assert _system_texts(stopping)[-1] == "Daemon wird beendet (Test)"
+    assert _system_texts(stopping)[-1] == "Daemon shutting down (Test)"
     wait_until(lambda: len(stopping.calls) == 1)
     assert not ser.is_open  # Port geschlossen
     _assert_error(stopping.client.post(q("/api/send"), json={"text": "x"}), 500, "internal")
@@ -431,19 +436,19 @@ def test_shutdown_answers_logs_stops_and_calls_hook(stopping) -> None:
     assert stopping.client.post("/api/shutdown").json() == {"shutting_down": True}
     time.sleep(0.1)
     assert len(stopping.calls) == 1
-    assert _system_texts(stopping).count("Daemon wird beendet (Test)") == 1
+    assert _system_texts(stopping).count("Daemon shutting down (Test)") == 1
 
 
 def test_shutdown_default_reason(stopping) -> None:
     assert stopping.client.post("/api/shutdown").json() == {"shutting_down": True}
-    assert _system_texts(stopping)[-1] == "Daemon wird beendet (API)"
+    assert _system_texts(stopping)[-1] == "Daemon shutting down (API)"
 
 
 def test_shutdown_blank_reason_and_invalid_body(stopping) -> None:
     _assert_error(stopping.client.post("/api/shutdown", json={"reason": 5}), 400, "invalid_param")
     assert stopping.calls == []
     stopping.client.post("/api/shutdown", json={"reason": "  "})
-    assert _system_texts(stopping)[-1] == "Daemon wird beendet (API)"
+    assert _system_texts(stopping)[-1] == "Daemon shutting down (API)"
 
 
 def test_shutdown_while_released_closes_for_good(stopping) -> None:
@@ -465,7 +470,7 @@ def test_shutdown_notifies_websocket(stopping) -> None:
             msgs.append(ws.receive_json())
         assert msgs[-1] == {"type": "shutdown"}
         texts = [m["line"]["text"] for m in msgs if m["type"] == "line"]
-        assert texts == ["Daemon wird beendet (WS)"]  # die Zeile kommt vor der Nachricht
+        assert texts == ["Daemon shutting down (WS)"]  # die Zeile kommt vor der Nachricht
         with pytest.raises(WebSocketDisconnect) as exc:
             ws.receive_json()
         assert exc.value.code == 1001
