@@ -50,14 +50,66 @@ if [[ "$HTTP_PORT" == "3333" ]]; then LOG_BASE="server"; else LOG_BASE="server-$
 LOG="$ROOT/data/$LOG_BASE.log"
 ERR_LOG="$ROOT/data/$LOG_BASE.err.log"
 
-# PowerShell-Aufrufe ohne MSYS-Pfadumschreibung der Argumente
+# Umgebungsvariablen, deren Namen sich nur in der Groß-/Kleinschreibung unterscheiden
+# (Git Bash kann z. B. LANG und lang zugleich führen), als `env -u NAME`-Argumente —
+# je Gruppe bleibt eine erhalten: die großgeschriebene, sonst die erste. Windows
+# PowerShell 5.1 kopiert die Umgebung für Start-Process mit Umleitung in ein
+# case-insensitives Wörterbuch und bricht bei solchen Doppeln ab („Das Element wurde
+# bereits hinzugefügt. Schlüssel im Wörterbuch: …“).
+env_dup_unset_args() {
+    local entry name key
+    local -a names=()
+    local -A keep=()
+    while IFS= read -r -d '' entry; do
+        name="${entry%%=*}"
+        [[ -n "$name" ]] || continue
+        names+=("$name")
+        key="${name,,}"
+        if [[ -z "${keep[$key]:-}" ]] || { [[ "$name" == "${name^^}" ]] && [[ "${keep[$key]}" != "${keep[$key]^^}" ]]; }; then
+            keep[$key]="$name"
+        fi
+    done < <(env -0)
+    for name in "${names[@]}"; do
+        [[ "${keep[${name,,}]}" == "$name" ]] || printf '%s\0' -u "$name"
+    done
+}
+
+# PowerShell-Aufrufe ohne MSYS-Pfadumschreibung der Argumente und ohne doppelte
+# Umgebungsvariablen (siehe env_dup_unset_args)
 run_ps() {
-    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' powershell.exe -NoProfile -NonInteractive -Command "$1"
+    local -a unset_args=()
+    mapfile -d '' -t unset_args < <(env_dup_unset_args)
+    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' env "${unset_args[@]}" \
+        powershell.exe -NoProfile -NonInteractive -Command "$1"
 }
 
 # Text als PowerShell-String in einfachen Anführungszeichen
 ps_quote() {
     printf "'%s'" "${1//\'/\'\'}"
+}
+
+# Argument für eine Windows-Kommandozeile quoten (Regeln der C-Laufzeit): Start-Process
+# fügt -ArgumentList-Elemente in Windows PowerShell 5.1 nur mit Leerzeichen zusammen,
+# ein Projektname mit Leerzeichen zerfiele sonst in mehrere Argumente.
+win_arg() {
+    local a="$1" out='"' bs=0 i ch re='[[:space:]"]'
+    if [[ -n "$a" && ! "$a" =~ $re ]]; then
+        printf '%s' "$a"
+        return
+    fi
+    for (( i = 0; i < ${#a}; i++ )); do
+        ch="${a:i:1}"
+        if [[ "$ch" == "\\" ]]; then
+            bs=$((bs + 1))
+            continue
+        fi
+        [[ "$ch" == '"' ]] && bs=$((2 * bs + 1))
+        while (( bs > 0 )); do out+="\\"; bs=$((bs - 1)); done
+        out+="$ch"
+    done
+    bs=$((2 * bs))
+    while (( bs > 0 )); do out+="\\"; bs=$((bs - 1)); done
+    printf '%s"' "$out"
 }
 
 status_json() {
@@ -176,9 +228,9 @@ if [[ -n "${DBGMON_DB:-}" ]]; then
 fi
 export PYTHONUNBUFFERED=1
 
-arg_list=""
+arg_line=""
 for a in "${args[@]}"; do
-    arg_list+="${arg_list:+,}$(ps_quote "$a")"
+    arg_line+="${arg_line:+ }$(win_arg "$a")"
 done
 
 # Start-Process ohne -NoNewWindow gibt dem Daemon eine eigene (versteckte) Konsole —
@@ -192,7 +244,7 @@ echo "Starte Daemon auf Port $HTTP_PORT: uv ${args[*]}"
 run_ps "\$f = $(ps_quote "$(cygpath -w "$PID_FILE")")
 try {
     \$p = Start-Process -FilePath $(ps_quote "$(cygpath -w "$UV")") \
-        -ArgumentList $arg_list \
+        -ArgumentList $(ps_quote "$arg_line") \
         -WorkingDirectory $(ps_quote "$(cygpath -w "$ROOT")") \
         -WindowStyle Hidden \
         -RedirectStandardOutput $(ps_quote "$(cygpath -w "$LOG")") \
