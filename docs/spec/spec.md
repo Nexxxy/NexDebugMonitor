@@ -74,7 +74,9 @@ ist [[howto_api]]):
   Datenobjekten, Fehlercodes; die Endpunkte stehen in [[spec_rest_projekte]],
   [[spec_rest_geraete]], [[spec_rest_zeilen]], [[spec_rest_port]] und
   [[spec_rest_stream]])
-- [[spec_cli]] — Kommandozeile `dbgmon` und ihre Exit-Codes
+- [[spec_cli]] — Kommandozeile `dbgmon` und ihre Exit-Codes (Hub mit
+  Projektauswahl, Textformat, Befehlstabelle; das Verhalten der Befehle steht
+  in [[spec_cli_daemon]], [[spec_cli_projekte]] und [[spec_cli_geraete]])
 - [[spec_lib]] — Firmware-Lib NexLogMonitor: Referenz-Kopie, Kern und
   Abgleichspflicht der Firmware-Projekte
 

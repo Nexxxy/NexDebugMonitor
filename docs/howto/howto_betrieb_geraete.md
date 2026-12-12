@@ -1,0 +1,88 @@
+---
+type: howto
+topic: betrieb
+status: aktuell
+teil_von: howto_betrieb
+---
+
+# Geräte, Verbindungen und Unknown (CLI und Web-UI)
+
+Teil von [[howto_betrieb]] (Daemon starten, stoppen und ausprobieren). Hier
+stehen die Abläufe rund um Boards: welches Board an welchem Port steckt, wie
+es einem Projekt zugeordnet wird, was das System-Projekt `Unknown` tut und wie
+die Web-UI dabei hilft (Popup, Geräteleiste). Projekte selbst verwalten:
+[[howto_betrieb_projekte]]; die Befehle der CLI: [[spec_cli_geraete]].
+
+## Geräte und Verbindungen
+
+Der Daemon hält je COM-Port eine **Verbindung** und erkennt das Board daran
+über seine MAC; ein Projekt hat eine Liste solcher Geräte. `dbgmon status`
+ohne Projektauswahl zeigt deshalb nach der Projekt-Tabelle eine zweite
+Tabelle der Verbindungen (`PORT`, `STATE`, `MAC`, `PROJECT`). Ist die MAC noch
+unbekannt, steht in `MAC` die Identität (`unknown`, `identifying`, `failed`),
+und `PROJECT` ist `-`, solange nichts zugeordnet ist.
+
+```sh
+uv run dbgmon devices --all                      # alle Geräte (MAC, Label, Projekt, Port, Chip, zuletzt gesehen)
+uv run dbgmon devices -p wetter                  # nur die Geräte eines Projekts
+uv run dbgmon identify --port COM3               # MAC lesen (esptool); das Board startet neu, dauert bis etwa 20 s
+uv run dbgmon assign -p wetter --port COM3       # Verbindung dem Projekt zuordnen
+uv run dbgmon device set -p wetter 24:0a:c4:12:34:56 --label Wetter
+uv run dbgmon device rm 24:0a:c4:12:34:56        # Gerät freigeben
+```
+
+- **Projekt `Unknown`:** Ein festes System-Projekt nimmt alle Zeilen auf, die
+  sich keinem Projekt zuordnen lassen (keine Identität, unbekannte MAC). Es
+  lässt sich weder löschen noch umbenennen. Mitlesen:
+  `dbgmon tail -p Unknown`.
+- **Zeilen aus `Unknown` herausholen:** Sobald die Verbindung einem Projekt
+  zugeordnet wird, wandern ihre Zeilen (seit dem Verbindungsbeginn) dorthin —
+  `dbgmon assign -p <projekt>` ordnet von Hand zu, `dbgmon identify` liest die
+  MAC und ordnet zu, wenn sie einem Projekt gehört, `dbgmon device set` trägt
+  eine unbekannte MAC beim Projekt ein, und ein Flash über `dbgmon flash`
+  ordnet das Board dem flashenden Projekt zu. Ein Board, das einem anderen
+  Projekt gehört, wechselt nur mit `--force` bzw. `--force-flash` — **nur
+  nach Rückfrage beim Nutzer** (Exit 5 ohne das Flag).
+- `identify`, `assign` und `device set` brauchen ein Projekt (`-p`, Projekt-Datei);
+  `identify --port` und `device rm` kommen ohne aus, `devices` ohne Projekt
+  listet alle Geräte.
+
+## Web-UI: Popup, Geräteleiste und Unknown
+
+Die Web-UI bietet dieselben Aktionen wie die Befehle oben ([[arch_ui]]):
+
+- **Popup „Running ESP32 detected“:** Es öffnet sich, sobald ein Board an
+  einem Port Ausgaben schickt, aber keinem Projekt zugeordnet ist (immer nur
+  eines zur Zeit, mit dem Port im Text). Die Zeilen gehen bis dahin nach
+  `Unknown`. Das Dropdown listet alle Projekte außer `Unknown`; trägt ein
+  Projekt den Port ein, ist es vorgewählt. Escape schließt das Popup nicht —
+  entscheide mit einem der Knöpfe:
+  - **Select** ordnet die Verbindung dem gewählten Projekt zu (eine bekannte
+    MAC trägt es dort ein) und lädt das Projekt; ohne Auswahl bleibt der Knopf
+    gesperrt.
+  - **Autodetect (ESP32 reset)** liest die MAC per `esptool` (bis etwa 20 s,
+    mit Wartehinweis; das Board startet neu). Gehört sie einem Projekt, lädt
+    die UI es. Ist die MAC unbekannt, zeigt das Popup sie samt Chip — dann
+    wählst du das Projekt und drückst Select. Klappt es nicht („No ESP32 ID:
+    …“), bleibt nur Select oder Abort. In beiden Fällen entfällt der
+    Autodetect-Knopf.
+  - **Abort** verwirft die Frage bis zum Umstecken; die Zeilen bleiben in
+    `Unknown`.
+- **Geräteleiste** unter der Steuerleiste: „Board“ zeigt, ob das Board am
+  Port dem Projekt gehört (`own board`), einem anderen (`belongs to project
+  X`), unbekannt ist oder das Projekt keinen Port hat (`none`). „Devices“
+  listet die Geräte des Projekts; ✎ ändert das Label, ✕ gibt das Gerät nach
+  Rückfrage frei. Die Portlisten nennen zu jedem Port Board (MAC) und Projekt.
+- **Rückfrage beim Umhängen:** Gehört ein Board einem anderen Projekt (Select,
+  Label ändern, Release), fragt die UI „Board <mac> belongs to project X —
+  move it to project Y?“ und wiederholt die Aktion nur bei Ja mit `force`
+  bzw. `force_flash`. Bei Nein bleibt alles, wie es ist.
+- **Release und Acquire:** Release mit Projekt kann bis zu 45 s dauern (das
+  Board wird erst identifiziert); Acquire nach der eigenen Freigabe holt genau
+  den freigegebenen Port zurück.
+- **Projekt `Unknown`:** Es steht als „⚙ Unknown (system)“ in der Liste, mit
+  dem Zusatz „system“. Ändern, Löschen, Port, Baudrate, Apply, Release,
+  Acquire, Reset und Senden sind gesperrt; Clear und Marker gehen. Beim Start
+  zeigt die UI das erste Projekt außer `Unknown`. Ordnest du eine Verbindung zu,
+  meldet die UI „N lines moved to project X“ und nimmt die Zeilen aus der
+  Ansicht von `Unknown`.

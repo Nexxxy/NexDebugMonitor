@@ -214,7 +214,7 @@ dbgmon device rm 24:0a:c4:12:34:56               # Gerät freigeben (gehört kei
 - `device set` ohne `--label` lässt das Label unverändert; `--label ""` setzt
   ein leeres Label.
 - Alle Befehle haben `--json`; die Texte und Exit-Codes stehen in
-  [[spec_cli#Geräte und Zuordnung]].
+  [[spec_cli_geraete#Geräte und Zuordnung]].
 
 ## 8. Board zurücksetzen und Start abwarten
 
@@ -339,7 +339,7 @@ als `--after` brauchbar.
   gehört einem anderen Projekt; geflasht wird nicht. Melde es dem Nutzer —
   vielleicht steckt das falsche Board, oder `.dbgmon.json` gehört zum
   falschen Projekt. `--force-flash` nur nach seiner ausdrücklichen Rückfrage
-  ([[spec_cli#Board eines anderen Projekts]]).
+  ([[spec_cli_geraete#Board eines anderen Projekts]]).
 - **`assign`/`device set` melden Exit 5:** Das Board gehört einem anderen
   Projekt. Melde es dem Nutzer; `--force` nur nach seiner ausdrücklichen
   Rückfrage ([[#7. Boards und Geräte]]).

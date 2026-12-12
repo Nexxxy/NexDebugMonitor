@@ -119,7 +119,7 @@ in [[howto_esp32]].
 
 Der Daemon erkennt Boards an ihrer MAC und ordnet die Zeilen dem Projekt zu,
 dem das Board gehört; was keinem gehört, landet im System-Projekt `Unknown`
-([[spec_rest_geraete]]). Die Befehle ([[spec_cli#Geräte und Zuordnung]]):
+([[spec_rest_geraete]]). Die Befehle ([[spec_cli_geraete#Geräte und Zuordnung]]):
 
 | Befehl | Zweck |
 |---|---|
