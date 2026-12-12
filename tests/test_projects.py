@@ -966,14 +966,14 @@ def test_migration_v1_to_current(tmp_path) -> None:
 
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
         assert "end_reason" in cols
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        assert {"projects", "lines", "sessions"} <= tables
+        assert {"projects", "lines", "sessions", "devices"} <= tables
         assert not tables & {"config", "lines_v1", "sessions_v1"}
         indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
-        assert {"lines_project", "lines_session", "lines_ts"} <= indexes
+        assert {"lines_project", "lines_session", "lines_ts", "devices_project"} <= indexes
     finally:
         conn.close()
 

@@ -17,7 +17,8 @@ Verträge stehen in [[spec]], das Warum in [[decisions]].
 src/dbgmon/
   parser.py    Bytes -> Zeilen, Level, Boot-Erkennung
   link.py      serielle Verbindung (Worker-Thread)
-  store.py     SQLite: Projekte, Zeilen, Sitzungen
+  store.py     SQLite: Projekte, Zeilen, Sitzungen, Geräte
+  identify.py  MAC eines ESP32 über esptool lesen (Subprozess)
   monitor.py   verbindet Link, Parser und Store eines Projekts, verteilt Ereignisse
   projects.py  ProjectManager: alle Projekte (je ein Monitor), Clear, Umschlüsseln, Ereignisverteilung
   projectfile.py  Projekt-id (UUID-Prüfung) und Projekt-Datei .dbgmon.json (nur Standardbibliothek)
@@ -44,7 +45,8 @@ kill.ps1       Daemon beenden (Windows PowerShell 5.1)
 |---|---|---|
 | `parser.py` | zerlegt den Byte-Strom in Zeilen, erkennt Level, `device_ms` und Sitzungsbeginn | [[arch_protokoll]] |
 | `link.py` | besitzt den COM-Port: Öffnen, Lesen, Wiederverbinden, Freigabe-Lease, Senden, Reset | [[arch_verbindung]] |
-| `store.py` | SQLite-History: Projekte, Zeilen, Sitzungen, Abfragen mit Filtern, Clear | [[arch_history]] |
+| `store.py` | SQLite-History: Projekte, Zeilen, Sitzungen, Geräte (MAC je Projekt), Abfragen mit Filtern, Clear | [[arch_history]] |
+| `identify.py` | liest MAC und Chip-Typ eines ESP32 über `python -m esptool read-mac` (Subprozess mit Zeitlimit); austauschbarer Leser für Tests; von Server, Monitor und CLI noch nicht aufgerufen | [[arch_verbindung#Board identifizieren]] |
 | `monitor.py` | `Monitor` (einer je Projekt): verbindet Link, Parser und Store; schreibt `system`-, `host`- und `device`-Zeilen, legt Sitzungen an, führt Clear aus und verteilt Ereignisse an Listener | [[arch_protokoll#Sitzungen anlegen]], [[arch_verbindung#Ereignisse an den Monitor]] |
 | `projects.py` | `ProjectManager`: besitzt den gemeinsamen `Store` und je Projekt einen `Monitor`; legt Projekte an (auch mit vorgegebener `id`, idempotent über `ensure`), ändert und löscht sie, schlüsselt ein Projekt auf eine andere `id` um, prüft Namen, `id`s und Port-Konflikte, führt Clear aus und verteilt die Ereignisse aller Monitore als `(project_id, kind, payload)` | [[arch_api#Projektverwaltung]] |
 | `projectfile.py` | `canonical_uuid` (kanonische UUID prüfen, kleinschreiben), Suchen, Lesen und Schreiben der Projekt-Datei `.dbgmon.json`; kennt weder Daemon noch Netz | [[arch_api#CLI]] |
@@ -60,6 +62,9 @@ kill.ps1       Daemon beenden (Windows PowerShell 5.1)
 - `parser` und `link` importieren nichts aus dem Paket (`link` nutzt nur
   pyserial).
 - `store` kennt nur die Level-Liste des Parsers.
+- `identify` ist unabhängig vom Rest; es nutzt nur die Standardbibliothek
+  und startet `esptool` (Abhängigkeit des Pakets, `uv sync` installiert es)
+  als Subprozess.
 - `monitor` baut auf `link`, `parser` und `store` auf.
 - `projects` baut auf `monitor`, `link` und `store` auf.
 - `server` baut auf `projects` auf (und nutzt `monitor`, `LinkError`, die

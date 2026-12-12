@@ -230,7 +230,8 @@ default --id <uuid> --name <name>`, [[howto_esp32]]).
 
 Dasselbe gilt für eine Datenbank aus der Zeit vor dem Sitzungsfeld
 `end_reason` (Schema 2): Der Daemon hebt sie beim ersten Start automatisch auf
-Schema 3. **Ein Daemon einer älteren Version kann eine Schema-3-Datenbank
+Schema 4 (das mit der Tabelle `devices` für Boards je Projekt). **Ein Daemon
+einer älteren Version kann eine Schema-4-Datenbank
 danach nicht mehr öffnen** und bricht mit „unknown schema version“ ab. Willst
 du zur älteren Version zurück, brauchst du eine Sicherungskopie von
 `history.db` aus der Zeit vor dem Wechsel.

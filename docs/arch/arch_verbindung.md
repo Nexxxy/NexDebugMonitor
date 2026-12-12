@@ -120,3 +120,27 @@ Sitzungswechsel und eine Zeile nie ineinandergreifen
 Die `system`-Zeilen sind der Text der Zustandswechsel („State
 connected: COM3 opened at 115200 baud“, „Cannot open port COM3: …“,
 „State connecting: release expired“ u. a.).
+
+## Board identifizieren
+
+`identify.py` liest die MAC eines ESP32 über `esptool`; es kennt weder
+`Link` noch Daemon und ist noch an keine Verbindung, keinen Server und keine
+CLI angeschlossen. Der Aufrufer gibt den Port selbst frei
+(`release`) und holt ihn anschließend zurück (`acquire`).
+
+| Teil | Aufgabe |
+|---|---|
+| `read_mac(port, timeout_s=20)` | startet `python -m esptool --port <port> read-mac` als Subprozess und liefert ein `IdentifyResult(mac, chip)` oder wirft `IdentifyError` |
+| `normalize_mac` | akzeptiert `aa:bb:…`, `aa-bb-…` und zwölf Hexziffern; liefert kleingeschrieben mit Doppelpunkten |
+| `parse_esptool_output` | liest die Ausgabe von esptool v5 (`Chip type:`, `MAC:`) und v4 (`Chip is`, `MAC:`); bei EUI64-Chips gilt `BASE MAC`; der Chipname ohne `(revision …)` |
+| `MacReader`, `DEFAULT_READER` | austauschbare Leser-Funktion, damit Tests ohne Hardware laufen |
+
+- **Subprozess statt Python-API:** Hängt `esptool`, wird der Prozess nach dem
+  Zeitlimit beendet ([[decisions]]). Aufruf ohne Shell, unter Windows mit
+  `CREATE_NO_WINDOW`; `NO_COLOR`, `TERM=dumb` und `COLUMNS=250` halten die
+  Ausgabe parsebar, ANSI-Sequenzen werden entfernt.
+- **Board-Neustart:** `esptool` versetzt das Board per DTR/RTS in den
+  Download-Modus und startet es danach per Hard-Reset neu.
+- **Fehler** (`IdentifyError` mit Klartext): Port existiert nicht, Port
+  belegt, kein ESP32 hat geantwortet, Zeitlimit, `esptool` nicht installiert,
+  sonstiger Fehler mit Exit-Code.
