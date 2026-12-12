@@ -271,7 +271,7 @@ Doku-Pfade und sagt auf Wunsch, wie es um das Board des Projekts steht.
 | Parameter | Typ | Bedeutung |
 |---|---|---|
 | `version` | `MAJOR.MINOR.PATCH` | optional; die Version, die der Client kennt |
-| `project` | `id` oder `name` | optional; das Projekt, dessen Board-Stand die Antwort mitliefert |
+| `project` | `id` oder `name` | optional (leer gilt als fehlend); das Projekt, dessen Board-Stand die Antwort mitliefert |
 
 **Response 200:**
 

@@ -261,7 +261,8 @@ bleiben in `Unknown`.
 ## `GET /api/devices`
 
 Alle Geräte, nach Projekt, dann nach `mac` sortiert. Optionaler
-Query-Parameter `project` (`id` oder `name`) als Filter.
+Query-Parameter `project` (`id` oder `name`) als Filter; ein leerer Wert gilt
+als fehlend.
 
 **Response 200:** `{ "devices": [ /* Device … */ ] }` ·
 **Fehler:** 404 `not_found` (unbekanntes Projekt im Filter)

@@ -18,6 +18,9 @@ Grenze, dann das Ereignis. Damit kommt ``cleared`` vor allen Zeilen der neuen Si
 
 Ports: eine Verbindung je Port (``Connection``, spec_rest_geraete); ``GET /api/status``
 nennt sie unter ``connections``. ``take_over`` gibt es nicht mehr (400).
+``/api/connections*`` (Liste, ``identify``, ``assign``, ``dismiss``) und ``/api/devices*``
+(Liste, ``PUT``/``DELETE`` je MAC) sind daemonweit und rufen nur den ``ProjectManager``.
+``GET /api/handshake`` mit ``project`` liefert zusätzlich dessen ``Project``-Objekt.
 
 Beenden (``POST /api/shutdown``): je Projekt eine system-Zeile schreiben, antworten,
 danach als Hintergrund-Aufgabe der Antwort ``Hub.close()`` (offene ``wait`` enden mit
@@ -59,7 +62,7 @@ from .link import LinkError
 from .monitor import Monitor
 from .parser import ALL_LEVELS, levels_at_least
 from .projects import ProjectManager
-from .store import SOURCES, LineFilter, epoch_of
+from .store import KEEP, SOURCES, LineFilter, epoch_of
 
 WEB_DIR = Path(__file__).parent / "web"
 SCAN_BATCH = 1000
@@ -323,6 +326,30 @@ class AcquireBody(BaseModel):
     port: str | None = None
 
 
+class PortBody(BaseModel):
+    """Body von ``identify`` und ``dismiss``: ``port`` ist Pflicht (prüft der Manager)."""
+
+    port: str | None = None
+
+
+class AssignBody(BaseModel):
+    port: str | None = None
+    project: str | None = None
+    force: bool = False  # fremdes Gerät umhängen (nur nach Rückfrage beim Nutzer)
+
+
+class DeviceBody(BaseModel):
+    """Body von ``PUT /api/devices/{mac}``: ``label`` weglassen heißt unverändert, ``null`` löscht."""
+
+    project: str | None = None
+    label: str | None = None
+    force: bool = False  # fremdes Gerät umhängen (nur nach Rückfrage beim Nutzer)
+
+    @property
+    def label_value(self) -> Any:
+        return self.label if "label" in self.model_fields_set else KEEP
+
+
 class ShutdownBody(BaseModel):
     reason: str = SHUTDOWN_DEFAULT_REASON
 
@@ -486,13 +513,14 @@ def create_app(
     # ------------------------------------------------------------------ daemonweit
 
     @app.get("/api/handshake")
-    def get_handshake(version: str | None = None) -> dict[str, Any]:
+    def get_handshake(version: str | None = None, project: str | None = None) -> dict[str, Any]:
         if version is not None:
             try:
                 parse_version(version)
             except ValueError as exc:
                 raise ApiError(400, "invalid_param", str(exc)) from exc
-        return handshake(version, docs, __version__)
+        status = manager.get(project).status() if project else None  # unbekannt: 404
+        return handshake(version, docs, __version__, status)
 
     @app.get("/api/status")
     def get_status() -> dict[str, Any]:
@@ -520,6 +548,42 @@ def create_app(
                 }
             )
         return {"ports": ports}
+
+    # ------------------------------------------------------------------ Verbindungen, Geräte
+
+    @app.get("/api/connections")
+    def get_connections() -> dict[str, Any]:
+        return {"connections": [conn.status() for conn in manager.connections()]}
+
+    @app.post("/api/connections/identify")
+    def post_identify(body: PortBody | None = None) -> dict[str, Any]:
+        # dauert bis etwa 20 s (esptool); läuft im Threadpool
+        return manager.identify((body or PortBody()).port)
+
+    @app.post("/api/connections/assign")
+    def post_assign(body: AssignBody | None = None) -> dict[str, Any]:
+        body = body or AssignBody()
+        return manager.assign(body.port, body.project, force=body.force)
+
+    @app.post("/api/connections/dismiss")
+    def post_dismiss(body: PortBody | None = None) -> dict[str, Any]:
+        return manager.dismiss((body or PortBody()).port)
+
+    @app.get("/api/devices")
+    def get_devices(project: str | None = None) -> dict[str, Any]:
+        return {"devices": manager.devices(project or None)}
+
+    @app.put("/api/devices/{mac}")
+    def put_device(mac: str, response: Response, body: DeviceBody | None = None) -> dict[str, Any]:
+        body = body or DeviceBody()
+        device, created = manager.put_device(mac, body.project, body.label_value, force=body.force)
+        response.status_code = 201 if created else 200
+        return device
+
+    @app.delete("/api/devices/{mac}")
+    def delete_device(mac: str) -> dict[str, Any]:
+        manager.delete_device(mac)
+        return {"deleted": True}
 
     # ------------------------------------------------------------------ Projektverwaltung
 

@@ -9,7 +9,8 @@ teil_von: arch_api
 
 Teil von [[arch_api]]. Ist-Stand: wie `projects.py` die Projektmenge und die
 Verbindungen verwaltet; `server.py` ruft nur dessen Methoden auf
-(`/api/projects*`, `/api/port/*`). Der Vertrag steht in
+(`/api/projects*`, `/api/port/*`, `/api/connections*`, `/api/devices*`).
+Der Vertrag steht in
 [[spec_rest_projekte]] und [[spec_rest_geraete]]. Wie eine `Connection`
 Zeilen zuordnet, steht in [[arch_verbindung_geraete]].
 
@@ -113,6 +114,44 @@ Manager- und der Verbindungs-Sperre, bis zu drei Runden;
 /api/ports` setzt `in_use` (Port offen), `used_by` (Name des zugeordneten
 Projekts) und `mac` (bei bekannter Identität) aus der Verbindung des Ports;
 `GET /api/status` nennt zusätzlich alle Verbindungen (`connections`).
+
+## Geräte und Verbindungen
+
+Die Endpunkte `/api/connections*` und `/api/devices*` sind daemonweit (kein
+`project`-Parameter); `server.py` reicht Body bzw. Pfad an den Manager durch.
+
+- **Verbindungen:** `GET /api/connections` liefert `status()` jeder
+  `connections()`. `identify`, `assign` und `dismiss` lösen den `port` über
+  `_conn_for` auf (fehlt er: `invalid_param`, ohne Verbindung: `not_found`).
+  `identify` läuft im Threadpool und dauert bis etwa 20 s; `assign` löst das
+  Projekt über `get` auf (fehlt es im Body: `invalid_param`) und ordnet unter
+  der Manager-Sperre zu (Art `select`, `force` aus dem Body). Alle drei
+  antworten mit dem `Connection`-Objekt, `identify` mit
+  `{identified, message, connection}`. Die Body-Modelle (`PortBody`,
+  `AssignBody`) erlauben einen fehlenden Body; die Pflichtfelder prüft der
+  Manager.
+- **Geräte:** `devices(project)` listet nach Projekt, dann `mac`;
+  `device_status` baut das `Device`-Objekt (Projekt als Verweis, `port` aus
+  `port_of_mac`, also der Port einer identifizierten Verbindung mit dieser
+  MAC). `validate_mac` (über `normalize_mac`) und `validate_label` (Text bis
+  `LABEL_MAX` = 40 Zeichen, `None` löscht, `KEEP` lässt es unverändert) werfen
+  `invalid_param`. `DeviceBody` merkt sich über `model_fields_set`, ob `label`
+  im Body stand (`label_value`): fehlt es, ist es `KEEP`, ein `null` löscht.
+- **`put_device`/`delete_device`** laufen unter der Manager-Sperre.
+  `put_device` lehnt das System-Projekt ab (`invalid_param`), prüft den
+  Besitzer (`device_owned` mit `held_by` und `mac`, außer mit `force`),
+  schreibt über `Store.upsert_device` und liefert `(Device, angelegt)`; der
+  Server setzt daraus 201 bzw. 200. `delete_device` meldet eine unbekannte MAC
+  als `not_found`.
+- **`_device_changed(mac, *project_ids)`** (unter der Manager-Sperre, nach
+  jeder Änderung): Jede Verbindung ruft `device_changed(mac)` und folgt damit
+  dem Store ([[arch_verbindung_geraete#Zuordnung]]); danach veröffentlicht der
+  Monitor jedes betroffenen Projekts seinen Status (`publish_status`) — bei
+  `put_device` das alte und das neue, bei `delete_device` das Projekt, dem
+  das Gerät gehörte, weil sich dessen `devices` geändert haben.
+- **Handshake:** `GET /api/handshake` nimmt den optionalen `project`; der
+  Server löst ihn über den Manager auf (unbekannt: 404 `not_found`) und gibt
+  `Monitor.status()` an `apiinfo.handshake` weiter ([[arch_api#Versionierung]]).
 
 ## Ereignisse
 

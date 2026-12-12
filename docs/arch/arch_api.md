@@ -52,7 +52,8 @@ Die Vertragsversion ist die App-Version `__version__` aus
 
 - **Gemeinsame Logik:** `src/dbgmon/apiinfo.py` dient Server und CLI: Parsen
   und Vergleichen der Version (`spec_changed`, `breaking` nach der Regel der
-  Spec), Doku-Pfade und der Handshake-Body. `REPO_ROOT` ist
+  Spec), Doku-Pfade und der Handshake-Body (`handshake(client_version, docs,
+  version, project)`; `project` ist das `Project`-Objekt oder `None`). `REPO_ROOT` ist
   `Path(__file__).resolve().parents[2]`, im Editable-Install der
   Checkout-Root. `docs_paths()` liefert auch `lib` (nur am Verzeichnis
   `lib/NexLogMonitor`, auch ohne `docs/`) und `lib_spec`; der Lib-Kern-Abgleich
@@ -60,7 +61,10 @@ Die Vertragsversion ist die App-Version `__version__` aus
 - **Handshake:** `GET /api/handshake` vergleicht den optionalen Parameter
   `version` mit `__version__`. Die Doku-Pfade (`docs.*`) werden aus
   `REPO_ROOT` gebildet; `create_app` ermittelt sie einmal beim App-Bau. Fehlt
-  `docs/` bzw. eine Datei, steht dort `null`.
+  `docs/` bzw. eine Datei, steht dort `null`. Mit dem Parameter `project`
+  löst der Server das Projekt über den `ProjectManager` auf (unbekannt: 404)
+  und legt dessen `Monitor.status()` unter `project` in die Antwort
+  ([[arch_api_projekte#Geräte und Verbindungen]]); ohne ihn ist es `null`.
 - **Header:** Die Middleware `_VersionHeaders` in `server.py` ist reines ASGI:
   Sie ergänzt nur die Header von `http.response.start`, WebSocket und Lifespan
   laufen durch. Sie setzt `X-Dbgmon-Version` an jede HTTP-Antwort (auch
@@ -71,16 +75,18 @@ Die Vertragsversion ist die App-Version `__version__` aus
 - **OpenAPI:** Die `info.description` der App verweist auf [[howto_api]], den
   Handshake (`?version=<known>`) und darauf, dass [[spec_rest]] verbindlich
   ist.
-- **CLI:** `dbgmon handshake` ruft den Endpunkt; `status` ohne Projekt und
-  `--version` zeigen die Version, `--help` trägt einen Epilog mit dem
-  Verweis auf [[howto_api]].
+- **CLI:** `dbgmon handshake` ruft den Endpunkt und schickt ein Projekt aus der
+  Projektauswahl als `project` mit (dann folgt die `board:`-Zeile); `status`
+  ohne Projekt und `--version` zeigen die Version, `--help` trägt einen Epilog
+  mit dem Verweis auf [[howto_api]].
 
 ### Projektverwaltung
 
 `ProjectManager` (`projects.py`) kapselt alles, was die Projektmenge und die
 Verbindungen betrifft; `server.py` ruft nur dessen Methoden auf
-(`/api/projects*`, `/api/port/*`): Anlegen (auch idempotent mit `id`), Ändern
-und Umschlüsseln, Löschen, Clear, Port-Freigabe und Ereignisverteilung. Die
+(`/api/projects*`, `/api/port/*`, `/api/connections*`, `/api/devices*`):
+Anlegen (auch idempotent mit `id`), Ändern und Umschlüsseln, Löschen, Clear,
+Port-Freigabe, Geräte, Zuordnung von Verbindungen und Ereignisverteilung. Die
 Beschreibung steht in [[arch_api_projekte]]; wie eine `Connection` Zeilen
 einem Projekt zuordnet, in [[arch_verbindung_geraete]].
 
@@ -205,17 +211,19 @@ nachdem uvicorn zurückgekehrt ist. Der Prozess endet dann mit Exit 0.
 `client.py` ist der HTTP-Client der CLI — nur Standardbibliothek
 (`urllib`, `http.client`).
 
-- `Client(base_url, connect_timeout)` mit `get`/`post`/`patch`/`delete`, die
-  den JSON-Body dekodiert zurückgeben; `get` und `post` nehmen Query-Parameter
-  (z. B. `project`). `project_path(ref, suffix)` baut `/api/projects/{p}` mit
-  URL-kodierter Projektangabe. `request_status` liefert wie `request`
+- `Client(base_url, connect_timeout)` mit `get`/`post`/`patch`/`put`/`delete`, die
+  den JSON-Body dekodiert zurückgeben (`put` als `(status, body)`); `get` und
+  `post` nehmen Query-Parameter (z. B. `project`). `project_path(ref, suffix)`
+  baut `/api/projects/{p}` mit URL-kodierter Projektangabe, `device_path(mac)`
+  `/api/devices/{mac}` (die MAC bleibt in jedem Eingabeformat, der Daemon
+  prüft sie). `request_status` liefert wie `request`
   die Antwort, aber zusammen mit dem HTTP-Status `(status, body)` — so
   unterscheidet `init` ein neu angelegtes Projekt (201) von einem vorhandenen
-  (200). Die Adresse kommt aus `DBGMON_URL`
+  (200), `device set` ein neues Gerät von einem geänderten. Die Adresse kommt aus `DBGMON_URL`
   (Standard `http://127.0.0.1:3333`); `off` schaltet den Client ab.
 - **Getrennte Timeouts:** Das Verbinden hat ein eigenes Timeout (Standard
   5 s, beim Flash-Hook 0,5 s), das Lesen ein anderes (Standard 30 s, bei
-  `release` 45 s). Dafür
+  `release` und den Geräte-/Verbindungsbefehlen 45 s). Dafür
   gibt es eine eigene `HTTPConnection`-Unterklasse, die für den
   Socket-Aufbau das Verbindungs-Timeout nutzt und danach auf das
   Lese-Timeout umstellt.
@@ -256,8 +264,9 @@ Befehl ein dünner Client.
   Exit 4 (`UsageError`) und einer Meldung, die `-p`, `DBGMON_PROJECT` und
   `dbgmon init` nennt und die Projekte des Daemons tabellarisch auflistet (ist
   der Daemon nicht erreichbar, nur die Meldung). Das Projekt geht als
-  Query-Parameter `project` an die API. `status` und `release`/`flash` (mit
-  `--port`) brauchen es nicht zwingend: Mit `--port` wertet `_release_project`
+  Query-Parameter `project` an die API. `status`, `handshake`, `devices`,
+  `device rm`, `identify` (mit `--port`) und `release`/`flash` (mit `--port`)
+  brauchen es nicht zwingend: Mit `--port` wertet `_release_project`
   die Projektauswahl über `_given_project` aus (eine kaputte Projekt-Datei
   bleibt Exit 4) und schickt ein gefundenes Projekt mit, sonst nur den Port.
 - **Projektbefehle:** `projects` listet, `project add`/`set`/`rm` rufen
@@ -281,6 +290,24 @@ Befehl ein dünner Client.
   `PATCH` mit genau diesen Werten, denn `POST` ändert ein vorhandenes Projekt
   nie. Die Datei entsteht vor der Anfrage; ist
   der Daemon nicht erreichbar, bleibt sie bestehen (Exit 3).
+- **Geräte und Verbindungen:** `devices`, `device set|rm`, `identify` und
+  `assign` (`_add_devices` … `cmd_assign`) sind dünne Clients von
+  `/api/devices*` und `/api/connections*`; sie lesen mit
+  `CONNECTION_READ_TIMEOUT_S` (45 s). `devices` schickt `project` nur ohne
+  `--all` und nur, wenn die Projektauswahl eins liefert, sonst fehlt der Filter.
+  `identify` und `assign` bestimmen den Port über `_connection_port`
+  (`--port`, sonst der per `GET /api/projects/{p}` gelesene Port des Projekts;
+  keiner: `UsageError`). `device set` nutzt `Client.put`; `--label` geht nur
+  mit, wenn es angegeben ist (auch leer). 409 `device_owned` bei `assign` und
+  `device set` fängt `_owned_exit` ab: Meldung mit Hinweis `FORCE_HINT`, Exit 5.
+  `identify` endet bei `identified: false` mit `EXIT_NOT_IDENTIFIED` (1), auch
+  mit `--json`.
+- **Textformate:** `format_board` (Zeile `board:` aus `board`/`board_owner`,
+  die MAC aus dem Gerät am eingetragenen Port; auch für `status`, `init` und
+  `handshake`), `format_connections` (PORT/STATE/MAC/PROJECT, `status` ohne
+  Projekt) und `format_devices` (MAC/LABEL/PROJECT/PORT/CHIP/LAST SEEN) bauen
+  Tabellen über den gemeinsamen Helfer `_table`; `format_projects` nutzt ihn
+  ebenfalls.
 - **Ausgabe:** Die Klasse `Output` schreibt Text oder JSON-Zeilen
   ([[spec_cli#Textformat]]). Farbe nur an einem Terminal ohne `NO_COLOR`;
   unter Windows wird dafür der VT-Modus der Konsole eingeschaltet. Die

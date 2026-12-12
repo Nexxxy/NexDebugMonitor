@@ -261,11 +261,15 @@ class Connection:
     def set_identity(self, mac: str, chip: str | None) -> None:
         """Identität ``known`` setzen; gehört die MAC einem Projekt, folgt die Zuordnung dorthin
         (``device``, ``last_seen`` aktualisiert). Eine unbekannte MAC ordnet nichts zu; eine
-        Auswahl (``select``/``flash``) bleibt dann bestehen."""
+        Auswahl (``select``/``flash``) bleibt dann bestehen.
+
+        Das Gerät wird unter ``_lock`` gelesen: Ein gleichzeitiges ``PUT``/``DELETE`` eines
+        Geräts (``device_changed`` danach) kann so nicht von einem veralteten Stand überholt
+        werden."""
         mac = normalize_mac(mac)
-        device = self._store.get_device(mac)
-        before = self._assigned
         with self._lock:
+            before = self._assigned
+            device = self._store.get_device(mac)
             self._set_info(identity=ID_KNOWN, mac=mac, chip=chip)
             if device is not None:
                 self._store.touch_device(mac, chip)
@@ -388,8 +392,8 @@ class Connection:
     def device_changed(self, mac: str) -> None:
         """Ein Gerät wurde angelegt, umgehängt oder gelöscht: die Zuordnung folgt dem Store."""
         mac = normalize_mac(mac)
-        before = self._assigned
         with self._lock:
+            before = self._assigned
             if self._identity != ID_KNOWN or self._mac != mac:
                 return
             device = self._store.get_device(mac)

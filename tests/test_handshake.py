@@ -103,10 +103,12 @@ def test_handshake_function() -> None:
         "client_version": None,
         "spec_changed": None,
         "breaking": None,
+        "project": None,
         "docs": docs,
     }
     body = handshake("0.1.0", docs, "0.2.0")
     assert body["client_version"] == "0.1.0" and body["spec_changed"] is True and body["breaking"] is True
+    assert handshake(None, docs, "0.2.0", {"id": "x"})["project"] == {"id": "x"}
 
 
 # ---------------------------------------------------------------- GET /api/handshake
@@ -122,9 +124,32 @@ def test_handshake_without_parameter(client: TestClient) -> None:
         "client_version": None,
         "spec_changed": None,
         "breaking": None,
+        "project": None,
         "docs": body["docs"],
     }
     _assert_headers(resp)
+
+
+def test_handshake_with_project(store: Store, factory: FakeFactory) -> None:
+    """``project`` liefert das ``Project``-Objekt mit ``board``/``board_owner``/``devices``."""
+    manager = make_manager(store, factory)
+    manager.create("fw", "COM3")
+    manager.create("other")
+    with TestClient(create_app(manager)) as c:
+        body = c.get("/api/handshake", params={"project": "FW", "version": __version__}).json()
+        assert list(body) == [
+            "service", "version", "client_version", "spec_changed", "breaking", "project", "docs",
+        ]
+        assert body["spec_changed"] is False
+        project = body["project"]
+        assert project["name"] == "fw" and project["board"] == "unknown" and project["board_owner"] is None
+        assert project["devices"] == []
+        assert c.get("/api/handshake", params={"project": "other"}).json()["project"]["board"] is None
+        resp = c.get("/api/handshake", params={"project": "nope"})
+        assert resp.status_code == 404 and resp.json()["error"]["code"] == "not_found"
+        # Version wird zuerst geprüft
+        resp = c.get("/api/handshake", params={"project": "nope", "version": "1"})
+        assert resp.status_code == 400 and resp.json()["error"]["code"] == "invalid_param"
 
 
 @pytest.mark.parametrize(
@@ -261,7 +286,7 @@ def test_headers_on_openapi_and_docs(client: TestClient) -> None:
     assert "howto_api.md" in info["description"] and "/api/handshake?version=" in info["description"]
     assert "spec_rest.md" in info["description"]
     params = resp.json()["paths"]["/api/handshake"]["get"]["parameters"]
-    assert [p["name"] for p in params] == ["version"]
+    assert [p["name"] for p in params] == ["version", "project"]
     _assert_headers(client.get("/docs"))
 
 

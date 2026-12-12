@@ -13,7 +13,9 @@ Monitor, nie einen Port; ``PATCH``/``DELETE`` darauf sind ``system_project``.
 Verbindungen (spec_rest_geraete): Läuft der Daemon, gibt es je Port, den mindestens ein
 Projekt einträgt, genau eine ``Connection`` (Vergleich ohne Beachtung der Schreibweise,
 URL-Ports eingeschlossen). Anlegen, Ändern und Löschen öffnen bzw. schließen sie nach
-Bedarf (``_sync_connections``).
+Bedarf (``_sync_connections``). ``identify``, ``assign`` und ``dismiss`` wirken je Port auf
+eine Verbindung (``/api/connections/*``); ``put_device``/``delete_device`` ändern Geräte
+(``/api/devices/{mac}``) und lassen Verbindungen mit dieser MAC sofort dem Store folgen.
 
 **Baudrate-Regel** (``connection_baud``): Eine zugeordnete Verbindung läuft mit der
 ``baud`` ihres Projekts, sonst mit der des Projekts, das den Port zuletzt eingetragen
@@ -56,17 +58,18 @@ from .connection import (
     Connection,
 )
 from .errors import ProjectError
-from .identify import DEFAULT_READER, MacReader
+from .identify import DEFAULT_READER, MacReader, normalize_mac
 from .link import RELEASED, PortLister, SerialFactory, open_serial, system_ports
 from .monitor import CLEARED_TEXT, Monitor
 from .projectfile import canonical_uuid
-from .store import DEFAULT_BAUD, END_PORT_REMOVED, UNKNOWN_ID, UNKNOWN_NAME, Store
+from .store import DEFAULT_BAUD, END_PORT_REMOVED, KEEP, UNKNOWN_ID, UNKNOWN_NAME, Store
 
 log = logging.getLogger(__name__)
 
 ProjectListener = Callable[[str, str, dict[str, Any]], None]
 
 NAME_MAX = 40
+LABEL_MAX = 40
 
 # Antwort von release, wenn kein Projekt den Port einträgt
 _NOT_RELEASED: dict[str, Any] = {
@@ -129,6 +132,25 @@ def validate_baud(baud: Any) -> int | None:
     if isinstance(baud, bool) or not isinstance(baud, int) or baud <= 0:
         raise ProjectError("invalid_param", "baud must be a positive integer")
     return baud
+
+
+def validate_mac(mac: Any) -> str:
+    """MAC in jedem Eingabeformat (spec_rest_geraete#Identität) → ``aa:bb:cc:dd:ee:ff``."""
+    try:
+        return normalize_mac(mac)
+    except ValueError as exc:
+        raise ProjectError("invalid_param", str(exc)) from exc
+
+
+def validate_label(label: Any) -> Any:
+    """Label eines Geräts: Text mit 0–40 Zeichen, ``None`` (löschen) oder ``KEEP``."""
+    if label is KEEP or label is None:
+        return label
+    if not isinstance(label, str):
+        raise ProjectError("invalid_param", "label must be a string or null")
+    if len(label) > LABEL_MAX:
+        raise ProjectError("invalid_param", f"label must be at most {LABEL_MAX} characters long")
+    return label
 
 
 def _key(port: str) -> str:
@@ -316,24 +338,100 @@ class ProjectManager:
             raise ProjectError("not_found", f"There is no connection for port {port}")
         return conn
 
-    def identify(self, port: str, timeout_s: float = IDENTIFY_TIMEOUT_S) -> dict[str, Any]:
+    def identify(self, port: str | None, timeout_s: float = IDENTIFY_TIMEOUT_S) -> dict[str, Any]:
         """Identität der Verbindung ermitteln: ``{identified, message, connection}``."""
         conn = self._conn_for(port)
         identified, message = conn.identify(timeout_s)
         return {"identified": identified, "message": message, "connection": conn.status()}
 
-    def assign(self, port: str, project: str, force: bool = False) -> dict[str, Any]:
+    def assign(self, port: str | None, project: str | None, force: bool = False) -> dict[str, Any]:
         """Verbindung einem Projekt zuordnen (Auswahl): ``Connection``."""
         conn = self._conn_for(port)
+        if not isinstance(project, str) or not project.strip():
+            raise ProjectError("invalid_param", "project is missing")
         mon = self.get(project)
         with self._lock:
             conn.assign(mon.project_id, BY_SELECT, force=force)
         return conn.status()
 
-    def dismiss(self, port: str) -> dict[str, Any]:
+    def dismiss(self, port: str | None) -> dict[str, Any]:
         conn = self._conn_for(port)
         conn.dismiss()
         return conn.status()
+
+    # ------------------------------------------------------------------ Geräte
+
+    def device_status(self, device: dict[str, Any]) -> dict[str, Any]:
+        """Das ``Device``-Objekt (spec_rest_geraete) zu einer Zeile des Stores."""
+        return {
+            "mac": device["mac"],
+            "project": self.project_ref(device["project_id"]),
+            "label": device["label"],
+            "chip": device["chip"],
+            "port": self.port_of_mac(device["mac"]),
+            "first_seen": device["first_seen"],
+            "last_seen": device["last_seen"],
+        }
+
+    def devices(self, project: str | None = None) -> list[dict[str, Any]]:
+        """``GET /api/devices``: alle Geräte bzw. die eines Projekts (nach Projekt, dann ``mac``)."""
+        pid = self.get(project).project_id if project else None
+        return [self.device_status(d) for d in self.store.list_devices(pid)]
+
+    def put_device(
+        self, mac: Any, project: Any, label: Any = KEEP, force: bool = False
+    ) -> tuple[dict[str, Any], bool]:
+        """``PUT /api/devices/{mac}``: Gerät anlegen oder ändern — ``(Device, angelegt)``.
+
+        ``label``: ``KEEP`` lässt es unverändert (beim Anlegen ``null``), ``None`` löscht es.
+        Gehört das Gerät einem anderen Projekt, ist das ``device_owned`` — außer mit
+        ``force`` (das Gerät wandert). Steckt es gerade identifiziert an einer Verbindung,
+        folgt deren Zuordnung sofort (``Connection.device_changed``: Zeilen wandern, das
+        alte Projekt bekommt ``device_left``).
+        """
+        mac = validate_mac(mac)
+        if not isinstance(project, str) or not project.strip():
+            raise ProjectError("invalid_param", "project is missing")
+        label = validate_label(label)
+        with self._lock:
+            mon = self.get(project)
+            if mon.system:
+                raise ProjectError(
+                    "invalid_param", f"A device cannot belong to the system project {UNKNOWN_NAME}"
+                )
+            existing = self.store.get_device(mac)
+            previous = existing["project_id"] if existing is not None else None
+            if previous is not None and previous != mon.project_id and not force:
+                ref = self.project_ref(previous) or {"id": previous, "name": previous}
+                raise ProjectError(
+                    "device_owned",
+                    f"Board {mac} belongs to project {ref['name']}",
+                    {"held_by": ref, "mac": mac},
+                )
+            device, created = self.store.upsert_device(mac, mon.project_id, label=label)
+            self._device_changed(mac, previous, mon.project_id)
+            return self.device_status(device), created
+
+    def delete_device(self, mac: Any) -> None:
+        """``DELETE /api/devices/{mac}``: Gerät freigeben; eine Verbindung mit dieser MAC ist
+        danach nicht mehr zugeordnet. Unbekannte MAC: ``not_found``."""
+        mac = validate_mac(mac)
+        with self._lock:
+            existing = self.store.get_device(mac)
+            if existing is None:
+                raise ProjectError("not_found", f"Device {mac} does not exist")
+            self.store.delete_device(mac)
+            self._device_changed(mac, existing["project_id"])
+
+    def _device_changed(self, mac: str, *project_ids: str | None) -> None:
+        """Nach dem Ändern eines Geräts (unter ``_lock``): Verbindungen mit dieser MAC folgen dem
+        Store, die betroffenen Projekte melden ihren Status (``devices`` hat sich geändert)."""
+        for conn in self.connections():
+            conn.device_changed(mac)
+        for pid in dict.fromkeys(p for p in project_ids if p is not None):
+            mon = self.monitor(pid)
+            if mon is not None:
+                mon.publish_status()
 
     def release(
         self, project: str | None, port: str | None, timeout_s: float, force_flash: bool = False
@@ -783,4 +881,12 @@ def _ref(mon: Monitor) -> dict[str, str]:
     return {"id": mon.project_id, "name": mon.name}
 
 
-__all__ = ["ProjectError", "ProjectListener", "ProjectManager", "validate_name", "validate_project_id"]
+__all__ = [
+    "ProjectError",
+    "ProjectListener",
+    "ProjectManager",
+    "validate_label",
+    "validate_mac",
+    "validate_name",
+    "validate_project_id",
+]

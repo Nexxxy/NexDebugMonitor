@@ -26,9 +26,11 @@ Projekte: [[howto_api]].
   Fehlermeldung, die `-p`, `DBGMON_PROJECT` und `dbgmon init` nennt und die
   vorhandenen Projekte auflistet. Projektbezogen sind `lines`, `tail`,
   `wait`, `sessions`, `session`, `send`, `mark`, `release`, `acquire`,
-  `reset`, `clear`, `flash`, `device`, `identify` und `assign`; bei `release`
-  und `flash` genügt `--port` statt Projekt. Bei `status` und `devices` ist
-  die Projektangabe optional (s. u.). `-p` steht vor oder nach dem Befehl.
+  `reset`, `clear`, `flash`, `device set` und `assign`; bei `release` und
+  `flash` genügt `--port` statt Projekt, bei `identify` ebenfalls (ohne
+  `--port` gilt der Port des Projekts, dann ist es Pflicht). `device rm`
+  braucht kein Projekt. Bei `status` und `devices` ist die Projektangabe
+  optional (s. u.). `-p` steht vor oder nach dem Befehl.
 - Ausgabe standardmäßig als lesbarer Text, mit `--json` als JSON (eine
   Zeile je Datensatz, Felder wie in [[spec_rest#Datenobjekte]]). `--json`
   steht vor oder nach dem Befehl (`dbgmon --json status`,
@@ -145,12 +147,18 @@ Projekte unverändert. Die History-Datenbank liegt unter `--db`, sonst unter
 
 `dbgmon status` ohne Projekt (weder `-p` noch `DBGMON_PROJECT` noch
 Projekt-Datei) zeigt alle Projekte als Tabelle (Spalten `PROJECT`, `STATE`,
-`PORT`, `BAUD`, `SESSION`, `NOTE`), danach eine Tabelle der Verbindungen
-(Port, Zustand, MAC, Projekt) und als letzte Zeile `dbgmon <version>`; mit
+`PORT`, `BAUD`, `SESSION`, `NOTE`), danach — durch eine Leerzeile getrennt,
+und nur wenn es Verbindungen gibt — eine Tabelle der Verbindungen (Spalten
+`PORT`, `STATE`, `MAC`, `PROJECT`; ist keine MAC bekannt, steht in `MAC` die
+Identität `unknown`, `identifying` oder `failed`, ohne Projekt `-`) und als
+letzte Zeile `dbgmon <version>`; mit
 Projekt zeigt es die Felder dieses Projekts (`Project`, `State`, `Port`,
 `Session`, `Last ID`, `Lease`, `Last error`) und eine Zeile `board:` —
-`board: own (24:0a:…)`, `board: belongs to project X`, `board: unknown`
-oder `board: -` (nach `board`/`board_owner`, [[spec_rest#Datenobjekte]]).
+`board: own (24:0a:…)` (die MAC des eigenen Geräts am Port; ohne sie
+`board: own`), `board: belongs to project X`, `board: unknown` oder
+`board: -` (nach `board`/`board_owner`, [[spec_rest#Datenobjekte]]). Dieselbe
+Zeile schließt jede Textausgabe, die die Felder eines Projekts zeigt
+(`init`, `project add`, `project set`, `acquire`, `reset`).
 
 `dbgmon handshake` ist der erste Aufruf eines fremden Projekts
 ([[spec_rest#Versionierung]]); es braucht kein Projekt. Liefert die
@@ -306,18 +314,38 @@ unbekannt) entstehen keine Marker.
 Alle Befehle sind dünne Clients der Endpunkte aus [[spec_rest_geraete]]; MACs
 dürfen in jedem dort erlaubten Format stehen.
 
-- `dbgmon devices [--all]` listet Geräte. Ohne `--all` nur die des Projekts aus
-  der Projektauswahl, mit `--all` alle. Text: MAC, Label, Projekt, Port,
-  Chip, `last_seen`; `--json` gibt die API-Antwort aus.
+- `dbgmon devices [--all]` listet Geräte. Mit `--all` alle; ohne `--all` die
+  des Projekts aus der Projektauswahl, **und liefert die Projektauswahl keins,
+  ebenfalls alle** (kein Fehler). Text: Tabelle mit den Spalten `MAC`,
+  `LABEL`, `PROJECT`, `PORT`, `CHIP`, `LAST SEEN` (fehlende Werte als `-`);
+  ohne Geräte die Zeile `no devices`. `--json` gibt die API-Antwort aus.
 - `dbgmon device set MAC [--label L] [--force]` trägt das Gerät beim Projekt
   aus der Projektauswahl ein bzw. ändert es (`PUT /api/devices/{mac}`).
+  Ohne `--label` bleibt das Label unverändert, `--label ""` setzt ein leeres
+  Label; Löschen ist über die CLI nicht möglich (nur API: `"label": null`).
+  Text: `Device <mac> created` (201) bzw. `Device <mac> updated` (200), danach
+  die Geräte-Tabelle mit der einen Zeile; `--json` gibt das `Device` aus.
 - `dbgmon device rm MAC` gibt das Gerät frei (`DELETE /api/devices/{mac}`).
-- `dbgmon identify [--port COMn]` ermittelt die MAC des Boards am Port; der
-  Port ist standardmäßig der des Projekts. Text: MAC, Chip und Besitzer
-  bzw. `unknown board` oder `no ESP32 ID: <message>`. Exit 0, wenn das
-  Board identifiziert wurde, sonst 1. Das Lese-Timeout beträgt mindestens 30 s.
+  Text: `Device <mac> released` (die MAC normalisiert), `--json` die
+  API-Antwort.
+- `dbgmon identify [--port COMn]` ermittelt die MAC des Boards am Port
+  (`POST /api/connections/identify`). Ohne `--port` ist es der eingetragene
+  Port des Projekts aus der Projektauswahl (`GET /api/projects/{p}`); hat das
+  Projekt keinen, ist es ein Parameterfehler (Exit 4). Text:
+  `Board <mac> (<chip>) on <port>: project <name>` bzw. `… : unknown board`
+  (der Projektname steht nur, wenn die Zuordnung über das Gerät erfolgte,
+  `assigned_by: device`; der Chip entfällt, wenn er unbekannt ist) oder
+  `no ESP32 ID: <message>`; `--json` gibt die API-Antwort aus. Exit 0, wenn
+  das Board identifiziert wurde, sonst 1 — mit und ohne `--json`.
 - `dbgmon assign [--port COMn] [--force]` ordnet die Verbindung des Ports dem
-  Projekt aus der Projektauswahl zu (`POST /api/connections/assign`).
+  Projekt aus der Projektauswahl zu (`POST /api/connections/assign`); der Port
+  ist wie bei `identify` standardmäßig der des Projekts. Text:
+  `Port <port> assigned to project <name> (<assigned_by>[, board <mac>])`;
+  `--json` gibt die `Connection` aus.
+
+`identify`, `assign`, `device set` und `device rm` lesen die Antwort mit einem
+Timeout von 45 s (das Identifizieren dauert bis etwa 20 s, ein Neu-Öffnen mit
+anderer Baudrate kommt hinzu).
 
 ### Board eines anderen Projekts
 
@@ -325,13 +353,14 @@ Antwortet der Daemon mit 409 `device_owned` (bei jedem Befehl, z. B.
 `release`, `flash`, `assign`, `device set`, `send`, `reset`), endet der Befehl
 mit Exit 5. Die Meldung nennt das besitzende Projekt und die MAC; bei
 `release` und `flash` (dort startet COMMAND nicht) sagt sie zusätzlich:
-„Ask the user before using --force-flash“.
+„Ask the user before using --force-flash“, bei `assign` und `device set`
+„Ask the user before using --force.“
 
 **`--force-flash` (`release`, `flash`) und `--force` (`assign`,
 `device set`) gelten nie als Standard.** Sie hängen ein fremdes Board um und
 dürfen nur nach ausdrücklicher Rückfrage beim Nutzer gesetzt werden. Das
-Lese-Timeout von `release` und `flash` beträgt 45 s, das von `identify`
-mindestens 30 s.
+Lese-Timeout von `release` und `flash` beträgt 45 s, ebenso das der Befehle
+aus [[#Geräte und Zuordnung]].
 
 ### Lib-Kern prüfen
 

@@ -154,6 +154,42 @@ Flash-Schutz; Umhängen mit `--force-flash` nur nach Rückfrage beim Nutzer,
 Ein Projekt ohne Port (`no_port`) kann weder `send`, `reset`, `acquire` noch
 `release`; setze zuerst einen Port.
 
+### Geräte und Verbindungen
+
+Der Daemon hält je COM-Port eine **Verbindung** und erkennt das Board daran
+über seine MAC; ein Projekt hat eine Liste solcher Geräte. `dbgmon status`
+ohne Projektauswahl zeigt deshalb nach der Projekt-Tabelle eine zweite
+Tabelle der Verbindungen (`PORT`, `STATE`, `MAC`, `PROJECT`). Ist die MAC noch
+unbekannt, steht in `MAC` die Identität (`unknown`, `identifying`, `failed`),
+und `PROJECT` ist `-`, solange nichts zugeordnet ist.
+
+```sh
+uv run dbgmon devices --all                      # alle Geräte (MAC, Label, Projekt, Port, Chip, zuletzt gesehen)
+uv run dbgmon devices -p wetter                  # nur die Geräte eines Projekts
+uv run dbgmon identify --port COM3               # MAC lesen (esptool); das Board startet neu, dauert bis etwa 20 s
+uv run dbgmon assign -p wetter --port COM3       # Verbindung dem Projekt zuordnen
+uv run dbgmon device set -p wetter 24:0a:c4:12:34:56 --label Wetter
+uv run dbgmon device rm 24:0a:c4:12:34:56        # Gerät freigeben
+```
+
+- **Projekt `Unknown`:** Ein festes System-Projekt nimmt alle Zeilen auf, die
+  sich keinem Projekt zuordnen lassen (keine Identität, unbekannte MAC). Es
+  lässt sich weder löschen noch umbenennen. Mitlesen:
+  `dbgmon tail -p Unknown`.
+- **Zeilen aus `Unknown` herausholen:** Sobald die Verbindung einem Projekt
+  zugeordnet wird, wandern ihre Zeilen (seit dem Verbindungsbeginn) dorthin —
+  `dbgmon assign -p <projekt>` ordnet von Hand zu, `dbgmon identify` liest die
+  MAC und ordnet zu, wenn sie einem Projekt gehört, `dbgmon device set` trägt
+  eine unbekannte MAC beim Projekt ein, und ein Flash über `dbgmon flash`
+  ordnet das Board dem flashenden Projekt zu. Ein Board, das einem anderen
+  Projekt gehört, wechselt nur mit `--force` bzw. `--force-flash` — **nur
+  nach Rückfrage beim Nutzer** (Exit 5 ohne das Flag).
+- `identify`, `assign` und `device set` brauchen ein Projekt (`-p`, Projekt-Datei);
+  `identify --port` und `device rm` kommen ohne aus, `devices` ohne Projekt
+  listet alle Geräte.
+- Die Web-UI bekommt ein Popup „Running ESP32 detected“ für dieselben Aktionen
+  ([[plan_geraete]]); bis dahin sind es diese Befehle.
+
 ### Projekt-ID und mehrere Rechner
 
 Jedes Projekt hat eine `id` (UUID); der Daemon erzeugt sie beim Anlegen. Soll
@@ -307,7 +343,8 @@ Board-Zeit; das Zeilenformat steht in [[spec_protokoll]].
 - **Zeilen erscheinen nicht im erwarteten Projekt:** Das Board ist noch keinem
   Projekt zugeordnet — die Zeilen stehen im System-Projekt `Unknown`
   (`dbgmon tail -p Unknown`) und wandern ins Projekt, sobald das Board
-  zugeordnet wird ([[spec_rest_geraete#Nachträgliche Zuordnung]]).
+  zugeordnet wird ([[spec_rest_geraete#Nachträgliche Zuordnung]]). Zuordnen
+  von Hand: `dbgmon identify` bzw. `dbgmon assign` ([[#Geräte und Verbindungen]]).
 - **Zustand `no_port`:** Das Projekt hat keinen Port (neu ohne Port angelegt
   oder `--no-port`); `send`, `reset`,
   `acquire` und `release` lehnen es ab. `dbgmon project set <name> --port

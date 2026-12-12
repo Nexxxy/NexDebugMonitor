@@ -51,6 +51,19 @@ dbgmon handshake --known 0.3.0
   (`dbgmon lib check`), passe Baustein und Code an und halte die neue Version
   fest. `breaking: true` — erst danach
   weiterarbeiten. Ohne `version` sind beide Felder `null`.
+- **Gib dein Projekt mit** (`project=<id aus .dbgmon.json>`; CLI:
+  `dbgmon handshake` aus dem Repo, die Projektauswahl gilt): Dann steht in
+  `project` der Stand des Projekts samt Board — werte `project.board` aus,
+  bevor du flashst oder sendest:
+  - `own` — dein Board steckt am Port (`project.devices` nennt die
+    MAC): einfach weiterarbeiten.
+  - `other` — am Port steckt das Board eines anderen Projekts
+    (`project.board_owner`): **nicht flashen**, dem Nutzer melden.
+  - `unknown` — das Board ist noch keinem Projekt zugeordnet: dem Nutzer
+    melden und mit `dbgmon identify` und `dbgmon assign` bzw.
+    `dbgmon device set` zuordnen ([[#5. Board und Geräte]]).
+  - `null` — das Projekt hat keinen Port. Ein unbekanntes Projekt ist ein 404
+    `not_found` (dann `dbgmon init`, [[howto_esp32]]).
 - Jede HTTP-Antwort des Daemons trägt `X-Dbgmon-Version`; wer mitten in der
   Sitzung prüfen will, ob der Daemon aktualisiert wurde, vergleicht den Header
   mit der festgehaltenen Version.
@@ -101,6 +114,29 @@ zurück). Bindet dein Skript den Monitor selbst ein, folgt es dem
 Kennt der Daemon dein Projekt nicht (404), gib den Port ohne `project` frei (nur
 mit Port, ohne Schutz) und weise auf `dbgmon init` hin; die Einzelheiten stehen
 in [[howto_esp32]].
+
+## 5. Board und Geräte
+
+Der Daemon erkennt Boards an ihrer MAC und ordnet die Zeilen dem Projekt zu,
+dem das Board gehört; was keinem gehört, landet im System-Projekt `Unknown`
+([[spec_rest_geraete]]). Die Befehle ([[spec_cli#Geräte und Zuordnung]]):
+
+| Befehl | Zweck |
+|---|---|
+| `dbgmon devices [--all]` | Geräte des Projekts (ohne Projektauswahl und mit `--all`: alle) |
+| `dbgmon identify [--port COMx]` | MAC des Boards am Port lesen (`esptool`, das Board startet neu; Exit 1: nichts identifiziert) |
+| `dbgmon assign [--port COMx]` | Verbindung des Ports dem Projekt zuordnen; die Zeilen aus `Unknown` wandern mit |
+| `dbgmon device set MAC [--label L]` | Gerät beim Projekt eintragen bzw. Label ändern |
+| `dbgmon device rm MAC` | Gerät freigeben |
+
+REST: `GET /api/devices`, `PUT`/`DELETE /api/devices/{mac}` und
+`POST /api/connections/identify|assign|dismiss` ([[spec_rest_geraete]]).
+
+Gehört das Board einem anderen Projekt, antworten `assign`, `device set`
+und das Flashen mit 409 `device_owned` (CLI: Exit 5). **`--force` bzw.
+`--force-flash` (API: `force`/`force_flash`) setzt du nur nach ausdrücklicher
+Rückfrage beim Nutzer, nie als Standardweg und nie, um eine Meldung
+loszuwerden** — es hängt das Board deinem Projekt um.
 
 ## Wo steht was
 

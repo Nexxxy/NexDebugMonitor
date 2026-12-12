@@ -46,9 +46,11 @@ from .client import (
     ClientError,
     Unreachable,
     daemon_url,
+    device_path,
     is_off,
     project_path,
 )
+from .identify import normalize_mac
 from .parser import ALL_LEVELS as LEVELS
 from .projectfile import (
     PROJECT_FILE,
@@ -97,6 +99,15 @@ FORCE_FLASH_HELP = (
 )
 WAIT_HTTP_MARGIN_S = 15.0
 FLASH_GRACE_S = 5.0
+
+# Geräte und Verbindungen (spec_rest_geraete): identify dauert bis etwa 20 s (esptool),
+# assign und device set öffnen den Port ggf. mit anderer Baudrate neu — Lese-Timeout ≥ 30 s.
+CONNECTION_READ_TIMEOUT_S = 45.0
+EXIT_NOT_IDENTIFIED = 1
+FORCE_HINT = "Ask the user before using --force."
+FORCE_HELP = (
+    "move the board even if it belongs to another project — only after asking the user, never by default"
+)
 
 # Beenden über POST /api/shutdown: uvicorn bricht noch laufende Anfragen nach
 # SHUTDOWN_GRACE_S ab; hängt der Prozess danach trotzdem, beendet ihn die Notbremse.
@@ -227,7 +238,39 @@ def format_status(st: dict[str, Any]) -> list[str]:
     if st.get("last_error"):
         rows.append(("Last error", str(st["last_error"])))
     width = max(len(k) for k, _ in rows) + 1
-    return [f"{k + ':':<{width}} {v}" for k, v in rows]
+    lines = [f"{k + ':':<{width}} {v}" for k, v in rows]
+    if "board" in st:
+        lines.append(format_board(st))
+    return lines
+
+
+def format_board(st: dict[str, Any]) -> str:
+    """Die Zeile ``board:`` eines ``Project``-Objekts (``board``/``board_owner``, spec_cli ``status``)."""
+    board = st.get("board")
+    if board == "own":
+        mac = _board_mac(st)
+        return f"board: own ({mac})" if mac else "board: own"
+    if board == "other":
+        owner = st.get("board_owner") or {}
+        return f"board: belongs to project {owner.get('name') or owner.get('id') or '?'}"
+    if board == "unknown":
+        return "board: unknown"
+    return "board: -"
+
+
+def _board_mac(st: dict[str, Any]) -> str | None:
+    """MAC des eigenen Geräts, das gerade am eingetragenen Port identifiziert steckt."""
+    port = str(st.get("port") or "").casefold()
+    for dev in st.get("devices") or []:
+        if port and str(dev.get("port") or "").casefold() == port:
+            return dev.get("mac")
+    return None
+
+
+def _table(rows: list[list[str]]) -> list[str]:
+    """Kopfzeile + Zeilen als Tabelle mit zwei Leerzeichen zwischen den Spalten."""
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    return ["  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip() for r in rows]
 
 
 def _project_note(p: dict[str, Any]) -> str:
@@ -253,8 +296,44 @@ def format_projects(projects: list[dict[str, Any]], with_id: bool = False) -> li
                 _project_note(p),
             ]
         )
-    widths = [max(len(r[i]) for r in rows) for i in range(len(header))]
-    return ["  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip() for r in rows]
+    return _table(rows)
+
+
+def _ref_name(ref: Any) -> str:
+    """Name aus ``{ "id", "name" }``, sonst ``-``."""
+    return str(ref.get("name") or ref.get("id")) if isinstance(ref, dict) else "-"
+
+
+def format_connections(conns: list[dict[str, Any]]) -> list[str]:
+    """Verbindungen als Tabelle: Port, Zustand, MAC (sonst die Identität), Projekt."""
+    rows = [["PORT", "STATE", "MAC", "PROJECT"]]
+    for c in conns:
+        rows.append(
+            [
+                str(c.get("port")),
+                str(c.get("state")),
+                str(c.get("mac") or c.get("identity") or "-"),
+                _ref_name(c.get("project")),
+            ]
+        )
+    return _table(rows)
+
+
+def format_devices(devices: list[dict[str, Any]]) -> list[str]:
+    """Geräte als Tabelle: MAC, Label, Projekt, Port, Chip, ``last_seen``."""
+    rows = [["MAC", "LABEL", "PROJECT", "PORT", "CHIP", "LAST SEEN"]]
+    for d in devices:
+        rows.append(
+            [
+                str(d.get("mac")),
+                str(d.get("label") or "-"),
+                _ref_name(d.get("project")),
+                str(d.get("port") or "-"),
+                str(d.get("chip") or "-"),
+                _datetime(d.get("last_seen")) if d.get("last_seen") else "-",
+            ]
+        )
+    return _table(rows)
 
 
 def format_session(s: dict[str, Any]) -> str:
@@ -600,6 +679,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         out.json(st)
         return EXIT_OK
     _print_projects(out, st.get("projects") or [], with_id=False)
+    conns = st.get("connections") or []
+    if conns:
+        out.text()
+        for row in format_connections(conns):
+            out.text(row)
     out.text(f"dbgmon {st.get('version')}")
     return EXIT_OK
 
@@ -627,7 +711,9 @@ def _add_handshake(sub: SubParsers) -> None:
 
 def cmd_handshake(args: argparse.Namespace) -> int:
     out = _output(args)
-    resp = Client().get("/api/handshake", {"version": args.known})
+    # daemonweit; liefert die Projektauswahl ein Projekt, kommt sein Board-Stand mit
+    project = _given_project(args)
+    resp = Client().get("/api/handshake", {"version": args.known, "project": project})
     if out.as_json:
         out.json(resp)
         return EXIT_OK
@@ -644,6 +730,8 @@ def cmd_handshake(args: argparse.Namespace) -> int:
     entry = (resp.get("docs") or {}).get("entry")
     if entry is not None:
         out.text(f"Docs: {entry}")
+    if isinstance(resp.get("project"), dict):
+        out.text(format_board(resp["project"]))
     return EXIT_OK
 
 
@@ -1247,6 +1335,173 @@ def cmd_reset(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# ---------------------------------------------------------------------- devices, device, identify, assign
+
+
+def _add_devices(sub: SubParsers) -> None:
+    p = _add(
+        sub,
+        "devices",
+        "list devices (boards by MAC) of the project, or all",
+        cmd_devices,
+        project_flag=True,
+    )
+    p.add_argument("--all", action="store_true", help="devices of all projects")
+
+
+def cmd_devices(args: argparse.Namespace) -> int:
+    out = _output(args)
+    # ohne --all die Geräte des Projekts aus der Projektauswahl; ohne Projekt alle
+    project = None if args.all else _given_project(args)
+    resp = Client().get("/api/devices", {"project": project})
+    if out.as_json:
+        out.json(resp)
+        return EXIT_OK
+    devices = resp.get("devices") or []
+    if not devices:
+        out.text("no devices")
+        return EXIT_OK
+    for row in format_devices(devices):
+        out.text(row)
+    return EXIT_OK
+
+
+def _add_device(sub: SubParsers) -> None:
+    p = sub.add_parser(
+        "device", help="register, change or release a device", description="devices (boards by MAC)"
+    )
+    dsub = p.add_subparsers(dest="device_command", metavar="ACTION", required=True)
+    put = _add(
+        dsub,
+        "set",
+        "register the device with the project, or change its label",
+        cmd_device_set,
+        project_flag=True,
+    )
+    put.add_argument("mac", metavar="MAC", help="MAC address, e.g. 24:0a:c4:12:34:56")
+    put.add_argument("--label", metavar="L", help="free text, 0–40 characters (omitted: unchanged)")
+    put.add_argument("--force", action="store_true", help=FORCE_HELP)
+    rm = _add(dsub, "rm", "release the device (it no longer belongs to any project)", cmd_device_rm,
+              project_flag=True)
+    rm.add_argument("mac", metavar="MAC", help="MAC address, e.g. 24:0a:c4:12:34:56")
+
+
+def _owned_exit(exc: ApiError, what: str) -> int:
+    """409 ``device_owned`` bei ``assign``/``device set``: Meldung mit Hinweis, Exit 5."""
+    if exc.code != "device_owned":
+        raise exc
+    _err(f"error: {_device_owned_text(exc)} — {what}. {FORCE_HINT}")
+    return EXIT_DEVICE_OWNED
+
+
+def cmd_device_set(args: argparse.Namespace) -> int:
+    out = _output(args)
+    body: dict[str, Any] = {"project": _require_project(args)}
+    if args.label is not None:
+        body["label"] = args.label
+    if args.force:
+        body["force"] = True
+    try:
+        status, device = Client().put(device_path(args.mac), body, timeout=CONNECTION_READ_TIMEOUT_S)
+    except ApiError as exc:
+        return _owned_exit(exc, "device not changed")
+    if out.as_json:
+        out.json(device)
+        return EXIT_OK
+    out.text(f"Device {device.get('mac')} {'created' if status == 201 else 'updated'}")
+    for row in format_devices([device]):
+        out.text(row)
+    return EXIT_OK
+
+
+def cmd_device_rm(args: argparse.Namespace) -> int:
+    out = _output(args)
+    # daemonweit: braucht kein Projekt
+    resp = Client().delete(device_path(args.mac), timeout=CONNECTION_READ_TIMEOUT_S)
+    if out.as_json:
+        out.json(resp)
+    else:
+        out.text(f"Device {normalize_mac(args.mac)} released")  # der Daemon hat die MAC geprüft
+    return EXIT_OK
+
+
+def _connection_port(client: Client, args: argparse.Namespace, project: str | None) -> str:
+    """Port für ``identify``/``assign``: ``--port``, sonst der eingetragene Port des Projekts."""
+    if args.port:
+        return str(args.port)
+    assert project is not None
+    port = client.get(project_path(project)).get("port")
+    if not port:
+        raise UsageError(f"project {project} has no port — specify --port COMn")
+    return str(port)
+
+
+def _add_identify(sub: SubParsers) -> None:
+    p = _add(
+        sub,
+        "identify",
+        "read the MAC of the board on the port (esptool; the board restarts)",
+        cmd_identify,
+        project_flag=True,
+    )
+    p.add_argument("--port", metavar="COMn", help="port (default: the project's port)")
+
+
+def cmd_identify(args: argparse.Namespace) -> int:
+    out = _output(args)
+    # mit --port kein Projekt nötig; ohne --port der eingetragene Port des Projekts
+    project = None if args.port else _require_project(args, PORT_ALTERNATIVE)
+    client = Client()
+    port = _connection_port(client, args, project)
+    resp = client.post("/api/connections/identify", {"port": port}, timeout=CONNECTION_READ_TIMEOUT_S)
+    identified = resp.get("identified") is True
+    if out.as_json:
+        out.json(resp)
+    elif identified:
+        conn = resp.get("connection") or {}
+        chip = f" ({conn['chip']})" if conn.get("chip") else ""
+        owner = conn.get("project") if conn.get("assigned_by") == "device" else None
+        who = f"project {_ref_name(owner)}" if owner else "unknown board"
+        out.text(f"Board {conn.get('mac')}{chip} on {conn.get('port')}: {who}")
+    else:
+        out.text(f"no ESP32 ID: {resp.get('message')}")
+    return EXIT_OK if identified else EXIT_NOT_IDENTIFIED
+
+
+def _add_assign(sub: SubParsers) -> None:
+    p = _add(
+        sub,
+        "assign",
+        "assign the connection of the port to the project (its lines go there)",
+        cmd_assign,
+        project_flag=True,
+    )
+    p.add_argument("--port", metavar="COMn", help="port (default: the project's port)")
+    p.add_argument("--force", action="store_true", help=FORCE_HELP)
+
+
+def cmd_assign(args: argparse.Namespace) -> int:
+    out = _output(args)
+    project = _require_project(args)
+    client = Client()
+    body: dict[str, Any] = {"port": _connection_port(client, args, project), "project": project}
+    if args.force:
+        body["force"] = True
+    try:
+        conn = client.post("/api/connections/assign", body, timeout=CONNECTION_READ_TIMEOUT_S)
+    except ApiError as exc:
+        return _owned_exit(exc, "not assigned")
+    if out.as_json:
+        out.json(conn)
+        return EXIT_OK
+    board = f", board {conn['mac']}" if conn.get("mac") else ""
+    out.text(
+        f"Port {conn.get('port')} assigned to project {_ref_name(conn.get('project'))}"
+        f" ({conn.get('assigned_by')}{board})"
+    )
+    return EXIT_OK
+
+
 # ---------------------------------------------------------------------- shutdown
 
 
@@ -1493,6 +1748,10 @@ def build_parser() -> argparse.ArgumentParser:
         _add_projects,
         _add_project,
         _add_init,
+        _add_devices,
+        _add_device,
+        _add_identify,
+        _add_assign,
         _add_clear,
         _add_lines,
         _add_tail,

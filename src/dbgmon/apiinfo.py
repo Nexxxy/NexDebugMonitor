@@ -87,8 +87,17 @@ def docs_paths(root: Path = REPO_ROOT) -> dict[str, Any]:
     return docs
 
 
-def handshake(client_version: str | None, docs: dict[str, Any], version: str) -> dict[str, Any]:
-    """Antwort von ``GET /api/handshake`` (``client_version`` bereits geprüft)."""
+def handshake(
+    client_version: str | None,
+    docs: dict[str, Any],
+    version: str,
+    project: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Antwort von ``GET /api/handshake`` (``client_version`` bereits geprüft).
+
+    ``project`` ist das ``Project``-Objekt (mit ``board``, ``board_owner``, ``devices``), wenn
+    der Client ein Projekt angegeben hat, sonst ``None``.
+    """
     spec_changed, breaking = compare(version, client_version)
     return {
         "service": SERVICE,
@@ -96,5 +105,6 @@ def handshake(client_version: str | None, docs: dict[str, Any], version: str) ->
         "client_version": client_version,
         "spec_changed": spec_changed,
         "breaking": breaking,
+        "project": project,
         "docs": docs,
     }

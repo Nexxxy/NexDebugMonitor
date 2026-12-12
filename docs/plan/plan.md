@@ -32,7 +32,7 @@ Format-Regeln für Plan-Files:
 | Vorhaben | Stand |
 |---|---|
 | [[plan_mvp]] — serieller Monitor mit REST-API, CLI `dbgmon` und Web-UI | M1–M7 erledigt (Entwurf umgesetzt), M8 (HowTos) in Arbeit, M9/M10 offen |
-| [[plan_geraete]] — Boards per MAC erkennen (`esptool`), Geräte je Projekt, Flash-Schutz, Port-Übernahme entfällt | G0–G6 erledigt, Rest geplant |
+| [[plan_geraete]] — Boards per MAC erkennen (`esptool`), Geräte je Projekt, Flash-Schutz, Port-Übernahme entfällt | G0–G7 erledigt, Rest geplant |
 
 ## Backlog / zurückgestellt
 

@@ -62,7 +62,10 @@ Die Felder `identity` (`unknown`, `identifying`, `known`, `failed`), `mac` und
 - **`set_identity(mac, chip)`:** setzt `known`. Gehört die MAC einem Projekt, folgt
   die Zuordnung dorthin (`device`, `last_seen` aktualisiert). Eine unbekannte MAC
   ordnet nichts zu; eine Auswahl (`select`, `flash`) bleibt bestehen, eine
-  Zuordnung `device` zu einem anderen Board endet.
+  Zuordnung `device` zu einem anderen Board endet. Das Gerät liest sie unter
+  `_lock` aus dem Store (wie `device_changed`): Ein gleichzeitiges `PUT` oder
+  `DELETE` auf das Gerät kann so nicht von einem veralteten Stand überholt
+  werden.
 - **Port verschwindet** (`link_port_vanished`): Identität `unknown`, MAC, Chip und
   Zuordnung weg, `dismissed` und „Gerätezeilen gesehen“ zurückgesetzt. Das
   zugeordnete Projekt bekommt eine `system`-Zeile („… unplugged — no longer
@@ -107,12 +110,12 @@ Projekt zu (`by`: `select`, `flash`; `device` entsteht aus der MAC):
 
 `dismiss` setzt `needs_assignment` auf `false`, `device_changed(mac)` lässt
 die Zuordnung dem Store folgen, wenn ein Gerät angelegt, umgehängt oder gelöscht
-wurde. `project_removed` und `project_rekeyed` (der Manager hält dafür die
+wurde; es liest das Gerät und die Zuordnung vor der Änderung unter `_lock`. `project_removed` und `project_rekeyed` (der Manager hält dafür die
 Sperre) beenden bzw. übertragen Zuordnung und Sitzung; `after_clear` vergisst
 die Sitzung im geleerten Projekt und beginnt, wenn das Projekt Routing-Ziel
 und der Port offen ist, sofort eine Sitzung `clear`. Der `ProjectManager` bietet
-`identify`, `assign` und `dismiss` je Port an; der Server ruft sie noch nicht
-auf ([[plan_geraete]]).
+`identify`, `assign` und `dismiss` je Port an; der Server ruft sie über
+`/api/connections/*` auf ([[arch_api_projekte#Geräte und Verbindungen]]).
 
 ### Freigabe zum Flashen
 

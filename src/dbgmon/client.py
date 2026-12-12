@@ -149,6 +149,10 @@ class Client:
     def patch(self, path: str, body: dict[str, Any], timeout: float = READ_TIMEOUT_S) -> Any:
         return self.request("PATCH", path, body=body, timeout=timeout)
 
+    def put(self, path: str, body: dict[str, Any], timeout: float = READ_TIMEOUT_S) -> tuple[int, Any]:
+        """``PUT``; liefert ``(HTTP-Status, Body)`` — 201 angelegt, 200 geändert."""
+        return self.request_status("PUT", path, body=body, timeout=timeout)
+
     def delete(self, path: str, timeout: float = READ_TIMEOUT_S) -> Any:
         return self.request("DELETE", path, timeout=timeout)
 
@@ -165,6 +169,11 @@ class Client:
 def project_path(ref: str, suffix: str = "") -> str:
     """``/api/projects/{p}`` mit URL-kodierter Projektangabe (Name oder ``id``)."""
     return f"/api/projects/{urllib.parse.quote(ref, safe='')}{suffix}"
+
+
+def device_path(mac: str) -> str:
+    """``/api/devices/{mac}`` mit URL-kodierter MAC (jedes Eingabeformat; prüft der Daemon)."""
+    return f"/api/devices/{urllib.parse.quote(mac, safe='')}"
 
 
 def _query_string(query: dict[str, Any]) -> str:
