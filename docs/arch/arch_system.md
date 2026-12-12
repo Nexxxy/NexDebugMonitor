@@ -23,9 +23,13 @@ src/dbgmon/
   projectfile.py  Projekt-id (UUID-Prüfung) und Projekt-Datei .dbgmon.json (nur Standardbibliothek)
   server.py    FastAPI-App: REST, WebSocket, Web-UI
   client.py    HTTP-Client der CLI (nur Standardbibliothek)
+  apiinfo.py   Versionsvergleich, Doku- und Lib-Pfade, Handshake-Body (nur Standardbibliothek)
+  libcore.py   Lib-Kern gegen CORE.sha256 prüfen, Manifest pflegen (nur Standardbibliothek)
   cli.py       Kommandozeile dbgmon
   web/         index.html, app.js, style.css (kein Build-Schritt)
 tests/         pytest, ohne Hardware
+  lib_host/    Host-Programm und Ersatz-Header für den Loopback-Test der Lib
+lib/NexLogMonitor/  Referenz-Kopie der Firmware-Lib (Kern-Prüfsummen in CORE.sha256)
 run.sh         Daemon vom Terminal gelöst starten (Git Bash)
 kill.sh        Daemon beenden (Git Bash)
 run.bat        Wrapper für run.ps1 (cmd, PowerShell, Doppelklick)
@@ -46,7 +50,9 @@ kill.ps1       Daemon beenden (Windows PowerShell 5.1)
 | `projectfile.py` | `canonical_uuid` (kanonische UUID prüfen, kleinschreiben), Suchen, Lesen und Schreiben der Projekt-Datei `.dbgmon.json`; kennt weder Daemon noch Netz | [[arch_api#CLI]] |
 | `server.py` | FastAPI-App: REST, `wait`, WebSocket-Strom, statische Web-UI | [[arch_api#Server]] |
 | `client.py` | HTTP-Client der CLI | [[arch_api#Client]] |
-| `cli.py` | Kommandozeile `dbgmon`, ein Handler je Befehl | [[arch_api#CLI]] |
+| `apiinfo.py` | Versionsvergleich (`spec_changed`, `breaking`), Doku-Pfade `docs.*` einschließlich `lib` (Verzeichnis `lib/NexLogMonitor`, unabhängig von `docs/`) und `lib_spec`, Handshake-Body | [[arch_api#Versionierung]] |
+| `libcore.py` | Kern der Firmware-Lib: parst `CORE.sha256` (sha256sum-Format), `check` vergleicht eine Lib-Kopie mit der Referenz (nur lesend, `CheckResult`), `--update` schreibt das Manifest neu; kennt weder Daemon noch Netz | [[spec_lib]] |
+| `cli.py` | Kommandozeile `dbgmon`, ein Handler je Befehl; `serve` und `lib check` rufen keine REST-API | [[arch_api#CLI]] |
 | `web/` | Web-UI im Browser | [[arch_ui]] |
 
 ### Abhängigkeitsrichtung
@@ -60,6 +66,8 @@ kill.ps1       Daemon beenden (Windows PowerShell 5.1)
   Level-Regeln des Parsers sowie `store`).
 - `projectfile` ist unabhängig vom Rest (nur Standardbibliothek); `projects`
   nutzt es für die `id`-Prüfung, `cli` für die Projekt-Datei.
+- `apiinfo` ist unabhängig vom Rest; `libcore` nutzt davon nur die Pfade der
+  Referenz-Lib, `cli` beides (für `lib check` und den Handshake).
 - `client` ist unabhängig vom Rest (nur Standardbibliothek). `cli` nutzt
   `client` und `projectfile`; die Daemon-Module (`projects`, `server`,
   uvicorn) lädt es erst beim Befehl `serve` — und für die Namensprüfung beim
@@ -208,6 +216,25 @@ ist injizierbar (`FakeSerial` in `tests/conftest.py`), daneben dient
 pyserials `loop://` als virtueller Port; Uhren (Parser, Link) sind
 injizierbar, damit Zeitverhalten ohne `sleep` prüfbar ist. Aufruf: siehe
 `CLAUDE.md`.
+
+**Lib-Tests:** `tests/test_libcore.py` prüft `libcore` (das Manifest der
+Referenz stimmt, Format, kein CRLF in den Referenz-Dateien, `--update`,
+`check`, CLI); `tests/test_handshake.py` den Handshake einschließlich `docs.lib`.
+Der **Loopback-Test** (`tests/test_lib_loopback.py`, Host-Programm und
+Ersatz-Header in `tests/lib_host/`) baut die unveränderten Dateien
+`Log.cpp`, `LogOutInterface.cpp` und `LogOut_ESP32.cpp` aus
+`lib/NexLogMonitor/` mit g++ (`-D__ESP32__ -D__LOG_LEVEL_DEBUG`) gegen die
+Stubs für Arduino-, ESP-IDF- und SoftwareSerial-Header — einmal pro Testlauf
+in ein temporäres Verzeichnis. Das Host-Programm (`main.cpp`) schreibt eine
+feste Zeilenfolge; geprüft wird in drei Stufen: Roh-Bytes, `LineParser`
+(am Stück und Byte für Byte) und die ganze Kette über `loop://` in einen
+echten `ProjectManager` mit Abfrage über die REST-API. Die erwarteten Zeilen
+stehen in `EXPECTED` und werden zusammen mit `main.cpp` geändert.
+Compiler-Suche: `DBGMON_CXX` (Pfad oder Programmname; gesetzt, aber ungültig
+lässt den Test fehlschlagen), dann `g++` im `PATH`, dann msys2 ucrt64
+(`C:\msys64\ucrt64\bin`, `G:\programmierung\msys2\ucrt64\bin`); das
+Compiler-Verzeichnis steht im Subprozess vorn im `PATH`. Ohne Compiler wird
+der Test übersprungen.
 
 ## Grenzen
 

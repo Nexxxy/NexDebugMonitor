@@ -8,7 +8,8 @@ status: aktuell
 
 Ist-Stand: wie `server.py` die API bereitstellt und wie `client.py` und
 `cli.py` sie nutzen. Die verbindlichen Verträge stehen in [[spec_rest]] und
-[[spec_cli]]; Überblick über die Module in [[arch_system]].
+[[spec_cli]]; Überblick über die Module in [[arch_system]]. Die Nutzersicht für fremde
+Projekte steht in [[howto_api]].
 
 ## Server
 
@@ -37,6 +38,37 @@ beendet ([[#Beenden]]).
   (Konstante `_NO_CACHE`, `/ui` über `_NoCacheStaticFiles`): Der Browser
   revalidiert per ETag und nutzt nach einem Daemon-Update kein veraltetes
   `app.js` oder `index.html`.
+
+### Versionierung
+
+Die Vertragsversion ist die App-Version `__version__` aus
+`src/dbgmon/__init__.py`; Regeln und Vertrag in
+[[spec_rest#Versionierung]].
+
+- **Gemeinsame Logik:** `src/dbgmon/apiinfo.py` dient Server und CLI: Parsen
+  und Vergleichen der Version (`spec_changed`, `breaking` nach der Regel der
+  Spec), Doku-Pfade und der Handshake-Body. `REPO_ROOT` ist
+  `Path(__file__).resolve().parents[2]`, im Editable-Install der
+  Checkout-Root. `docs_paths()` liefert auch `lib` (nur am Verzeichnis
+  `lib/NexLogMonitor`, auch ohne `docs/`) und `lib_spec`; der Lib-Kern-Abgleich
+  selbst liegt in `libcore.py` ([[arch_system]]).
+- **Handshake:** `GET /api/handshake` vergleicht den optionalen Parameter
+  `version` mit `__version__`. Die Doku-Pfade (`docs.*`) werden aus
+  `REPO_ROOT` gebildet; `create_app` ermittelt sie einmal beim App-Bau. Fehlt
+  `docs/` bzw. eine Datei, steht dort `null`.
+- **Header:** Die Middleware `_VersionHeaders` in `server.py` ist reines ASGI:
+  Sie ergänzt nur die Header von `http.response.start`, WebSocket und Lifespan
+  laufen durch. Sie setzt `X-Dbgmon-Version` an jede HTTP-Antwort (auch
+  Fehler, `/openapi.json`, statische Dateien). Eingehängt ist sie über die
+  FastAPI-Unterklasse `_App` mit überschriebenem `build_middleware_stack` —
+  außerhalb der `ServerErrorMiddleware`, nur so tragen auch 500-Antworten den
+  Header (per `add_middleware` läge sie innen).
+- **OpenAPI:** Die `info.description` der App verweist auf [[howto_api]], den
+  Handshake (`?version=<known>`) und darauf, dass [[spec_rest]] verbindlich
+  ist.
+- **CLI:** `dbgmon handshake` ruft den Endpunkt; `status` ohne Projekt und
+  `--version` zeigen die Version, `--help` trägt einen Epilog mit dem
+  Verweis auf [[howto_api]].
 
 ### Projektverwaltung
 

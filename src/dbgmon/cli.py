@@ -1,6 +1,7 @@
 """Kommandozeile ``dbgmon`` (Vertrag: docs/spec/spec_cli.md).
 
-Jeder Befehl außer ``serve`` ist ein dünner Client der REST-API (``client.py``).
+Jeder Befehl außer ``serve`` und ``lib check`` (rein lokal, ``libcore.py``) ist ein dünner
+Client der REST-API (``client.py``).
 Ein Befehl besteht aus einer ``_add_<name>``-Funktion für die Argumente und einem
 Handler ``cmd_<name>``, der den Exit-Code liefert. Fehler des Clients werden in
 ``main`` auf die Exit-Codes abgebildet (3 = Daemon nicht erreichbar, 4 = sonstiger
@@ -33,7 +34,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
-from . import __version__
+from . import __version__, libcore
+from .apiinfo import DOC_FILES, REPO_ROOT, parse_version
 from .client import (
     CONNECT_TIMEOUT_S,
     PROJECT_ENV,
@@ -588,6 +590,49 @@ def cmd_status(args: argparse.Namespace) -> int:
         return EXIT_OK
     _print_projects(out, st.get("projects") or [], with_id=False)
     out.text(f"dbgmon {st.get('version')}")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------- handshake
+
+
+def _version_arg(value: str) -> str:
+    try:
+        parse_version(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    return value
+
+
+def _add_handshake(sub: SubParsers) -> None:
+    p = _add(sub, "handshake", "daemon version; has it changed since X.Y.Z?", cmd_handshake)
+    p.add_argument(
+        "--known",
+        type=_version_arg,
+        metavar="X.Y.Z",
+        help="version known to the caller (MAJOR.MINOR.PATCH); reports whether it changed",
+    )
+
+
+def cmd_handshake(args: argparse.Namespace) -> int:
+    out = _output(args)
+    resp = Client().get("/api/handshake", {"version": args.known})
+    if out.as_json:
+        out.json(resp)
+        return EXIT_OK
+    server = resp.get("version")
+    out.text(f"{resp.get('service') or 'debugMonitor'} {server}")
+    known = resp.get("client_version")
+    if known is not None:
+        if not resp.get("spec_changed"):
+            out.text(f"Version unchanged ({server})")
+        else:
+            kind = "BREAKING" if resp.get("breaking") else "compatible"
+            out.text(f"Version changed: {known} -> {server} ({kind})")
+            out.text("Review the spec before continuing.")
+    entry = (resp.get("docs") or {}).get("entry")
+    if entry is not None:
+        out.text(f"Docs: {entry}")
     return EXIT_OK
 
 
@@ -1335,11 +1380,63 @@ def _exit_code(rc: int) -> int:
     return 128 - rc if rc < 0 else rc  # POSIX: durch Signal beendet
 
 
+# ---------------------------------------------------------------------- lib
+
+
+EXIT_LIB_DIFFERS = 1
+
+
+def _add_lib(sub: SubParsers) -> None:
+    p = sub.add_parser(
+        "lib", help="firmware lib NexLogMonitor (no daemon needed)", description="firmware lib NexLogMonitor"
+    )
+    lsub = p.add_subparsers(dest="lib_command", metavar="ACTION", required=True)
+    chk = _add(lsub, "check", "compare the lib core under PATH with the reference (read-only)", cmd_lib_check)
+    chk.add_argument(
+        "path", metavar="PATH", help="root directory of the lib copy (contains Log.cpp and Log/)"
+    )
+
+
+def cmd_lib_check(args: argparse.Namespace) -> int:
+    out = _output(args)
+    try:
+        result = libcore.check(Path(args.path))
+    except libcore.LibCheckError as exc:
+        _err(f"error: {exc}")
+        return EXIT_ERROR
+    if out.as_json:
+        out.json(result.to_json())
+    else:
+        for file, status in result.files:
+            out.text(f"{status.upper():<8} {file}")
+        total = len(result.files)
+        if result.identical:
+            out.text(f"Core identical with the reference ({total} files).")
+        else:
+            n_diff = sum(s == libcore.DIFFERS for _, s in result.files)
+            n_miss = sum(s == libcore.MISSING for _, s in result.files)
+            out.text(f"Core differs from the reference: {n_diff} differ, {n_miss} missing ({total} files).")
+            out.text(f"Copy the core files byte-exact from the reference: {result.reference}")
+    return EXIT_OK if result.identical else EXIT_LIB_DIFFERS
+
+
 # ---------------------------------------------------------------------- main
 
 
+def _docs_epilog() -> str:
+    """Hinweis auf die Doku für fremde Projekte (absoluter Pfad, wenn der Checkout sie hat)."""
+    entry = REPO_ROOT.joinpath(*DOC_FILES["entry"])
+    if entry.is_file():
+        where = str(entry)
+    else:
+        where = "/".join(DOC_FILES["entry"]) + " in the debugMonitor repository"
+    return f"Documentation for other projects using debugMonitor: {where}"
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = CliParser(prog="dbgmon", description="debugMonitor — serial monitor for ESP32/Arduino")
+    parser = CliParser(
+        prog="dbgmon", description="debugMonitor — serial monitor for ESP32/Arduino", epilog=_docs_epilog()
+    )
     parser.add_argument("--version", action="version", version=f"dbgmon {__version__}")
     parser.add_argument("--json", action="store_true", help=JSON_HELP)
     parser.add_argument("-p", "--project", metavar="NAME|UUID", help=PROJECT_HELP)
@@ -1347,6 +1444,7 @@ def build_parser() -> argparse.ArgumentParser:
     for add in (
         _add_serve,
         _add_status,
+        _add_handshake,
         _add_ports,
         _add_projects,
         _add_project,
@@ -1364,6 +1462,7 @@ def build_parser() -> argparse.ArgumentParser:
         _add_reset,
         _add_shutdown,
         _add_flash,
+        _add_lib,
     ):
         add(sub)
     return parser

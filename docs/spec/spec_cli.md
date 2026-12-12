@@ -9,7 +9,8 @@ status: aktuell
 Was verbindlich gilt: die Kommandozeile für Skripte und KI-Modelle. Sie ist
 ein dünner Client der REST-API — jeder Befehl entspricht einem Endpunkt aus
 [[spec_rest]], Parameter und Verhalten sind dort festgelegt. Präsens,
-**datumsfrei**. Die Begründung steht in [[decisions]].
+**datumsfrei**. Die Begründung steht in [[decisions]]. Einstieg für fremde
+Projekte: [[howto_api]].
 
 ## Geltungsbereich
 
@@ -99,6 +100,7 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 | Befehl | Endpunkt |
 |---|---|
 | `dbgmon serve [--project NAME] [--port COM3] [--baud 115200] [--http-port 3333] [--db PATH]` | startet Daemon und Web-UI |
+| `dbgmon handshake [--known X.Y.Z]` | `GET /api/handshake` (daemonweit, ohne Projekt) |
 | `dbgmon status` | ohne Projekt `GET /api/status` (alle Projekte tabellarisch), mit Projekt `GET /api/projects/{p}` |
 | `dbgmon ports` | `GET /api/ports` |
 | `dbgmon projects` | `GET /api/projects` |
@@ -119,6 +121,7 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 | `dbgmon reset` | `POST /api/reset` |
 | `dbgmon shutdown` | `POST /api/shutdown` mit Anlass `CLI` |
 | `dbgmon flash [--timeout S] [--port COMn] -- COMMAND …` | Flash-Hook nach [[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]] um COMMAND |
+| `dbgmon lib check PATH` | kein Endpunkt, rein lokal: vergleicht den Lib-Kern unter `PATH` mit der Referenz ([[#Lib-Kern prüfen]]) |
 
 `dbgmon serve` startet den Daemon im Vordergrund und lauscht auf
 `127.0.0.1:<http-port>`. Ohne `--port` und `--baud` übernimmt jedes Projekt
@@ -136,9 +139,27 @@ Projekte unverändert. Die History-Datenbank liegt unter `--db`, sonst unter
 
 `dbgmon status` ohne Projekt (weder `-p` noch `DBGMON_PROJECT` noch
 Projekt-Datei) zeigt alle Projekte als Tabelle (Spalten `PROJECT`, `STATE`,
-`PORT`, `BAUD`, `SESSION`, `NOTE`) und die Version des Daemons; mit Projekt
+`PORT`, `BAUD`, `SESSION`, `NOTE`) und als letzte Zeile
+`dbgmon <version>`; mit Projekt
 zeigt es die Felder dieses Projekts (`Project`, `State`, `Port`, `Session`,
 `Last ID`, `Lease`, `Last error`).
+
+`dbgmon handshake` ist der erste Aufruf eines fremden Projekts
+([[spec_rest#Versionierung]]); es braucht kein Projekt. Text: Zeile 1
+`debugMonitor <version>`. Mit `--known X.Y.Z` (die Version, die der Aufrufer
+kennt) folgt eine Zeile `Version unchanged (<version>)`, sonst
+`Version changed: <known> -> <server> (compatible)` bzw. `(BREAKING)` (nach der
+`breaking`-Regel) und die Zeile `Review the spec before continuing.`; danach,
+falls vorhanden, `Docs: <entry>` mit dem Pfad der Einstiegsseite. Bei
+geänderter Version gilt für den Aufrufer die Pflicht aus
+[[spec_rest#Versionierung]]: Spec durchsehen, bevor er weiterarbeitet.
+`--json` gibt die Antwort der API unverändert aus. Exit 0 (auch bei geänderter
+Version), 3 Daemon nicht erreichbar, 4 ungültiges `--known` oder sonstiger
+Fehler.
+
+`dbgmon --version` gibt `dbgmon <version>` aus;
+`dbgmon --help` endet mit einem Epilog, der auf
+`docs/howto/howto_api.md` verweist.
 
 `dbgmon project add` legt das Projekt an und startet seine Verbindung. Mit
 `--id` gibt es die Projekt-`id` vor; gibt es ein Projekt mit dieser `id`
@@ -264,14 +285,38 @@ unbekannt) entstehen keine Marker.
 - Strg+C erreicht auch COMMAND; `flash` wartet kurz auf dessen Ende, beendet
   ihn sonst, schreibt den Marker und holt den Port zurück.
 
+### Lib-Kern prüfen
+
+`dbgmon lib check PATH` vergleicht die Kern-Dateien der Firmware-Lib-Kopie
+unter `PATH` mit `CORE.sha256` der Referenz `lib/NexLogMonitor/`
+([[spec_lib]]). `PATH` ist das Lib-Wurzelverzeichnis, also das Verzeichnis
+mit `Log.cpp` und `Log/`. Der Befehl braucht **keinen Daemon**, kennt kein
+Projekt und liest nur — Exit 3 kommt hier nicht vor.
+
+- Text: je Kern-Datei eine Zeile `OK       <datei>`, `DIFFERS  <datei>`
+  (Datei vorhanden, andere Prüfsumme) oder `MISSING  <datei>` (Datei fehlt);
+  `<datei>` ist der Pfad relativ zum Lib-Wurzelverzeichnis. Danach die
+  Zusammenfassung `Core identical with the reference (N files).` bzw.
+  `Core differs from the reference: D differ, M missing (N files).`; bei
+  Abweichung folgt eine weitere Zeile
+  `Copy the core files byte-exact from the reference: <abs. Pfad der Referenz-Lib>`.
+- `--json` (eine Zeile):
+  `{"reference": "<abs. Pfad>", "path": "<abs. Pfad>", "files": [{"file": "Log.cpp", "status": "ok|differs|missing"}], "identical": true|false}`.
+  `files` hat einen Eintrag je Kern-Datei, `file` ist der Pfad relativ zum
+  Lib-Wurzelverzeichnis.
+- Exit 0: Kern identisch. Exit 1: mindestens eine Datei `DIFFERS` oder
+  `MISSING`. Exit 4: `PATH` existiert nicht oder ist kein Verzeichnis, oder
+  die Referenz (`CORE.sha256`) fehlt oder ist kaputt; die Meldung
+  (`error: ...`) steht auf stderr, stdout bleibt leer.
+
 ### Exit-Codes
 
 | Code | Bedeutung |
 |---|---|
 | `0` | Erfolg; bei `wait`: Treffer |
-| `1` | bei `wait`: Timeout |
+| `1` | bei `wait`: Timeout; bei `lib check`: Kern weicht ab |
 | `2` | bei `wait`: Fehlschlag (`--fail` oder `--fail-on-error`) |
-| `3` | Daemon nicht erreichbar (nicht bei `flash`) |
+| `3` | Daemon nicht erreichbar (nicht bei `flash` und `lib check`) |
 | `4` | sonstiger Fehler (ungültige Parameter, kaputte Projekt-Datei, Port nicht verbunden, Abbruch mit Strg+C) |
 | andere | bei `flash`: Exit-Code von COMMAND (`126` nicht startbar, `127` nicht gefunden) |
 

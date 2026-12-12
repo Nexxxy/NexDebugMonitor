@@ -9,7 +9,7 @@ status: aktuell
 Entwurf (Task M8 in [[plan_mvp]]): so nutzt ein Modell oder Skript im
 ESP32-Projekt den laufenden debugMonitor. Imperativ, ausführbar — die
 Verträge stehen in [[spec_rest]] und [[spec_cli]], den Daemon startest du
-nach [[howto_betrieb]].
+nach [[howto_betrieb]]; Gesamtübersicht: [[howto_api]].
 
 ## Voraussetzungen
 
@@ -76,9 +76,6 @@ enthält nur `id` und `name`:
   den Port, siehe [[#3. Board war vorher ein anderes Projekt]]. Ein `NAME`, der vom
   `name` der Datei abweicht, ist ein Fehler (Exit 4); die Datei überschreibt
   `init` nie.
-- **Danach brauchen alle Befehle kein `-p`**, solange du im Repo (oder
-  darunter) arbeitest: `dbgmon tail -n 50`, `dbgmon wait …`, `dbgmon flash …`.
-  Ein `-p` oder `DBGMON_PROJECT` gewinnt weiterhin gegen die Datei.
 - Läuft der Daemon nicht, legt `init` die Datei trotzdem an, meldet ihren
   Pfad und endet mit Exit 3. Starte den Daemon und führe `dbgmon init` erneut
   aus.
@@ -193,14 +190,15 @@ Steuerleiste verhalten sich gleich.
 ## 4. Prüfen, ob der Monitor läuft
 
 ```sh
-curl.exe -s --max-time 2 http://127.0.0.1:3333/api/status
+curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.3.0"   # oder: dbgmon handshake --known 0.3.0
 dbgmon status                                    # Projekt aus .dbgmon.json; ohne Datei: Tabelle aller Projekte
 ```
 
 Kommt keine Antwort, arbeite ohne Monitor weiter (nicht selbst starten, der
-Nutzer startet ihn). Mit Antwort listet `projects` alle Projekte; `state` und
-`port` zeigen je Projekt, ob das Board verbunden ist; `state` ist
-`connected`, `connecting`, `released` oder `no_port` (Projekt ohne Port).
+Nutzer startet ihn). `spec_changed: true`: Spec durchsehen und Lib-Kopie
+prüfen ([[howto_api]], [[spec_lib]]), bevor du weiterarbeitest. `dbgmon status` listet in `projects` alle
+Projekte; `state` und `port` zeigen je Projekt, ob das Board verbunden ist;
+`state` ist `connected`, `connecting`, `released` oder `no_port`.
 
 ## 5. Mitlesen
 
@@ -317,12 +315,20 @@ als `--after` brauchbar.
 ```markdown
 ## debugMonitor (serielle Logs)
 
-- Zuerst prüfen: `curl.exe -s --max-time 2 http://127.0.0.1:3333/api/status`.
+- Zuerst Handshake: `curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.3.0"`.
   Keine Antwort → ohne Monitor weiterarbeiten.
+- `spec_changed: true` (Version geändert): **vor jeder weiteren Nutzung** dem
+  Nutzer melden, `docs.entry` und diesen Baustein in `howto_esp32` neu lesen,
+  die Specs durchsehen, den Baustein hier aktualisieren (inkl. `version=`).
+  Bei `breaking: true` erst danach `dbgmon` nutzen.
+- Lib-Kopie: bei der Einrichtung und bei `spec_changed: true`
+  `dbgmon lib check libs/NexLogMonitor`. Weicht der Kern ab: Nutzer melden,
+  Kern-Dateien byte-genau aus `docs.lib` übernehmen. Eigene Änderungen nie in
+  Kern-Dateien (eigene Dateien nutzen); Adapter mit `docs.lib` vergleichen,
+  Relevantes übernehmen.
 - Das Projekt steht in `.dbgmon.json` im Repo (eingecheckt, enthält die
-  Projekt-`id`); alle `dbgmon`-Befehle nutzen es selbst, solange sie im Repo
-  laufen — kein `-p` nötig. `-p <name>` oder `DBGMON_PROJECT` überschreiben
-  die Datei.
+  Projekt-`id`); `dbgmon` nutzt es selbst im Repo — kein `-p` nötig.
+  `-p <name>` oder `DBGMON_PROJECT` überschreiben die Datei.
 - Einrichtung (einmal je Rechner, Daemon muss laufen): `dbgmon init --port COMx`.
   Fehlt `.dbgmon.json` noch, legt `init NAME --port COMx` sie an (danach
   einchecken).
@@ -333,9 +339,8 @@ als `--after` brauchbar.
   (History bleibt erhalten) — nur nach Rückfrage beim Nutzer.
 - Meldet `init` (oder `project set`) Exit 4 mit „Port COMx is already
   configured in project …“, hat ein anderes Projekt den Port. Die Übernahme
-  (`--take-over`) trennt die Verbindung dieses Projekts — **nur nach
-  Rückfrage beim Nutzer** ausführen, nie von sich aus. Meldet der Daemon
-  `port_released`, läuft dort gerade ein Flash: später wiederholen.
+  (`--take-over`) trennt dessen Verbindung — **nur nach Rückfrage beim
+  Nutzer**. `port_released`: dort läuft ein Flash, später wiederholen.
 - Logs lesen: `dbgmon tail -n 50`, gezielt `dbgmon lines --session current --level warn`.
 - Auf Ausgaben warten: `dbgmon wait "<Regex>" --timeout 20 --fail-on-error`
   (Exit 0 Treffer, 1 Timeout, 2 Fehlschlag).

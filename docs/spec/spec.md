@@ -61,21 +61,25 @@ Ausdrücklich **nicht** im Scope:
 - Abgleich der Histories zwischen Rechnern: Jeder Daemon führt seine eigene
   History; gemeinsam ist nur die Projekt-`id`.
 
-Die Verträge im Einzelnen:
+Die Verträge im Einzelnen (Einstieg für fremde Projekte, die andocken wollen,
+ist [[howto_api]]):
 
 - [[spec_protokoll]] — Zeilenformat, Level-Erkennung, Sitzungen
 - [[spec_rest]] — **vollständige REST-API-Referenz** (Hub mit Allgemeinem,
   Datenobjekten, Fehlercodes; die Endpunkte stehen in [[spec_rest_projekte]],
   [[spec_rest_zeilen]], [[spec_rest_port]] und [[spec_rest_stream]])
 - [[spec_cli]] — Kommandozeile `dbgmon` und ihre Exit-Codes
+- [[spec_lib]] — Firmware-Lib NexLogMonitor: Referenz-Kopie, Kern und
+  Abgleichspflicht der Firmware-Projekte
 
 ## Grundannahmen
 
 - Laufumgebung ist Windows; Python mit `uv` als Umgebungsverwaltung.
 - Das Board sendet Text (UTF-8 oder ASCII), Zeilenende `\r\n` oder `\n`.
-- Die Firmware loggt über die Lib NexLogMonitor
-  (`D:\projekte\arduino\ESP32_NodeMCU\libs\NexLogMonitor`) mit den
-  Kanälen `debug`, `info`, `warn`, `error`. Änderungen an der Lib erfolgen
-  nur auf ausdrückliche Anfrage.
+- Die Firmware loggt über die Lib NexLogMonitor mit den Kanälen `debug`,
+  `info`, `warn`, `error`. Die Referenz-Kopie liegt in `lib/NexLogMonitor/`
+  dieses Repositorys ([[spec_lib]]); die Kopie in
+  `D:\projekte\arduino\ESP32_NodeMCU\libs\NexLogMonitor` ist eine
+  Projekt-Kopie, Änderungen dort erfolgen nur auf ausdrückliche Anfrage.
 - Ein COM-Port lässt sich nur von einem Prozess gleichzeitig öffnen;
   Flash-Werkzeuge brauchen ihn exklusiv.

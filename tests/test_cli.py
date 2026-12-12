@@ -20,8 +20,9 @@ import pytest
 import uvicorn
 
 from conftest import FakeFactory, wait_until
-from dbgmon import cli, projectfile
+from dbgmon import __version__, cli, projectfile
 from dbgmon import server as server_mod
+from dbgmon.apiinfo import parse_version
 from dbgmon.monitor import CLEARED_TEXT
 from dbgmon.projects import ProjectManager
 from dbgmon.server import create_app
@@ -384,7 +385,7 @@ def test_status_all_projects(capsys, daemon, monkeypatch) -> None:
     assert rows[0].split()[:2] == ["PROJECT", "STATE"]
     assert rows[1].split()[:4] == ["a", "connected", "COM3", "115200"]
     assert rows[2].split()[:4] == ["b", "connected", "COM4", "115200"]
-    assert rows[-1].startswith("dbgmon ")
+    assert rows[-1] == f"dbgmon {__version__}"
     rc, out, _ = _run(capsys, "status", "--json")
     (st,) = _json_lines(out)
     assert set(st) == {"version", "projects"}
@@ -398,6 +399,100 @@ def test_status_one_project(capsys, daemon) -> None:
     rc, out, _ = _run(capsys, "-p", "b", "status", "--json")
     (st,) = _json_lines(out)
     assert st["id"] == daemon.b and st["port"] == "COM4" and "version" not in st
+
+
+# ---------------------------------------------------------------- handshake, --version
+
+
+def _known_versions() -> tuple[str, str, str]:
+    """(gleich, nur PATCH verschieden, MAJOR verschieden) relativ zu ``__version__``."""
+    major, minor, patch = parse_version(__version__)
+    return __version__, f"{major}.{minor}.{patch + 1}", f"{major + 1}.{minor}.{patch}"
+
+
+def test_handshake_text(capsys, daemon, monkeypatch) -> None:
+    monkeypatch.delenv("DBGMON_PROJECT")  # daemonweit, kein Projekt nötig
+    same, patch, major = _known_versions()
+    entry = server_mod.docs_paths()["entry"]
+    assert entry is not None
+
+    rc, out, err = _run(capsys, "handshake")
+    assert rc == 0 and err == ""
+    assert out.splitlines() == [f"debugMonitor {__version__}", f"Docs: {entry}"]
+
+    rc, out, _ = _run(capsys, "handshake", "--known", same)
+    assert rc == 0
+    assert out.splitlines() == [
+        f"debugMonitor {__version__}",
+        f"Version unchanged ({__version__})",
+        f"Docs: {entry}",
+    ]
+
+    rc, out, _ = _run(capsys, "handshake", "--known", patch)
+    assert rc == 0  # geänderte Version ist kein Fehler
+    assert out.splitlines() == [
+        f"debugMonitor {__version__}",
+        f"Version changed: {patch} -> {__version__} (compatible)",
+        "Review the spec before continuing.",
+        f"Docs: {entry}",
+    ]
+
+    rc, out, _ = _run(capsys, "handshake", "--known", major)
+    assert rc == 0
+    assert out.splitlines()[1:] == [
+        f"Version changed: {major} -> {__version__} (BREAKING)",
+        "Review the spec before continuing.",
+        f"Docs: {entry}",
+    ]
+
+
+def test_handshake_json(capsys, daemon) -> None:
+    _, patch, _ = _known_versions()
+    rc, out, _ = _run(capsys, "handshake", "--known", patch, "--json")
+    assert rc == 0
+    (resp,) = _json_lines(out)
+    assert resp == {
+        "service": "debugMonitor",
+        "version": __version__,
+        "client_version": patch,
+        "spec_changed": True,
+        "breaking": False,
+        "docs": server_mod.docs_paths(),
+    }
+    rc, out, _ = _run(capsys, "--json", "handshake")
+    (resp,) = _json_lines(out)
+    assert resp["client_version"] is None and resp["spec_changed"] is None and resp["breaking"] is None
+
+
+@pytest.mark.parametrize(
+    "value", ["1", "1.0", "1.0.0.0", "v1.0.0", "x.y.z", "1.0.", ".1.0", "-1.0.0", "1.0.0-rc1"]
+)
+def test_handshake_invalid_known_exits_4(capsys, no_daemon, value) -> None:
+    with pytest.raises(SystemExit) as exc:  # lokal geprüft, ohne Anfrage an den Daemon
+        cli.main(["handshake", f"--known={value}"])
+    assert exc.value.code == cli.EXIT_ERROR
+    err = capsys.readouterr().err
+    assert "error:" in err and "MAJOR.MINOR.PATCH" in err
+
+
+def test_handshake_unreachable_exits_3(capsys, no_daemon) -> None:
+    rc, out, err = _run(capsys, "handshake", "--known", __version__)
+    assert rc == cli.EXIT_UNREACHABLE
+    assert out == "" and "not reachable" in err
+
+
+def test_version_option(capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.strip() == f"dbgmon {__version__}"
+
+
+def test_help_mentions_api_docs(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    out = capsys.readouterr().out
+    assert "howto_api.md" in out and "handshake" in out
 
 
 def test_ports(capsys, daemon, monkeypatch) -> None:
@@ -1008,11 +1103,24 @@ def test_tail_follow_lost_connection_exits_3(capsys, daemon, monkeypatch) -> Non
     assert "connection to the daemon lost" in err
 
 
-def test_tail_follow_cleared_and_project_deleted(capsys, daemon) -> None:
+def test_tail_follow_cleared_and_project_deleted(capsys, daemon, monkeypatch) -> None:
+    printed: list[str] = []
+    original = cli.Output.line
+
+    def line(self, obj):
+        original(self, obj)
+        printed.append(obj["text"])
+
+    monkeypatch.setattr(cli.Output, "line", line)
+
     def later() -> None:
         daemon.manager.clear("a")
-        wait_until(lambda: CLEARED_TEXT in [x["text"] for x in _all_lines(daemon)])
-        daemon.manager.delete("a")
+        # erst löschen, wenn der Client die Zeile hat: delete entfernt auch noch nicht
+        # gestreamte Zeilen des Projekts (finally: tail -f darf nie hängen bleiben)
+        try:
+            wait_until(lambda: CLEARED_TEXT in printed)
+        finally:
+            daemon.manager.delete("a")
 
     _later(0.5, later)
     rc, out, err = _run(capsys, "tail", "-f", "-n", "1")

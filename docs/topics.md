@@ -23,7 +23,7 @@ dazu liegen in vier verschiedenen Ordnern, tragen aber dasselbe `topic`.
 | `history` | Speicherung (SQLite) und Abfragen |
 | `api` | REST-API und CLI `dbgmon` |
 | `ui` | Web-UI im Browser |
-| `lib` | Abstimmung mit der Firmware-Lib NexLogMonitor |
+| `lib` | Firmware-Lib NexLogMonitor: Referenz-Kopie, Kern, Abgleich mit den Projekt-Kopien |
 
 Ein neues Topic wird hier und in [[index]] eingetragen, bevor es vergeben
 wird — sonst entstehen Synonyme (`frontend` neben `ui`), und die

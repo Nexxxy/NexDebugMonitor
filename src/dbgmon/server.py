@@ -2,7 +2,10 @@
 
 Vertrag: docs/spec/spec_rest.md. Der Daemon verwaltet mehrere Projekte
 (``ProjectManager``); projektbezogene Endpunkte verlangen den Query-Parameter
-``project`` (``id`` oder ``name``).
+``project`` (``id`` oder ``name``). ``GET /api/handshake`` meldet die Version (die
+App-Version ist zugleich die Vertragsversion) und vergleicht sie mit der des Clients
+(``apiinfo.py``); jede HTTP-Antwort trägt sie als Header ``X-Dbgmon-Version``
+(``_VersionHeaders``).
 
 Ereignisse der Monitore gelangen über den ``Hub`` in die asyncio-Welt: Er verteilt je
 Projekt an die Subscriber dieses Projekts. Wartende (``wait``, WebSocket) werden nur
@@ -41,9 +44,12 @@ from pydantic import BaseModel, Field
 from serial.tools import list_ports
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
+from .apiinfo import docs_paths, handshake, parse_version
 from .link import LinkError
 from .monitor import Monitor
 from .parser import ALL_LEVELS, levels_at_least
@@ -90,6 +96,50 @@ class _NoCacheStaticFiles(StaticFiles):
         response = super().file_response(*args, **kwargs)
         response.headers.update(_NO_CACHE)
         return response
+
+
+VERSION_HEADER = "X-Dbgmon-Version"
+
+APP_DESCRIPTION = (
+    "Entry point for other projects: docs/howto/howto_api.md in the debugMonitor repository. "
+    "Start with GET /api/handshake?version=<known version> (MAJOR.MINOR.PATCH; the app version "
+    "is the contract version) to learn whether the version changed; if it did, review the spec "
+    "before continuing. The binding contract is docs/spec/spec_rest.md; this OpenAPI description "
+    "is generated automatically and only complements it."
+)
+
+
+class _VersionHeaders:
+    """Reine ASGI-Middleware: jede HTTP-Antwort bekommt den Versions-Header.
+
+    Sie ergänzt nur die Header von ``http.response.start`` und reicht alles andere
+    durch — Long-Poll (``/api/wait``), Hintergrund-Aufgaben (Shutdown) und WebSocket
+    bleiben unberührt. Als äußerste Schicht (``_App``) erfasst sie auch die 500-Antworten
+    der ``ServerErrorMiddleware``.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers[VERSION_HEADER] = __version__
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+class _App(FastAPI):
+    """FastAPI mit ``_VersionHeaders`` außerhalb des ganzen Middleware-Stapels."""
+
+    def build_middleware_stack(self) -> ASGIApp:
+        return _VersionHeaders(super().build_middleware_stack())
 
 
 class ApiError(Exception):
@@ -360,7 +410,8 @@ def create_app(
             hub.detach()
             await run_in_threadpool(manager.stop)
 
-    app = FastAPI(title="debugMonitor", version=__version__, lifespan=lifespan)
+    app = _App(title="debugMonitor", version=__version__, description=APP_DESCRIPTION, lifespan=lifespan)
+    docs = docs_paths()  # einmal beim App-Bau
     app.state.manager = manager
     app.state.hub = hub
     app.state.shutting_down = False
@@ -413,6 +464,15 @@ def create_app(
         return nr
 
     # ------------------------------------------------------------------ daemonweit
+
+    @app.get("/api/handshake")
+    def get_handshake(version: str | None = None) -> dict[str, Any]:
+        if version is not None:
+            try:
+                parse_version(version)
+            except ValueError as exc:
+                raise ApiError(400, "invalid_param", str(exc)) from exc
+        return handshake(version, docs, __version__)
 
     @app.get("/api/status")
     def get_status() -> dict[str, Any]:

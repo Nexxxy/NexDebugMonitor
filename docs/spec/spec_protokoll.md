@@ -8,7 +8,8 @@ status: aktuell
 
 Was verbindlich gilt: wie debugMonitor den Byte-Strom des Boards in
 Zeilen zerlegt und welche Felder daraus entstehen. Präsens, **datumsfrei**.
-Die Umsetzung steht in [[arch]], die Begründung in [[decisions]].
+Die Umsetzung steht in [[arch]], die Begründung in [[decisions]]. Einstieg für
+fremde Projekte: [[howto_api]].
 
 ## Geltungsbereich
 
@@ -16,7 +17,8 @@ Jeder Byte-Strom, der über die serielle Verbindung eines Projekts ankommt;
 jedes Projekt hat eine eigene Verbindung mit eigenem Parser (s. [[spec_rest]]).
 Der Parser
 setzt kein bestimmtes Format voraus: Was er nicht erkennt, wird als
-Rohtext ohne Level gespeichert, nie verworfen.
+Rohtext ohne Level gespeichert, nie verworfen. Das Zeilenformat gehört zum
+über die App-Version versionierten Vertrag ([[spec_rest#Versionierung]]).
 
 ## Vertrag
 
@@ -29,6 +31,10 @@ Rohtext ohne Level gespeichert, nie verworfen.
   Ausgaben). Das Feld `partial` ist dann `true`.
 
 ### Format der NexLogMonitor-Lib
+
+Das Format wird vom Kern der Firmware-Lib erzeugt, dessen Referenz in
+debugMonitor liegt und in jedem Firmware-Projekt byte-identisch sein muss
+([[spec_lib]]).
 
 Eine Zeile ist eine Lib-Zeile, wenn am Zeilenanfang **nur ANSI-Sequenzen**
 und danach `<millis> ] ` stehen. Sie hat die Form:

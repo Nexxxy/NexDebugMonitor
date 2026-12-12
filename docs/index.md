@@ -35,6 +35,7 @@ als eine handgepflegte Liste es je könnte.
 - „Warum ist das so?" → [[decisions]], bei empirischen Fragen [[research]]
 - „Woran wird gearbeitet?" → [[plan]]
 - Etwas fällt dir auf (Bug, Idee, Schönheitsfehler)? → [[todo]]
+- Fremdes Projekt will andocken (REST-API, CLI, Stream)? → [[howto_api]]
 - Wiederkehrender Ablauf? → [[howto]]
 - „Wie pflege ich die Doku?" → [[doc-guide]]
 
@@ -54,6 +55,6 @@ liegt in [[topics]].
 | `history` | Speicherung (SQLite) und Abfragen |
 | `api` | REST-API und CLI `dbgmon` |
 | `ui` | Web-UI im Browser |
-| `lib` | Abstimmung mit der Firmware-Lib NexLogMonitor |
+| `lib` | Firmware-Lib NexLogMonitor: Referenz-Kopie, Kern, Abgleich mit den Projekt-Kopien |
 
 Ein neues Topic wird erst hier und in [[topics]] eingetragen, dann vergeben.

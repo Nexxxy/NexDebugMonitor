@@ -14,6 +14,7 @@ Datenobjekte, Port-Zustände); die Endpunkte stehen in Teil-Notes
 ([[#Endpunkte nach Teil-Note]]). Die Umsetzung steht in [[arch]], die
 Begründung in [[decisions]]. Die CLI, die auf dieser API aufsetzt, steht in
 [[spec_cli]]; Herkunft und Bedeutung der Zeilen-Felder in [[spec_protokoll]].
+Einstieg für fremde Projekte: [[howto_api]].
 
 ## Geltungsbereich
 
@@ -28,6 +29,34 @@ Begründung in [[decisions]]. Die CLI, die auf dieser API aufsetzt, steht in
 | Regex | Python-`re`-Syntax, Groß-/Kleinschreibung beachtet; `(?i)` am Anfang schaltet das ab |
 | Booleans in Query | `true` / `false` |
 | Web-UI | `GET /` liefert die Web-UI, statische Dateien unter `/ui/…`; beide mit `Cache-Control: no-cache` |
+| Maschinenlesbar | `GET /openapi.json`, `/docs` (Swagger-UI), `/redoc` — automatisch erzeugt, ergänzend; verbindlich ist diese Referenz. Die Beschreibung in `/openapi.json` verweist auf [[howto_api]] und den Handshake |
+| Version | Die App-Version (`version`, Format `MAJOR.MINOR.PATCH`, z. B. `0.3.0`) ist zugleich die Version des externen Vertrags (diese REST-API samt Teil-Notes, die CLI [[spec_cli]] und das Zeilenformat [[spec_protokoll]]); abfragbar per `GET /api/handshake`, s. [[#Versionierung]] |
+| Versions-Header | Jede HTTP-Antwort des Daemons (alle Pfade, auch Fehler, `/openapi.json` und Web-UI) trägt `X-Dbgmon-Version` (die Version); der WebSocket `WS /api/stream` ist ausgenommen |
+
+### Versionierung
+
+Es gibt **eine** Version: die App-Version. Sie versioniert den gesamten
+externen Vertrag (diese REST-API samt Teil-Notes, [[spec_cli]],
+[[spec_protokoll]]) und steigt mit jedem Release — auch bei reinen
+UI-Änderungen. Ein fremdes Projekt bemerkt so jedes Release und sieht die
+Spec durch.
+
+- Die Version folgt SemVer (`MAJOR.MINOR.PATCH`). Ein Client vergleicht sie
+  mit der Version, die er kennt, am einfachsten per `GET /api/handshake`
+  ([[#`GET /api/handshake`]]). `X-Dbgmon-Version` zeigt eine Änderung auch
+  mitten in einer Sitzung.
+- **`breaking`-Regel:** Als inkompatibel gilt der Wechsel, wenn sich `MAJOR`
+  unterscheidet — oder, solange beide `MAJOR` `0` sind, wenn sich `MINOR`
+  unterscheidet. Unterscheidet sich nur `PATCH`, ist er kompatibel.
+- **Pflicht des Clients:** Weicht die Version von der ab, die das fremde
+  Projekt kennt, **muss** es diese Spec (mit Teil-Notes), [[spec_cli]] und
+  [[spec_protokoll]] auf Änderungen durchsehen, bevor es weiterarbeitet; bei
+  `breaking: true` passt es zuerst den eigenen Code an. Die Änderungen sind
+  per `git log -- docs/spec` im debugMonitor-Repository nachvollziehbar.
+  Ablauf: [[howto_api]].
+- **Arbeitsstand:** Wer den Arbeitsstand zwischen Releases aus dem
+  Repository nutzt, bekommt keine Warnung — dort kann sich der Vertrag ändern,
+  ohne dass die Version steigt. Sichtbar wird es erst mit dem Release.
 
 ### Projekte und Projektangabe
 
@@ -49,8 +78,8 @@ Projekten hängen.
   `project` ein `port` entgegennimmt ([[spec_rest_port]]).
 - Projektbezogen sind `lines`, `wait`, `sessions`, `sessions/{nr}`, `send`,
   `mark`, `port/acquire`, `port/release`, `reset` und `WS /api/stream`.
-  Daemonweit, ohne Projektangabe, sind `status`, `ports`, `projects*` und
-  `shutdown`.
+  Daemonweit, ohne Projektangabe, sind `handshake`, `status`, `ports`,
+  `projects*` und `shutdown`.
 - Die Zeilen-`id` ist **global**: eine einzige steigende Folge über alle
   Projekte. Ein Cursor (`after`, `before`, `last_id`) gilt immer zusammen mit
   dem Projekt-Filter; `last_id` ist die höchste vergebene Zeilen-`id` des
@@ -209,6 +238,63 @@ Jedes Projekt hat seinen eigenen Zustand.
 
 ---
 
+### `GET /api/handshake`
+
+Erster Aufruf eines fremden Projekts (daemonweit, ohne `project`): liefert
+die Version des Daemons, vergleicht optional mit der Version, die der Client
+kennt, und nennt die Doku-Pfade.
+
+| Parameter | Typ | Bedeutung |
+|---|---|---|
+| `version` | `MAJOR.MINOR.PATCH` | optional; die Version, die der Client kennt |
+
+**Response 200:**
+
+```json
+{
+  "service": "debugMonitor",
+  "version": "0.3.0",
+  "client_version": "0.3.0",
+  "spec_changed": false,
+  "breaking": false,
+  "docs": {
+    "root": "D:\\projekte\\arduino\\debugMonitor",
+    "entry": "D:\\projekte\\arduino\\debugMonitor\\docs\\howto\\howto_api.md",
+    "rest": "D:\\projekte\\arduino\\debugMonitor\\docs\\spec\\spec_rest.md",
+    "cli": "D:\\projekte\\arduino\\debugMonitor\\docs\\spec\\spec_cli.md",
+    "protocol": "D:\\projekte\\arduino\\debugMonitor\\docs\\spec\\spec_protokoll.md",
+    "lib": "D:\\projekte\\arduino\\debugMonitor\\lib\\NexLogMonitor",
+    "lib_spec": "D:\\projekte\\arduino\\debugMonitor\\docs\\spec\\spec_lib.md",
+    "openapi": "/openapi.json"
+  }
+}
+```
+
+| Feld | Inhalt |
+|---|---|
+| `version` | Version des Daemons ([[#Versionierung]]) |
+| `client_version` | der übergebene Wert, sonst `null` |
+| `spec_changed` | `null` ohne `version`, sonst `true`, wenn sich die Versionen unterscheiden |
+| `breaking` | `null` ohne `version`, sonst `true`, wenn sich `MAJOR` unterscheidet oder beide `MAJOR` `0` sind und sich `MINOR` unterscheidet; unterscheidet sich nur `PATCH`, `false` |
+| `docs` | absolute Pfade im debugMonitor-Checkout, aus dem der Daemon läuft; `root` ist `null`, wenn es dort kein `docs/` gibt, jeder Datei-Eintrag `null`, wenn die Datei fehlt; `openapi` ist immer `/openapi.json` |
+| `docs.lib` | Pfad der Referenz-Kopie der Firmware-Lib (`lib/NexLogMonitor`, Verzeichnis); `null`, wenn sie fehlt. Daraus sind Kern-Dateien zu übernehmen, [[spec_lib]] |
+| `docs.lib_spec` | Pfad von `docs/spec/spec_lib.md` (Kern und Abgleichspflicht); `null`, wenn die Datei fehlt |
+
+`spec_changed: true` heißt für den Client: die Spec ab `docs.entry` neu
+lesen, bevor er weiterarbeitet (bei `breaking: true` zwingend), und die eigene
+Lib-Kopie gegen die Referenz in `docs.lib` prüfen (`dbgmon lib check`,
+[[spec_lib]]). Die Antwort
+enthält keinen Changelog — was sich geändert hat, steht in der Spec (Ist-Stand)
+und im git-Log von debugMonitor.
+
+**Fehler:** 400 `invalid_param`, wenn `version` nicht `MAJOR.MINOR.PATCH` ist.
+
+```sh
+curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.3.0"
+```
+
+---
+
 ### `GET /api/status`
 
 Zustand des Daemons und aller Projekte (daemonweit, Liveness-Check für
@@ -217,10 +303,11 @@ Start-/Stopp-Skripte und Web-UI). Keine Parameter.
 **Response 200:**
 
 ```json
-{ "version": "0.1.0", "projects": [ /* Project … */ ] }
+{ "version": "0.3.0", "projects": [ /* Project … */ ] }
 ```
 
-`projects` ist nach `created` sortiert.
+`version` ist die App-Version, zugleich die Vertragsversion
+([[#Versionierung]]). `projects` ist nach `created` sortiert.
 
 ```sh
 curl http://127.0.0.1:3333/api/status
@@ -261,8 +348,8 @@ Alle weiteren Endpunkte stehen in den Teil-Notes ([[#Endpunkte nach Teil-Note]])
 ## Endpunkte nach Teil-Note
 
 Diese Note trägt, was für alle Endpunkte gilt: Allgemeines, Projektangabe,
-Fehlerformat, die Datenobjekte, die Port-Zustände sowie `GET /api/status` und
-`GET /api/ports`. Die übrigen Endpunkte stehen in vier Teil-Notes:
+Fehlerformat, die Datenobjekte, die Port-Zustände, die Versionierung sowie
+`GET /api/handshake`, `GET /api/status` und `GET /api/ports`. Die übrigen Endpunkte stehen in vier Teil-Notes:
 
 | Note | Endpunkte |
 |---|---|

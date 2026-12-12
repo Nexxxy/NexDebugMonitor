@@ -8,7 +8,8 @@ status: aktuell
 
 Anleitung für den Betrieb des debugMonitor-Daemons unter Windows. Imperativ,
 ausführbar — das WARUM steht in [[decisions]], den Aufbau beschreibt
-[[arch_system]]. Die Befehle der CLI stehen in [[spec_cli]].
+[[arch_system]]. Die Befehle der CLI stehen in [[spec_cli]]. Fremde Projekte, die andocken
+wollen, beginnen bei [[howto_api]].
 
 ## Voraussetzungen
 
