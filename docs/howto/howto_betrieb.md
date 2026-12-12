@@ -114,7 +114,6 @@ Projekt, nennt der Befehl alle drei und listet die vorhandenen Projekte.
 uv run dbgmon projects                                   # alle Projekte
 uv run dbgmon project add wetter --port COM5 --baud 115200
 uv run dbgmon project set wetter --port COM7             # Port ändern (öffnet neu)
-uv run dbgmon project set wetter --port COM3 --take-over # Port von einem anderen Projekt übernehmen
 uv run dbgmon project set wetter --no-port               # Port entfernen (Zustand no_port)
 uv run dbgmon project set wetter --name wetterstation    # umbenennen
 uv run dbgmon project rm wetterstation                   # löschen, fragt nach
@@ -128,10 +127,14 @@ uv run dbgmon status -p wetterstation                    # Felder eines Projekts
 `dbgmon config` gibt es nicht mehr: Port und Baudrate setzt `project set`
 (oder die Web-UI).
 
-### Port entfernen und übernehmen
+### Port entfernen und teilen
 
-Ein COM-Port gehört höchstens einem Projekt (`loop://`-Ports sind
-ausgenommen).
+Mehrere Projekte dürfen denselben COM-Port eintragen; der Daemon öffnet ihn
+trotzdem nur einmal. Die Zeilen bekommt das Projekt, dem das Board am Port
+gehört, sonst das System-Projekt `Unknown`
+(`dbgmon tail -p Unknown`). Wie ein Board einem Projekt zugeordnet wird,
+steht in [[spec_rest_geraete]]; ein Flash über `dbgmon flash` bzw.
+`dbgmon release` mit Projekt ordnet das Board dem flashenden Projekt zu.
 
 - **Port entfernen:** `dbgmon project set <projekt> --no-port` schließt den
   Port und lässt das Projekt im Zustand `no_port` stehen. Zeilen, Sitzungen
@@ -139,29 +142,11 @@ ausgenommen).
   `port_removed`. Hatte das Projekt keinen Port, passiert nichts. `--no-port`
   zusammen mit `--port` ist ein Parameterfehler (Exit 4). In der Web-UI
   setzt du im Dialog „Edit project“ die Checkbox „no port (remove port)“.
-- **Port übernehmen:** Ein Port, den ein anderes Projekt hält, lässt sich nur
-  mit `--take-over` (bei `project add`, `project set` und `dbgmon init`)
-  setzen. Ohne Flag endet der Befehl mit Exit 4 und nennt das haltende Projekt
-  samt fertigem Befehl. Mit Flag gibt das haltende Projekt den Port ab
-  (Zustand `no_port`, Sitzungsgrund `port_taken`, die History bleibt), und
-  das neue öffnet ihn. Das trennt die Verbindung des anderen Projekts — tu
-  es nur, wenn es den Port nicht mehr braucht. Der Ablauf für Firmware-Projekte
-  steht in [[howto_esp32#3. Board war vorher ein anderes Projekt]].
-- **Während eines Flashs** (das haltende Projekt hat den Port freigegeben,
-  Zustand `released`) lehnt der Daemon die Übernahme mit `port_released` ab
-  (Exit 4), damit der Flash nicht abbricht. Wiederhole den Befehl, sobald der
-  Port wieder verbunden ist.
-- **Web-UI:** Belegt ein anderes Projekt den Port, fragt die UI beim Anlegen,
-  Ändern und über „Apply“ in der Steuerleiste „COM3 belongs to X. Take
-  over?“. Bei „OK“ übernimmt sie den Port, bei „Abbrechen“ ändert sich nichts.
-- **Port von außen weggenommen:** Übernimmt ein anderes Projekt (per CLI, API
-  oder in einem anderen Tab) den Port des Projekts, das die UI gerade zeigt,
-  öffnet sie ein Popup „Port COM3 was taken over by project X. Switch to X?“
-  mit drei Knöpfen. „Yes“ wechselt zum übernehmenden Projekt, „No“ (oder
-  Escape) lässt die Ansicht stehen, „No for this session“ unterdrückt das
-  Popup für diesen Browser-Tab, bis du ihn schließt (danach erscheint nur noch
-  ein Hinweis; ein anderer Tab fragt weiter). Übernimmst du den Port selbst in
-  diesem Tab, bleibt das Popup aus.
+- **Web-UI:** Die Web-UI enthält noch ihren Code für die frühere
+  Port-Übernahme (die Rückfrage „COM3 belongs to X. Take over?“ und das Popup
+  „Port COM3 was taken over by project X. Switch to X?“ mit den Knöpfen
+  „Yes“, „No“, „No for this session“). Der Daemon löst ihn nicht mehr aus;
+  er entfällt mit dem Umbau der Web-UI ([[plan_geraete]]).
 
 Ein Projekt ohne Port (`no_port`) kann weder `send`, `reset`, `acquire` noch
 `release`; setze zuerst einen Port.
@@ -316,17 +301,12 @@ Board-Zeit; das Zeilenformat steht in [[spec_protokoll]].
   es oder gib den Port frei — der Daemon versucht es jede Sekunde neu.
 - **Port wird von einem Flash-Werkzeug gebraucht:** `dbgmon release`
   bzw. der Flash-Hook ([[howto_esp32]]).
-- **`port_in_use` beim Anlegen oder Ändern eines Projekts (Exit 4):** Ein
-  anderes Projekt hat denselben COM-Port konfiguriert; die Meldung nennt es
-  (auch `dbgmon projects` zeigt es). Ein Port gehört höchstens einem Projekt;
-  `loop://`-Ports sind ausgenommen. Soll das neue Projekt ihn bekommen,
-  wiederhole den Befehl mit `--take-over` ([[#Port entfernen und übernehmen]]),
-  oder entferne den Port am anderen Projekt mit `--no-port`.
-- **`port_released` bei `--take-over`:** Das haltende Projekt hat den Port
-  gerade für einen Flash freigegeben. Warte, bis er fertig ist, und wiederhole
-  den Befehl.
-- **Zustand `no_port`:** Das Projekt hat keinen Port (neu ohne Port angelegt,
-  `--no-port` oder von einem anderen Projekt übernommen); `send`, `reset`,
+- **Zeilen erscheinen nicht im erwarteten Projekt:** Das Board ist noch keinem
+  Projekt zugeordnet — die Zeilen stehen im System-Projekt `Unknown`
+  (`dbgmon tail -p Unknown`) und wandern ins Projekt, sobald das Board
+  zugeordnet wird ([[spec_rest_geraete#Nachträgliche Zuordnung]]).
+- **Zustand `no_port`:** Das Projekt hat keinen Port (neu ohne Port angelegt
+  oder `--no-port`); `send`, `reset`,
   `acquire` und `release` lehnen es ab. `dbgmon project set <name> --port
   COMx` setzt einen.
 - **Daemon bricht mit „unknown schema version“ ab:** Die Datenbank hat eine

@@ -21,9 +21,9 @@ Einstieg über die Note des jeweiligen Subsystems. Wächst eine Note über rund
 |---|---|
 | [[arch_system]] | Module, Abhängigkeiten, Datenfluss, Threading, Lebenszyklus |
 | [[arch_protokoll]] | Parser, Teilzeilen, Lib-Erkennung, Boot-Erkennung, Sitzungsbildung |
-| [[arch_verbindung]] | Link: Worker-Thread, Zustände, Lease, Wiederverbinden, Reset |
+| [[arch_verbindung]] | Link: Worker-Thread, Zustände, Lease, Wiederverbinden, Reset, Port-Präsenz; Teil [[arch_verbindung_geraete]]: Verbindung je Port, Identität, Zuordnung, Routing |
 | [[arch_history]] | Store: SQLite-Schema, Migration, Projekte, Abfragen, Clear, DB-Pfad |
-| [[arch_api]] | REST-Server, Projektverwaltung (Projekt-`id`, Umschlüsseln), Hub und Wartende, HTTP-Client, CLI mit Projekt-Datei |
+| [[arch_api]] | REST-Server, Hub und Wartende, HTTP-Client, CLI mit Projekt-Datei; Teil [[arch_api_projekte]]: Projektverwaltung (Projekt-`id`, Umschlüsseln, Port-Freigabe) |
 | [[arch_ui]] | Web-UI: Datenfluss, Ansichten, Filter, Steuerung |
 
 ## Bestand
@@ -33,12 +33,15 @@ Einstieg über die Note des jeweiligen Subsystems. Wächst eine Note über rund
 ## 1. Systemüberblick
 
 Ein Daemon (Python-Paket `dbgmon`) hält als einziger Prozess die seriellen
-Verbindungen zu den Boards — je **Projekt** eine —, zerlegt jede Zeile,
+Verbindungen zu den Boards — je **Port** eine —, zerlegt jede Zeile, ordnet sie
+dem Projekt zu, dem das Board gehört (sonst dem System-Projekt `Unknown`),
 speichert sie in SQLite und stellt sie über REST, WebSocket und Web-UI
 bereit. Die Kommandozeile `dbgmon` ist ein Client derselben API.
 
 ```
-Board -- Link -- Monitor -- Parser      (je Projekt)
+Board -- Link -- Connection -- Parser   (je Port)
+                    |
+                 Monitor                (je Projekt)
                     |
                  ProjectManager
                     |
@@ -47,9 +50,10 @@ Board -- Link -- Monitor -- Parser      (je Projekt)
                  server.py -- REST / WebSocket -- Web-UI, CLI
 ```
 
-- **Schichten:** `parser` und `link` stehen unten ohne Paket-Abhängigkeit,
-  `store` daneben, `monitor` verbindet sie, `projects` verwaltet die
-  Monitore, `server` setzt darauf auf; `client` und `cli` hängen nur an HTTP.
+- **Schichten:** `parser` und `link` stehen unten, `store` daneben,
+  `connection` verbindet sie je Port, `monitor` hält den Verlauf je Projekt,
+  `projects` verwaltet beides, `server` setzt darauf auf; `client` und `cli`
+  hängen nur an HTTP.
 - **Einstiegspunkte:** `dbgmon serve` (Daemon), die übrigen `dbgmon`-Befehle
   (Client), `run.sh`/`kill.sh` (Start und Stopp unter Git Bash) bzw.
   `run.bat`/`kill.bat` (cmd, PowerShell, Doppelklick;

@@ -11,10 +11,9 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import FakeFactory
+from conftest import FakeFactory, make_manager
 from dbgmon import __version__
 from dbgmon.apiinfo import REPO_ROOT, compare, docs_paths, handshake, parse_version
-from dbgmon.projects import ProjectManager
 from dbgmon.server import VERSION_HEADER, create_app
 from dbgmon.store import Store
 
@@ -24,7 +23,7 @@ ARABIC_DIGITS = "١.٠.٠"  # Unicode-Ziffern: nur ASCII-Ziffern gelten
 
 @pytest.fixture
 def client(store: Store, factory: FakeFactory):
-    manager = ProjectManager(store, serial_factory=factory, retry_interval=0.05)
+    manager = make_manager(store, factory)
     with TestClient(create_app(manager), raise_server_exceptions=False) as c:
         yield c
 
@@ -268,4 +267,5 @@ def test_headers_on_openapi_and_docs(client: TestClient) -> None:
 
 def test_status_has_no_api_version(client: TestClient) -> None:
     body = client.get("/api/status").json()
-    assert body == {"version": __version__, "projects": []}
+    assert set(body) == {"version", "projects", "connections"} and body["version"] == __version__
+    assert [p["name"] for p in body["projects"]] == ["Unknown"]  # nur das System-Projekt

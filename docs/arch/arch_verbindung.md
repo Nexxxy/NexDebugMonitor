@@ -10,36 +10,36 @@ Ist-Stand: wie `link.py` den COM-Port besitzt, öffnet, liest, freigibt und
 wieder verbindet. Die verbindlichen Zustände und Endpunkte stehen in
 [[spec_rest#Port-Zustände]]; Überblick über die Module in [[arch_system]].
 
-Jedes Projekt besitzt genau **einen** `Link` mit eigenem Worker-Thread,
-Zustand und Lease; mehrere COM-Ports laufen so parallel und unabhängig
-voneinander. Der `Monitor` des Projekts ist der `LinkListener` seines Links
-(`Monitor(store, project, serial_factory, retry_interval, clock)`, `project` ist
-der Datensatz mit `id`, `name`, `port`, `baud`, `created`); die
-Port-Konflikt-Prüfung zwischen Projekten liegt nicht im Link, sondern im
-`ProjectManager` ([[arch_api#Projektverwaltung]]). Wird ein Projekt auf eine
-andere `id` umgeschlüsselt, schließt der Manager den `Monitor` samt Link und
-baut beides unter der neuen `id` neu auf; der Port öffnet dann neu, eine
-laufende Freigabe endet.
+Jeder Port, den mindestens ein Projekt einträgt, besitzt genau **einen** `Link`
+mit eigenem Worker-Thread, Zustand und Lease — der Link gehört dem Port, nicht
+einem Projekt; mehrere COM-Ports laufen so parallel und unabhängig voneinander.
+Den `Link` hält eine `Connection` und ist sein `LinkListener`: Sie ordnet die
+Zeilen einem Projekt zu und kennt Identität und Zuordnung des Boards
+([[arch_verbindung_geraete]]). Anlegen und Schließen der Verbindungen ist Sache
+des `ProjectManager` ([[arch_api_projekte]]). Wird ein Projekt auf eine andere
+`id` umgeschlüsselt, bleiben die Verbindungen offen; Zuordnung und Sitzungen
+folgen der neuen `id`.
 
 ## Module
 
 | Teil | Aufgabe |
 |---|---|
-| `Link` | Worker-Thread, Zustandsautomat, Kommandos |
+| `Link` | Worker-Thread, Zustandsautomat, Kommandos; Konstruktor `Link(listener, port, baud, serial_factory, retry_interval, clock, port_lister)` |
 | `open_serial(port, baud)` | öffnet den Port ohne DTR/RTS zu setzen |
 | `SerialFactory` | `(port, baud) -> Serial`; austauschbar, die Tests setzen ein `FakeSerial` ein |
-| `LinkListener` | Protokoll der Rückrufe: `link_opened`, `link_closed`, `link_data`, `link_idle`, `link_event` |
+| `PortLister`, `system_ports()` | liefert die Namen der Ports, die das System gerade kennt (`serial.tools.list_ports`); austauschbar |
+| `LinkListener` | Protokoll der Rückrufe: `link_opened`, `link_closed`, `link_data`, `link_idle`, `link_event`, `link_port_vanished` |
 | `LinkStatus` | unveränderlicher Schnappschuss des Zustands für Leser anderer Threads |
 | `LinkError` | Fehler einer Operation mit API-Fehlercode (`port_not_connected`, `no_port_configured`, `port_released`, `internal`) |
 
 ## Worker-Thread und Kommandos
 
 Ein einziger Worker-Thread (`dbgmon-link`) besitzt das Serial-Objekt.
-`release`, `acquire`, `configure`, `drop_port`, `send`, `reset` und `stop` anderer Threads
-laufen als Kommando über eine Queue; jeder Aufruf liefert ein
-`concurrent.futures.Future`. Dadurch greifen nie zwei Threads gleichzeitig
-auf den Port zu, und `release` antwortet erst, wenn der Port wirklich
-geschlossen ist.
+`release`, `acquire`, `configure`, `drop_port`, `identify`, `send`, `reset` und
+`stop` anderer Threads laufen als Kommando über eine Queue; jeder Aufruf
+liefert ein `concurrent.futures.Future`. Dadurch greifen nie zwei Threads
+gleichzeitig auf den Port zu, und `release` antwortet erst, wenn der Port
+wirklich geschlossen ist.
 
 Die Schleife des Workers:
 
@@ -75,12 +75,29 @@ API markiert ihn in `/api/ports` als `in_use`).
 | `configure` ohne Port (nur Baudrate eines Projekts ohne Port) | Baudrate setzen, `no_port` |
 | `drop_port` | Port schließen und entfernen: `system`-Zeile „Port COM3 removed“ (oder der übergebene Text), `last_error` leer, `no_port`; eine laufende Freigabe endet. Hatte der Link keinen Port, ändert sich nur die Baudrate (keine Zeile) |
 | `drop_port` mit `refuse_released` | im Zustand `released` keine Änderung, `LinkError port_released`; die Prüfung läuft im Worker-Thread, ein gleichzeitiges `release` kann also nicht dazwischenkommen |
+| `identify` | Port schließen (`link_closed`), Zustand `identifying`, der Leser läuft im Worker-Thread, danach `connecting` und sofort ein Öffnungsversuch — auch wenn das Lesen scheitert; `last_error` leer. Im Zustand `released` `LinkError port_released`, ohne Port `no_port_configured` |
+| `send`/`reset` im Zustand `identifying` | sofort `LinkError port_not_connected`, ohne hinter dem Lesen zu warten; andere Kommandos warten, bis der Leser fertig ist |
 | `stop` | Schleife beenden, Port schließen; noch offene Futures enden mit `LinkError internal` |
 
 `release` ist auch im Zustand `connecting` möglich (es gibt dann nur nichts
 zu schließen). Ohne konfigurierten Port ist `release` mit `port`-Filter eine
 Antwort `false`, sonst `LinkError no_port_configured`; ein Link ohne Port
 wird nie `released`.
+
+## Port-Präsenz
+
+Ob der Port noch in der Port-Liste des Systems steht (`port_lister`, Vergleich
+ohne Beachtung der Schreibweise), prüft der Link nach einem Lesefehler
+(Verbindung verloren), nach jedem gescheiterten Öffnen und während einer
+Freigabe höchstens einmal je Sekunde. Fehlt der Port, ruft der Link
+`link_port_vanished()` — einmal je Verschwinden; sobald der Port wieder in der
+Liste steht oder sich öffnen lässt, ist der Rückruf wieder scharf. Am Anfang gilt der Port als
+vorhanden: Fehlt er schon beim Start, kommt der Rückruf beim ersten
+gescheiterten Öffnen. URL-Ports (`://`) verschwinden nie. Ein Neu-Öffnen mit
+anderer Baudrate (gleicher Port) ist kein Verschwinden; ein anderer Port macht
+den Rückruf wieder scharf. Ist die Port-Liste nicht lesbar, folgert der Link
+nichts. Was das Verschwinden für Identität und Zuordnung bedeutet:
+[[arch_verbindung_geraete#Identität]].
 
 ## Öffnen
 
@@ -101,21 +118,23 @@ nicht zurück. Ein Port-Name mit `://` (z. B. `loop://`) geht über
   entsteht erst über die Boot-Erkennung des Parsers
   ([[arch_protokoll#Boot-Erkennung]]).
 
-## Ereignisse an den Monitor
+## Ereignisse an die Verbindung
 
-Der Link ruft den `LinkListener` (der `Monitor` des Projekts) im
+Der Link ruft den `LinkListener` (die `Connection` des Ports) im
 Worker-Thread. Jeder Rückruf, der Zeilen oder Sitzungen erzeugt, läuft unter
-der Sperre des Monitors; dieselbe Sperre hält `clear`, sodass Clear, ein
+der Sperre der Verbindung; dieselbe Sperre hält `clear`, sodass Clear, ein
 Sitzungswechsel und eine Zeile nie ineinandergreifen
-([[arch_protokoll#Clear]]).
+([[arch_protokoll#Clear]]). Fehler in einem Rückruf werden protokolliert und
+beenden den Worker-Thread nicht.
 
-| Rückruf | Wirkung im Monitor |
+| Rückruf | Wirkung in der Verbindung |
 |---|---|
-| `link_opened` | Parser zurücksetzen, Sitzung `connect` anlegen |
-| `link_data` | Bytes in den Parser, fertige Zeilen speichern |
-| `link_idle` | Teilzeilen-Timeout des Parsers prüfen |
-| `link_closed` | angefangene Zeile als Teilzeile abschließen |
-| `link_event` | `system`-Zeile schreiben (Level `info` oder `warn`); bei Zustandswechsel zusätzlich Status melden |
+| `link_opened` | Parser zurücksetzen; ohne Zuordnung den RAM-Puffer starten; Sitzung `connect` anlegen |
+| `link_data` | Bytes in den Parser, fertige Zeilen ans Routing-Ziel |
+| `link_idle` | Teilzeilen-Timeout des Parsers und die Fristen des Puffers prüfen |
+| `link_closed` | angefangene Zeile als Teilzeile abschließen, Puffer schreiben |
+| `link_event` | `system`-Zeile (Level `info` oder `warn`) ans Routing-Ziel; bei Zustandswechsel zusätzlich Status melden |
+| `link_port_vanished` | Identität und Zuordnung zurücksetzen ([[arch_verbindung_geraete#Identität]]) |
 
 Die `system`-Zeilen sind der Text der Zustandswechsel („State
 connected: COM3 opened at 115200 baud“, „Cannot open port COM3: …“,
@@ -124,9 +143,11 @@ connected: COM3 opened at 115200 baud“, „Cannot open port COM3: …“,
 ## Board identifizieren
 
 `identify.py` liest die MAC eines ESP32 über `esptool`; es kennt weder
-`Link` noch Daemon und ist noch an keine Verbindung, keinen Server und keine
-CLI angeschlossen. Der Aufrufer gibt den Port selbst frei
-(`release`) und holt ihn anschließend zurück (`acquire`).
+`Link` noch Daemon. `Link.identify(reader, timeout_s)` ruft den Leser im
+Worker-Thread, nachdem es den Port geschlossen hat, und öffnet ihn danach
+wieder; die `Connection` wertet das Ergebnis aus
+([[arch_verbindung_geraete#Identität]]). Server und CLI rufen es noch nicht auf
+([[plan_geraete]]).
 
 | Teil | Aufgabe |
 |---|---|

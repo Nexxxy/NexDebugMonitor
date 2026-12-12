@@ -1,29 +1,32 @@
+"""Monitor eines Projekts im Verbund mit seiner Verbindung (Manager gestartet, Port zugeordnet)."""
+
 from __future__ import annotations
 
 import pytest
 
-from conftest import FakeFactory, wait_until
-from dbgmon.link import LinkError
+from conftest import FakeFactory, assign, wait_until
+from dbgmon.errors import ProjectError
 from dbgmon.monitor import Monitor
+from dbgmon.projects import ProjectManager
 from dbgmon.store import LineFilter, Store
 
 PROJECT_KEYS = {
     "id", "name", "state", "state_since", "port", "baud", "session", "last_id",
-    "lease_remaining_s", "last_error", "created",
+    "lease_remaining_s", "last_error", "created", "system", "devices", "board", "board_owner",
 }
 
 
 @pytest.fixture
-def monitor(store: Store, factory: FakeFactory):
-    project = store.create_project("wetter", "COM3")
-    m = Monitor(store, project, serial_factory=factory, retry_interval=0.05)
+def monitor(manager: ProjectManager):
+    manager.start()
+    manager.create("wetter", "COM3")
+    m = manager.get("wetter")
     events: list[tuple[str, dict]] = []
     m.add_listener(lambda kind, payload: events.append((kind, payload)))
     m.events = events  # type: ignore[attr-defined]
-    m.start()
-    wait_until(lambda: m.status()["state"] == "connected")
-    yield m
-    m.stop()
+    assign(manager, "COM3", m.project_id)
+    wait_until(lambda: m.status()["session"] == 1)
+    return m
 
 
 def _texts(m: Monitor, source: str | None = None) -> list[str]:
@@ -31,25 +34,34 @@ def _texts(m: Monitor, source: str | None = None) -> list[str]:
     return [x["text"] for x in m.store.query_lines(flt, last=1000)[0]]
 
 
+def _parser(manager: ProjectManager):
+    conn = manager.connection("COM3")
+    assert conn is not None
+    return conn.parser
+
+
 def test_connect_starts_session(monitor: Monitor, store: Store) -> None:
     st = monitor.status()
     assert set(st) == PROJECT_KEYS
     assert st["id"] == monitor.project_id and st["name"] == "wetter" and st["created"]
     assert st["session"] == 1 and st["port"] == "COM3" and st["last_error"] is None
+    assert st["system"] is False and st["devices"] == []
+    assert st["board"] == "own" and st["board_owner"] is None
     sess = store.get_session(monitor.project_id, 1)
     assert sess["reason"] == "connect" and sess["port"] == "COM3"
     system = _texts(monitor, "system")
-    assert system[0].startswith("Daemon started")
+    assert system[0] == "Project created, port COM3 at 115200 baud"
     assert "Session 1 started (connect)" in system
-    assert any(t.startswith("State connected") for t in system)
+    wait_until(lambda: any(t.startswith("State connected") for t in _texts(monitor, "system")))
+    assert "Board unknown on COM3 assigned (select)" in system
 
 
 def test_device_lines_and_rom_reset(monitor: Monitor, store: Store, factory: FakeFactory) -> None:
-    factory.current.inject(b"\x1b[0;34m53120 ] MQTT reconnect failed\r\nrst:0x1 (POWERON_RESET)\r\n")
+    factory.port("COM3").inject(b"\x1b[0;34m53120 ] MQTT reconnect failed\r\nrst:0x1 (POWERON_RESET)\r\n")
     wait_until(lambda: monitor.status()["session"] == 2)
     wait_until(lambda: "rst:0x1 (POWERON_RESET)" in _texts(monitor, "device"))
     lines = store.query_lines(LineFilter(project=monitor.project_id), last=1000)[0]
-    warn = next(x for x in lines if x["level"] == "warn")
+    warn = next(x for x in lines if x["level"] == "warn" and x["source"] == "device")
     assert warn["session"] == 1 and warn["device_ms"] == 53120
     rst = next(x for x in lines if x["text"].startswith("rst:"))
     sysline = next(x for x in lines if x["text"] == "Session 2 started (rom_reset)")
@@ -58,7 +70,9 @@ def test_device_lines_and_rom_reset(monitor: Monitor, store: Store, factory: Fak
 
 
 def test_boot_marker_reason_stored(monitor: Monitor, store: Store, factory: FakeFactory) -> None:
-    factory.current.inject(b"\x1b[0;32m70000 ] laeuft\n\x1b[0;32m31 ] #NEXLOG BOOT reason=ESP_RST_PANIC\n")
+    factory.port("COM3").inject(
+        b"\x1b[0;32m70000 ] laeuft\n\x1b[0;32m31 ] #NEXLOG BOOT reason=ESP_RST_PANIC\n"
+    )
     wait_until(lambda: monitor.status()["session"] == 2)
     sess = store.get_session(monitor.project_id, 2)
     assert sess["reason"] == "boot_marker" and sess["boot_reason"] == "ESP_RST_PANIC"
@@ -66,46 +80,54 @@ def test_boot_marker_reason_stored(monitor: Monitor, store: Store, factory: Fake
 
 
 def test_partial_line_via_idle_tick(monitor: Monitor, factory: FakeFactory) -> None:
-    factory.current.inject(b"prompt> ")
+    factory.port("COM3").inject(b"prompt> ")
     wait_until(lambda: "prompt> " in _texts(monitor, "device"), timeout=2)
     line = monitor.store.query_lines(LineFilter(project=monitor.project_id, sources=("device",)))[0][-1]
     assert line["partial"] is True
 
 
-def test_release_flushes_partial_and_logs(monitor: Monitor, factory: FakeFactory) -> None:
-    factory.current.inject(b"halb")
-    wait_until(lambda: monitor.parser.pending)
-    assert monitor.release(30) is True
+def test_release_flushes_partial_and_logs(
+    monitor: Monitor, manager: ProjectManager, factory: FakeFactory
+) -> None:
+    factory.port("COM3").inject(b"halb")
+    wait_until(lambda: _parser(manager).pending)
+    result = manager.release("wetter", None, 30)
+    assert result["released"] is True and result["project"] == monitor.project_id
     assert "halb" in _texts(monitor, "device")
     st = monitor.status()
     assert st["state"] == "released" and st["lease_remaining_s"] > 0
-    assert any(k == "status" and p["state"] == "released" for k, p in monitor.events)
+    wait_until(lambda: any(k == "status" and p["state"] == "released" for k, p in monitor.events))
 
 
 def test_send_and_mark(monitor: Monitor, factory: FakeFactory) -> None:
     n, line = monitor.send("status")
     assert n == 8 and line["source"] == "host" and line["text"] == "status"
-    assert bytes(factory.current.written) == b"status\r\n"
+    assert bytes(factory.port("COM3").written) == b"status\r\n"
     mark = monitor.mark("Test X startet")
     assert mark["source"] == "host" and mark["session"] == 1
     assert ("line", mark) in monitor.events
 
 
-def test_configure_persists_in_project(monitor: Monitor, store: Store) -> None:
-    st = monitor.configure(baud=921600)
-    assert st["baud"] == 921600 and st["state"] == "connected"
+def test_baud_change_reopens(monitor: Monitor, manager: ProjectManager, store: Store) -> None:
+    st = manager.update("wetter", baud=921600)
+    assert st["baud"] == 921600
     assert store.get_project(monitor.project_id)["baud"] == 921600
-    assert st["session"] == 2  # Wiederöffnen beginnt eine neue Sitzung
+    conn = manager.connection("COM3")
+    assert conn is not None and conn.link.status().baud == 921600
+    wait_until(lambda: monitor.status()["session"] == 2)  # Wiederöffnen beginnt eine neue Sitzung
+    assert store.get_session(monitor.project_id, 2)["reason"] == "connect"
 
 
-def test_clear_while_connected_starts_session_1(monitor: Monitor, store: Store, factory: FakeFactory) -> None:
-    factory.current.inject(b"rst:0x1 (POWERON_RESET)\r\nhalb")
-    wait_until(lambda: monitor.status()["session"] == 2 and monitor.parser.pending)
+def test_clear_while_connected_starts_session_1(
+    monitor: Monitor, manager: ProjectManager, store: Store, factory: FakeFactory
+) -> None:
+    factory.port("COM3").inject(b"rst:0x1 (POWERON_RESET)\r\nhalb")
+    wait_until(lambda: monitor.status()["session"] == 2 and _parser(manager).pending)
     monitor.events.clear()
 
-    lines, sessions = monitor.clear()
-    assert sessions == 2 and lines > 0
-    assert not monitor.parser.pending  # angefangene Zeile verworfen
+    result = manager.clear("wetter")
+    assert result["cleared"]["sessions"] == 2 and result["cleared"]["lines"] > 0
+    assert not _parser(manager).pending  # angefangene Zeile verworfen
     assert monitor.status()["session"] == 1
     sess = store.get_session(monitor.project_id, 1)
     assert sess["reason"] == "clear" and sess["port"] == "COM3"
@@ -114,26 +136,28 @@ def test_clear_while_connected_starts_session_1(monitor: Monitor, store: Store, 
     assert kinds[0] == "cleared"  # vor den Zeilen der neuen Sitzung
     assert "status" in kinds
 
-    factory.current.inject(b"weiter\r\n")
+    factory.port("COM3").inject(b"weiter\r\n")
     wait_until(lambda: "weiter" in _texts(monitor, "device"))
     assert _texts(monitor, "device") == ["weiter"]  # nichts von "halb"
 
 
-def test_clear_while_released_waits_for_connect(monitor: Monitor, store: Store) -> None:
-    monitor.release(30)
-    lines, sessions = monitor.clear()
-    assert sessions == 1 and lines > 0
+def test_clear_while_released_waits_for_connect(
+    monitor: Monitor, manager: ProjectManager, store: Store
+) -> None:
+    manager.release("wetter", None, 30)
+    result = manager.clear("wetter")
+    assert result["cleared"]["sessions"] == 1 and result["cleared"]["lines"] > 0
     assert monitor.status()["session"] is None
     assert _texts(monitor) == []
-    monitor.acquire()
+    manager.acquire("wetter", None)
     wait_until(lambda: monitor.status()["session"] == 1)
     assert store.get_session(monitor.project_id, 1)["reason"] == "connect"
 
 
 def test_closed_monitor_rejects_operations(monitor: Monitor) -> None:
     monitor.close()
-    with pytest.raises(LinkError) as exc:
+    with pytest.raises(ProjectError) as exc:
         monitor.mark("x")
     assert exc.value.code == "not_found"
-    with pytest.raises(LinkError):
-        monitor.clear()
+    with pytest.raises(ProjectError):
+        monitor.send("x")

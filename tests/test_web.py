@@ -15,9 +15,10 @@ import subprocess
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import FakeFactory, wait_until
+from conftest import FakeFactory, assign, wait_until
 from dbgmon.projects import ProjectManager
 from dbgmon.server import WEB_DIR, create_app
+from dbgmon.store import UNKNOWN_ID
 
 APP_JS = WEB_DIR / "app.js"
 
@@ -46,7 +47,8 @@ def two(manager: ProjectManager, factory: FakeFactory):
     a = manager.create("a", "COM3")
     b = manager.create("b", "COM4")
     with TestClient(create_app(manager)) as c:
-        wait_until(lambda: len(factory.opened) == 2)
+        assign(manager, "COM3", a["id"])
+        assign(manager, "COM4", b["id"])
         yield c, a["id"], b["id"], factory
 
 
@@ -336,7 +338,7 @@ def test_ui_calls_against_daemon(two) -> None:
 
     # Start: /api/status mit version und projects (id, name, state …)
     st = c.get("/api/status").json()
-    assert st["version"] and [p["name"] for p in st["projects"]] == ["a", "b"]
+    assert st["version"] and [p["name"] for p in st["projects"]] == ["Unknown", "a", "b"]
     used_fields = {"id", "name", "state", "port", "baud", "session", "last_id", "lease_remaining_s"}
     assert used_fields <= set(st["projects"][0])
     assert c.get("/api/projects").json()["projects"] == st["projects"]
@@ -367,8 +369,8 @@ def test_ui_calls_against_daemon(two) -> None:
     assert c.patch(f"/api/projects/{a}", json={"baud": 9600}).json()["baud"] == 9600
     err = c.patch(f"/api/projects/{a}", json={"name": "b"})
     assert err.status_code == 409 and err.json()["error"]["code"] == "name_taken"
-    err = c.post("/api/projects", json={"name": "c", "port": "COM4"})
-    assert err.status_code == 409 and err.json()["error"]["code"] == "port_in_use"
+    err = c.post("/api/projects", json={"name": "c", "port": "COM4", "take_over": True})
+    assert err.status_code == 400 and err.json()["error"]["code"] == "invalid_param"
 
     # Löschen: Stream bekommt project_deleted, Liste enthält das Projekt nicht mehr
     with c.websocket_connect(f"/api/stream?project={a}") as ws:
@@ -377,7 +379,7 @@ def test_ui_calls_against_daemon(two) -> None:
         kinds = []
         while "project_deleted" not in kinds:
             kinds.append(ws.receive_json()["type"])
-    assert [p["id"] for p in c.get("/api/projects").json()["projects"]] == [b]
+    assert [p["id"] for p in c.get("/api/projects").json()["projects"]] == [UNKNOWN_ID, b]
 
     # Stream für ein unbekanntes Projekt: error not_found (UI wechselt dann das Projekt)
     with c.websocket_connect(f"/api/stream?project={a}") as ws:
@@ -409,20 +411,7 @@ def test_ui_project_id_calls_against_daemon(two) -> None:
     assert [p["name"] for p in projects if p["id"] == new] == ["a"]
 
 
-def test_ui_port_taken_against_daemon(two) -> None:
-    """port_taken im Strom des gezeigten Projekts; ``by.id`` steht danach in der Projektliste."""
-    c, a, _b, _factory = two
-    with c.websocket_connect(f"/api/stream?project={a}") as ws:
-        assert ws.receive_json()["type"] == "status"
-        new = c.post("/api/projects", json={"name": "neu", "port": "COM3", "take_over": True}).json()
-        msg = ws.receive_json()
-        while msg["type"] != "port_taken":
-            msg = ws.receive_json()
-    assert msg["port"] == "COM3" and msg["by"] == {"id": new["id"], "name": "neu"}
-    assert new["id"] in [p["id"] for p in c.get("/api/projects").json()["projects"]]
-
-
 def test_status_without_projects(client: TestClient) -> None:
-    """Leerzustand: /api/status liefert eine leere Projektliste."""
+    """Leerzustand: /api/status liefert nur das System-Projekt Unknown."""
     st = client.get("/api/status").json()
-    assert st["projects"] == [] and st["version"]
+    assert [p["name"] for p in st["projects"]] == ["Unknown"] and st["version"]

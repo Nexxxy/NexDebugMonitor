@@ -19,8 +19,10 @@ src/dbgmon/
   link.py      serielle Verbindung (Worker-Thread)
   store.py     SQLite: Projekte, Zeilen, Sitzungen, Geräte
   identify.py  MAC eines ESP32 über esptool lesen (Subprozess)
-  monitor.py   verbindet Link, Parser und Store eines Projekts, verteilt Ereignisse
-  projects.py  ProjectManager: alle Projekte (je ein Monitor), Clear, Umschlüsseln, Ereignisverteilung
+  errors.py    ProjectError: Fehler der Projekt- und Verbindungsverwaltung mit API-Code
+  connection.py  Connection: eine Verbindung je Port (Link, Parser, Identität, Zuordnung, Routing, RAM-Puffer)
+  monitor.py   Verlauf eines Projekts: schreibt Zeilen und Sitzungen, verteilt Ereignisse
+  projects.py  ProjectManager: alle Projekte (je ein Monitor) und alle Verbindungen, Clear, Umschlüsseln, Ereignisverteilung
   projectfile.py  Projekt-id (UUID-Prüfung) und Projekt-Datei .dbgmon.json (nur Standardbibliothek)
   server.py    FastAPI-App: REST, WebSocket, Web-UI
   client.py    HTTP-Client der CLI (nur Standardbibliothek)
@@ -44,11 +46,13 @@ kill.ps1       Daemon beenden (Windows PowerShell 5.1)
 | Modul | Aufgabe | Details |
 |---|---|---|
 | `parser.py` | zerlegt den Byte-Strom in Zeilen, erkennt Level, `device_ms` und Sitzungsbeginn | [[arch_protokoll]] |
-| `link.py` | besitzt den COM-Port: Öffnen, Lesen, Wiederverbinden, Freigabe-Lease, Senden, Reset | [[arch_verbindung]] |
-| `store.py` | SQLite-History: Projekte, Zeilen, Sitzungen, Geräte (MAC je Projekt), Abfragen mit Filtern, Clear | [[arch_history]] |
-| `identify.py` | liest MAC und Chip-Typ eines ESP32 über `python -m esptool read-mac` (Subprozess mit Zeitlimit); austauschbarer Leser für Tests; von Server, Monitor und CLI noch nicht aufgerufen | [[arch_verbindung#Board identifizieren]] |
-| `monitor.py` | `Monitor` (einer je Projekt): verbindet Link, Parser und Store; schreibt `system`-, `host`- und `device`-Zeilen, legt Sitzungen an, führt Clear aus und verteilt Ereignisse an Listener | [[arch_protokoll#Sitzungen anlegen]], [[arch_verbindung#Ereignisse an den Monitor]] |
-| `projects.py` | `ProjectManager`: besitzt den gemeinsamen `Store` und je Projekt einen `Monitor`; legt Projekte an (auch mit vorgegebener `id`, idempotent über `ensure`), ändert und löscht sie, schlüsselt ein Projekt auf eine andere `id` um, prüft Namen, `id`s und Port-Konflikte, führt Clear aus und verteilt die Ereignisse aller Monitore als `(project_id, kind, payload)` | [[arch_api#Projektverwaltung]] |
+| `link.py` | besitzt den COM-Port: Öffnen, Lesen, Wiederverbinden, Freigabe-Lease, Senden, Reset, Identifizieren (Port für `esptool` räumen), Port-Präsenz | [[arch_verbindung]] |
+| `store.py` | SQLite-History: Projekte (auch das System-Projekt `Unknown`), Zeilen, Sitzungen, Geräte (MAC je Projekt), Abfragen mit Filtern, Clear, Zeilen zwischen Projekten verschieben | [[arch_history]] |
+| `identify.py` | liest MAC und Chip-Typ eines ESP32 über `python -m esptool read-mac` (Subprozess mit Zeitlimit); austauschbarer Leser für Tests; der `Link` ruft ihn, Server und CLI noch nicht | [[arch_verbindung#Board identifizieren]] |
+| `errors.py` | `ProjectError` mit API-Fehlercode und optionalen `details` | [[arch_api#Fehlerbehandlung]] |
+| `connection.py` | `Connection` (eine je Port, den ein Projekt einträgt): besitzt den `Link` als `LinkListener` und den `LineParser`, hält Identität (`unknown`/`identifying`/`known`/`failed`) und Zuordnung zu einem Projekt, verteilt `device`- und `system`-Zeilen ans Routing-Ziel (zugeordnetes Projekt, sonst `Unknown`), puffert sie bis zur Zuordnung im RAM und verschiebt sie danach aus `Unknown` | [[arch_verbindung_geraete]] |
+| `monitor.py` | `Monitor` (einer je Projekt, auch `Unknown`): der Verlauf des Projekts; schreibt `host`-Zeilen und Projektmeldungen, nimmt Sitzungen und die Zeilen seiner Verbindungen entgegen, baut das `Project`-Objekt und verteilt Ereignisse an Listener; kennt keinen Link | [[arch_protokoll#Sitzungen anlegen]], [[arch_verbindung_geraete#Aufbau]] |
+| `projects.py` | `ProjectManager`: besitzt den gemeinsamen `Store`, je Projekt einen `Monitor` und je Port eine `Connection`; legt Projekte an (auch mit vorgegebener `id`, idempotent über `ensure`), ändert und löscht sie, schlüsselt ein Projekt auf eine andere `id` um, prüft Namen und `id`s, führt Clear, Port-Freigabe und Zuordnung aus und verteilt die Ereignisse aller Monitore als `(project_id, kind, payload)` | [[arch_api_projekte]] |
 | `projectfile.py` | `canonical_uuid` (kanonische UUID prüfen, kleinschreiben), Suchen, Lesen und Schreiben der Projekt-Datei `.dbgmon.json`; kennt weder Daemon noch Netz | [[arch_api#CLI]] |
 | `server.py` | FastAPI-App: REST, `wait`, WebSocket-Strom, statische Web-UI | [[arch_api#Server]] |
 | `client.py` | HTTP-Client der CLI | [[arch_api#Client]] |
@@ -59,16 +63,23 @@ kill.ps1       Daemon beenden (Windows PowerShell 5.1)
 
 ### Abhängigkeitsrichtung
 
-- `parser` und `link` importieren nichts aus dem Paket (`link` nutzt nur
-  pyserial).
+- `parser` importiert nichts aus dem Paket; `link` nur `identify` (Typen des
+  Lesers) und nutzt sonst pyserial.
 - `store` kennt nur die Level-Liste des Parsers.
 - `identify` ist unabhängig vom Rest; es nutzt nur die Standardbibliothek
   und startet `esptool` (Abhängigkeit des Pakets, `uv sync` installiert es)
   als Subprozess.
-- `monitor` baut auf `link`, `parser` und `store` auf.
-- `projects` baut auf `monitor`, `link` und `store` auf.
-- `server` baut auf `projects` auf (und nutzt `monitor`, `LinkError`, die
-  Level-Regeln des Parsers sowie `store`).
+- `errors` ist unabhängig vom Rest.
+- `monitor` baut auf `store`, `errors`, `link` (Zustandskonstanten) und
+  `connection` (eine Zeitkonstante) auf; den `ProjectManager` kennt es nur als
+  Typ und fragt ihn zur Laufzeit nach Verbindungen.
+- `connection` baut auf `link`, `parser`, `identify`, `store` und `errors` auf
+  und fragt den `ProjectManager` (nur als Typ importiert) nach Monitoren,
+  Projektverweisen und Baudrate.
+- `projects` baut auf `connection`, `monitor`, `link`, `identify` und `store`
+  auf.
+- `server` baut auf `projects` auf (und nutzt `monitor`, `errors`,
+  `LinkError`, die Level-Regeln des Parsers sowie `store`).
 - `projectfile` ist unabhängig vom Rest (nur Standardbibliothek); `projects`
   nutzt es für die `id`-Prüfung, `cli` für die Projekt-Datei.
 - `apiinfo` ist unabhängig vom Rest; `libcore` nutzt davon nur die Pfade der
@@ -82,14 +93,17 @@ kill.ps1       Daemon beenden (Windows PowerShell 5.1)
 ## Datenfluss
 
 ```
-Board <-> pyserial <-> Link (Worker-Thread je Projekt)
+Board <-> pyserial <-> Link (Worker-Thread je Port)
                          | link_data(bytes), link_idle()
                          v
-                      Monitor (je Projekt) --> LineParser --> ParsedLine
+                    Connection (je Port) --> LineParser --> ParsedLine
+                         |  Routing-Ziel: zugeordnetes Projekt, sonst Unknown
+                         v
+                      Monitor (je Projekt)
                          | add_line / start_session
                          v
                        Store (SQLite, gemeinsam)
-                         | ("line", Line), ("status", Project), ("cleared", {})
+                         | ("line", Line), ("status", Project), ("cleared", {}), ("lines_moved", {...})
                          v  Listener des Monitors
                        ProjectManager --> (project_id, kind, payload)
                          v  Listener
@@ -98,21 +112,24 @@ Board <-> pyserial <-> Link (Worker-Thread je Projekt)
                                     Web-UI, dbgmon tail -f
 ```
 
-- **Board nach History:** Der Link eines Projekts liest Bytes und reicht sie
-  an dessen Monitor; der Parser macht Zeilen daraus, der Monitor speichert
-  sie im Store (mit der Projekt-`id`) und meldet jede neue Zeile und jede
-  Status-Änderung an seine Listener.
-- **Mehrere Projekte:** Jedes Projekt hat eigenen Link, Monitor, Parser,
-  Sitzungszähler und Freigabe-Lease; nur der `Store` und der
-  `ProjectManager` sind gemeinsam. Der `ProjectManager` hängt sich als
-  Listener an jeden Monitor und reicht dessen Ereignisse mit der Projekt-`id`
-  weiter.
+- **Board nach History:** Der Link eines Ports liest Bytes und reicht sie an
+  seine Verbindung; der Parser macht Zeilen daraus, die Verbindung gibt sie an
+  den Monitor des Routing-Ziels — das Projekt, dem das Board gehört, sonst
+  `Unknown` —, der sie im Store speichert (mit der Projekt-`id`) und jede neue
+  Zeile und jede Status-Änderung an seine Listener meldet. Bis die Zuordnung
+  feststeht, hält die Verbindung die Zeilen kurz im RAM.
+- **Mehrere Projekte, mehrere Ports:** Jeder Port hat eigenen Link, Parser,
+  Identität und Freigabe-Lease, jedes Projekt einen Monitor und seinen
+  Sitzungszähler; mehrere Projekte dürfen denselben Port eintragen und teilen
+  sich dann dessen Verbindung. Nur der `Store` und der `ProjectManager` sind
+  gemeinsam. Der `ProjectManager` hängt sich als Listener an jeden Monitor und
+  reicht dessen Ereignisse mit der Projekt-`id` weiter.
 - **API-Anfragen:** HTTP-Endpunkte lösen die Projektangabe (`project`) in den
   Monitor des Projekts auf, lesen aus dem Store (`lines`, `sessions`, immer
   mit Projekt-Filter) oder rufen Operationen des Monitors auf (`send`,
-  `mark`, `release`, `acquire`, `reset`, `clear`), die als Kommandos an den
-  Link-Thread gehen. Projekte anlegen, ändern und löschen geht über den
-  `ProjectManager`.
+  `mark`, `reset`); `send` und `reset` gehen über die Verbindung des Ports als
+  Kommandos an den Link-Thread. `release`, `acquire` und `clear` führt der
+  `ProjectManager` aus, ebenso Projekte anlegen, ändern und löschen.
 - **Live-Abnehmer:** Der Server ist Listener des `ProjectManager`. Das
   Ereignis weckt die Wartenden (`wait`, WebSocket) **dieses** Projekts; die
   lesen die neuen Zeilen dann selbst aus dem Store
@@ -124,17 +141,21 @@ Board <-> pyserial <-> Link (Worker-Thread je Projekt)
 
 | Thread | Aufgabe |
 |---|---|
-| Link-Worker `dbgmon-link` (einer je Projekt) | einziger Besitzer des Serial-Objekts seines Projekts; liest, führt Kommandos aus; ruft den Monitor als Listener auf, schreibt also Zeilen in den Store |
+| Link-Worker `dbgmon-link` (einer je Port) | einziger Besitzer des Serial-Objekts seines Ports; liest, führt Kommandos aus; ruft die `Connection` als Listener auf, schreibt also Zeilen in den Store |
 | asyncio-Event-Loop (uvicorn) | `async`-Endpunkte (`wait`, WebSocket), der `Hub` |
 | Threadpool | synchrone Endpunkte (`def`) und Store-Lesezugriffe der `async`-Endpunkte |
 
 - Operationen anderer Threads am Port laufen als Kommando über eine Queue
-  an den Link-Worker des Projekts ([[arch_verbindung#Worker-Thread und Kommandos]]).
-- Der `Monitor` serialisiert Sitzungswechsel, Zeilenschreiben und Clear seines
-  Projekts mit einer Sperre, damit eine Sitzung nie zwischen auslösender Zeile
-  und ihrem Beginn aufgeteilt wird. Der `ProjectManager` serialisiert
-  Änderungen an der Projektmenge mit einer eigenen Sperre; der `Store`
-  schreibt unter eigener Sperre ([[arch_history#Verbindungen]]).
+  an den Link-Worker des Ports ([[arch_verbindung#Worker-Thread und Kommandos]]).
+- Die `Connection` serialisiert Routing, Parser, RAM-Puffer und Zuordnung mit
+  einer Sperre; der `Monitor` seine Sitzungswechsel und Zeilen, damit eine
+  Sitzung nie zwischen auslösender Zeile und ihrem Beginn aufgeteilt wird. Der
+  `ProjectManager` serialisiert Änderungen an der Projektmenge mit einer
+  eigenen Sperre; der `Store` schreibt unter eigener Sperre
+  ([[arch_history#Verbindungen]]). Reihenfolge der Sperren: Manager →
+  Verbindungen → Monitor → Store; die Tabellen der Monitore und Verbindungen
+  sind copy-on-write, damit Link-Threads sie ohne Manager-Sperre lesen können
+  ([[arch_verbindung_geraete#Der ProjectManager und die Verbindungen]]).
 - Ereignisse gelangen aus den Link-Threads (bzw. den API-Threads) über
   `loop.call_soon_threadsafe` in die Event-Loop.
 
@@ -142,18 +163,22 @@ Board <-> pyserial <-> Link (Worker-Thread je Projekt)
 
 1. `dbgmon serve` öffnet den Store (Migration einer älteren Datenbank
    inklusive, [[arch_history#Schema-Version und Migration]]), baut den
-   `ProjectManager` — er legt je gespeichertem Projekt einen `Monitor` an —
+   `ProjectManager` — er legt je gespeichertem Projekt (auch `Unknown`) einen
+   `Monitor` an —
    und richtet die Projekte nach den Argumenten ein: `--project` legt das
    Projekt bei Bedarf an und setzt `--port`/`--baud`; ohne Projekt in der DB
    entsteht `default`. Danach baut `serve` die App.
 2. uvicorn startet auf `127.0.0.1`. Im Lifespan der App wird der Hub an
    die Event-Loop gebunden, der Server als Listener des `ProjectManager`
-   registriert und der `ProjectManager` gestartet: je Projekt eine
-   `system`-Zeile „Daemon started, …“, dann dessen Link-Thread. Projekte,
-   die später entstehen, starten sofort („Project created, …“).
+   registriert und der `ProjectManager` gestartet: je Projekt (ohne
+   `Unknown`) eine `system`-Zeile „Daemon started, …“, dann je eingetragenem
+   Port eine Verbindung mit ihrem Link-Thread. Projekte, die später entstehen,
+   starten sofort („Project created, …“); ein neuer Port bekommt seine
+   Verbindung, ein Port ohne Projekt verliert sie.
 3. Beim Beenden entfernt der Lifespan den Listener und stoppt den
    `ProjectManager`; jeder Link-Worker schließt seinen Port, eine
-   angefangene Zeile wird als Teilzeile abgeschlossen. Das Beenden löst
+   angefangene Zeile wird als Teilzeile abgeschlossen und ein offener
+   RAM-Puffer geschrieben. Das Beenden löst
    Strg+C oder `POST /api/shutdown` aus; letzteres schreibt je Projekt eine
    `system`-Zeile und fährt geordnet herunter, mit Notbremse nach 15 s
    ([[arch_api#Beenden]]). Danach schließt `serve` den Store.
@@ -243,7 +268,7 @@ der Test übersprungen.
 
 ## Grenzen
 
-- Mehrere Projekte und damit mehrere COM-Ports laufen parallel, aber je
-  Projekt genau ein Board an einem seriellen Port; kein LAN/Telnet.
+- Mehrere COM-Ports laufen parallel, je Port eine Verbindung mit einem Board;
+  mehrere Projekte dürfen denselben Port eintragen. Kein LAN/Telnet.
 - API und UI nur auf `127.0.0.1`, ohne Authentifizierung.
 - Die History wächst unbegrenzt ([[plan_mvp#Offene Entscheidungen]]).

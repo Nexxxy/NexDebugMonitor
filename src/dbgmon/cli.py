@@ -58,7 +58,7 @@ from .projectfile import (
     read_project_file,
     write_project_file,
 )
-from .store import SOURCES
+from .store import SOURCES, UNKNOWN_ID
 
 if TYPE_CHECKING:
     from .projects import ProjectManager
@@ -401,7 +401,7 @@ def _missing_project_message(alternative: str) -> str:
         projects = Client().get("/api/projects")["projects"]
     except ClientError:
         return lines[0]  # Daemon nicht erreichbar: nur die Meldung
-    if projects:
+    if any(p.get("id") != UNKNOWN_ID for p in projects):  # das System-Projekt zählt nicht
         lines.append("Existing projects:")
         lines += [f"  {row}" for row in format_projects(projects, with_id=True)]
     else:
@@ -494,7 +494,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         )
         print(f"dbgmon {__version__}: http://127.0.0.1:{args.http_port}  DB: {store.path}", flush=True)
         for mon in manager.monitors:
-            print(f"  Project {mon.name}: {mon.port or '(no port)'}", flush=True)
+            if not mon.system:
+                print(f"  Project {mon.name}: {mon.port or '(no port)'}", flush=True)
         with suppress(KeyboardInterrupt):  # Strg+C beendet den Daemon regulär
             server.run()
         if not server.started:  # z. B. HTTP-Port belegt (wie uvicorn.run)
@@ -511,7 +512,8 @@ def _prepare_projects(
 
     ``--project``: dieses Projekt (anlegen, falls es fehlt) bekommt ``--port``/``--baud``.
     Ohne ``--project``: gibt es kein Projekt, wird ``default`` angelegt; ``--port``/``--baud``
-    gelten dann für das einzige Projekt — bei mehreren ist das ein Fehler mit der Liste.
+    gelten dann für das einzige Projekt — bei mehreren ist das ein Fehler mit der Liste. Das
+    System-Projekt ``Unknown`` zählt dabei nicht mit.
     Ohne ``--port``/``--baud`` übernimmt jedes Projekt seine gespeicherte Konfiguration.
     """
     from .projects import ProjectError
@@ -526,7 +528,7 @@ def _prepare_projects(
             manager.create(project, port, baud)
             return
     else:
-        monitors = manager.monitors
+        monitors = [m for m in manager.monitors if m.project_id != UNKNOWN_ID]  # ohne System-Projekt
         if not monitors:
             manager.create(DEFAULT_PROJECT, port, baud)
             return
@@ -683,7 +685,6 @@ def _add_project(sub: SubParsers) -> None:
     )
     add.add_argument("--port", help="COM port, e.g. COM3")
     add.add_argument("--baud", type=_positive_int, help=f"baud rate (default {DEFAULT_BAUD})")
-    _take_over_flag(add)
 
     upd = _add(psub, "set", "change name, port, baud rate or id of a project", cmd_project_set)
     upd.add_argument("ref", metavar="PROJECT", help="name or UUID of the project")
@@ -698,7 +699,6 @@ def _add_project(sub: SubParsers) -> None:
     port_group.add_argument("--port", help="new COM port, e.g. COM5")
     port_group.add_argument("--no-port", action="store_true", help="remove the port (state no_port)")
     upd.add_argument("--baud", type=_positive_int, help="new baud rate")
-    _take_over_flag(upd)
 
     rm = _add(psub, "rm", "delete a project with all its lines and sessions", cmd_project_rm)
     rm.add_argument("ref", metavar="PROJECT", help="name or UUID of the project")
@@ -718,44 +718,6 @@ def _rekey_hint(name: str, project_id: str) -> str:
     return f"dbgmon project set {_shell_arg(name)} --id {project_id}"
 
 
-TAKE_OVER_HELP = "take the port over from the project that has it configured"
-
-
-def _take_over_flag(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--take-over", action="store_true", help=TAKE_OVER_HELP)
-
-
-def _with_take_over(args: argparse.Namespace, body: dict[str, Any]) -> dict[str, Any]:
-    """``"take_over": true`` nur bei ``--take-over`` (sonst fehlt das Feld)."""
-    return {**body, "take_over": True} if getattr(args, "take_over", False) else body
-
-
-def _port_conflict(exc: ApiError, port: str | None, command: str) -> ApiError:
-    """``port_in_use``: Meldung mit dem haltenden Projekt und dem Befehl mit ``--take-over``."""
-    if exc.code != "port_in_use":
-        return exc
-    held = exc.details.get("held_by") or {}
-    holder = held.get("name") if isinstance(held, dict) else None
-    who = f"project {holder}" if holder else "another project"
-    message = f"Port {port} is already configured in {who} — take it over with: {command} --take-over"
-    return ApiError(exc.status, exc.code, message, exc.details)
-
-
-def _report_taken(project: dict[str, Any]) -> None:
-    taken = project.get("taken_from")
-    if isinstance(taken, dict):
-        _err(f"Port {project.get('port')} taken over from project {taken.get('name')}")
-
-
-def _command_hint(*parts: str | None) -> str:
-    """Befehlsvorschlag aus Teilen (``None`` entfällt, Werte bei Bedarf in Anführungszeichen)."""
-    return " ".join(p for p in parts if p is not None)
-
-
-def _opt(flag: str, value: Any) -> str | None:
-    return None if value is None else f"{flag} {_shell_arg(str(value))}"
-
-
 def _post_project(client: Client, body: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     """``POST /api/projects``: ``(Project, angelegt)``; ``name_taken`` bei neuer id mit Abhilfe."""
     try:
@@ -773,18 +735,10 @@ def _post_project(client: Client, body: dict[str, Any]) -> tuple[dict[str, Any],
 
 
 def cmd_project_add(args: argparse.Namespace) -> int:
-    body = _with_take_over(args, {"name": args.name, **_fields(args, ("id", "port", "baud"))})
-    try:
-        project, created = _post_project(Client(), body)
-    except ApiError as exc:
-        command = _command_hint(
-            "dbgmon project add", _shell_arg(args.name), _opt("--id", args.id),
-            _opt("--port", args.port), _opt("--baud", args.baud),
-        )
-        raise _port_conflict(exc, args.port, command) from exc
+    body = {"name": args.name, **_fields(args, ("id", "port", "baud"))}
+    project, created = _post_project(Client(), body)
     if not created:
         _err(f"project already exists (id {project.get('id')}) — unchanged")
-    _report_taken(project)
     _print_status(_output(args), project)
     return EXIT_OK
 
@@ -797,15 +751,7 @@ def cmd_project_set(args: argparse.Namespace) -> int:
         raise UsageError(
             "project set: nothing to change — specify --id, --name, --port, --no-port or --baud"
         )
-    try:
-        project = Client().patch(project_path(args.ref), _with_take_over(args, body))
-    except ApiError as exc:
-        command = _command_hint(
-            "dbgmon project set", _shell_arg(args.ref), _opt("--id", args.id), _opt("--name", args.name),
-            _opt("--port", args.port), _opt("--baud", args.baud),
-        )
-        raise _port_conflict(exc, args.port, command) from exc
-    _report_taken(project)
+    project = Client().patch(project_path(args.ref), body)
     _print_status(_output(args), project)
     return EXIT_OK
 
@@ -828,7 +774,6 @@ def _add_init(sub: SubParsers) -> None:
     )
     p.add_argument("--port", help="COM port, e.g. COM3 (daemon only, not stored in the file)")
     p.add_argument("--baud", type=_positive_int, help=f"baud rate (default {DEFAULT_BAUD})")
-    _take_over_flag(p)
 
 
 def init_project_file(name: str | None, cwd: Path | None = None) -> tuple[ProjectFile, bool]:
@@ -863,21 +808,14 @@ def cmd_init(args: argparse.Namespace) -> int:
     settings = _fields(args, ("port", "baud"))
     client = Client()
     try:
-        body = _with_take_over(args, {"id": pf.id, "name": pf.name, **settings})
+        body = {"id": pf.id, "name": pf.name, **settings}
         project, created = _post_project(client, body)
         if not created and settings:  # gab es schon: Port/Baud dieses Rechners nachtragen
-            project = client.patch(project_path(pf.id), _with_take_over(args, settings))
+            project = client.patch(project_path(pf.id), settings)
     except Unreachable:
         state = "created" if file_created else "found"
         _err(f"project file {pf.path} {state} — project not created in the daemon (later: dbgmon init)")
         raise
-    except ApiError as exc:
-        command = _command_hint(
-            "dbgmon init", _shell_arg(args.name) if args.name is not None else None,
-            _opt("--port", args.port), _opt("--baud", args.baud),
-        )
-        raise _port_conflict(exc, args.port, command) from exc
-    _report_taken(project)
     if out.as_json:
         out.json(
             {
@@ -1005,6 +943,13 @@ def cmd_tail(args: argparse.Namespace) -> int:
         return EXIT_OK
 
 
+def _moved_text(msg: dict[str, Any]) -> str:
+    """Hinweis zu ``lines_moved``: „N lines moved to project X“."""
+    to = msg.get("to") or {}
+    name = to.get("name") if isinstance(to, dict) else None
+    return f"{msg.get('count')} lines moved to project {name or '?'}"
+
+
 def _follow(url: str, out: Output) -> int:
     from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidURI
     from websockets.sync.client import connect
@@ -1023,8 +968,7 @@ def _follow(url: str, out: Output) -> int:
             except ConnectionClosed as exc:
                 raise Unreachable(f"connection to the daemon lost ({exc})") from exc
             msg = json.loads(frame)
-            # status, port_taken (die system-Zeile „handed over“ zeigt es) und unbekannte
-            # Typen werden ignoriert
+            # status und unbekannte Typen werden ignoriert
             kind = msg.get("type")
             if kind == "line":
                 out.line(msg["line"])
@@ -1035,6 +979,8 @@ def _follow(url: str, out: Output) -> int:
                 raise Unreachable("daemon was shut down")
             elif kind == "cleared":
                 _err("the project's history was cleared")
+            elif kind == "lines_moved":  # nur im Projekt Unknown; gezeigte Zeilen bleiben stehen
+                _err(_moved_text(msg))
             elif kind == "project_deleted":
                 raise ApiError(404, "not_found", "project was deleted")
 

@@ -189,7 +189,7 @@ Verbindungsverlust `warn`.
 | `created` | Anlegezeitpunkt des Projekts |
 | `system` | `true` nur beim System-Projekt `Unknown` ([[spec_rest_geraete#Das Projekt „Unknown“]]) |
 | `devices` | Liste `{ "mac", "label", "port" }` der Geräte des Projekts; `port` ist der Port, an dem das Gerät gerade identifiziert steckt, sonst `null` |
-| `board` | was an der Verbindung des eingetragenen Ports hängt, aus Sicht dieses Projekts: `own` (Verbindung diesem Projekt zugeordnet), `other` (einem anderen Projekt zugeordnet), `unknown` (niemandem zugeordnet), `null` (kein Port, Zustand `no_port`) |
+| `board` | was an der Verbindung des eingetragenen Ports hängt, aus Sicht dieses Projekts: `own` (Verbindung diesem Projekt zugeordnet), `other` (einem anderen Projekt zugeordnet), `unknown` (niemandem zugeordnet — auch solange für den eingetragenen Port noch keine Verbindung läuft), `null` (kein Port, Zustand `no_port`) |
 | `board_owner` | bei `other`: `{ "id", "name" }` des Projekts, dem die Verbindung zugeordnet ist; sonst `null` |
 
 `state`, `state_since`, `lease_remaining_s` und `last_error` beschreiben die

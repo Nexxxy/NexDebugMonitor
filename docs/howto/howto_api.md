@@ -86,7 +86,8 @@ und die Einrichtung in [[howto_esp32]].
 |---|---|
 | Versionierung, Handshake | [[spec_rest]] |
 | Allgemeines, Fehlerformat, Datenobjekte, Port-Zustände | [[spec_rest]] |
-| Projekte anlegen, ändern, löschen; Port-Übernahme | [[spec_rest_projekte]] |
+| Projekte anlegen, ändern, löschen | [[spec_rest_projekte]] |
+| Welches Board an einem Port steckt, wem es gehört, wohin die Zeilen gehen (Projekt `Unknown`) | [[spec_rest_geraete]] |
 | Zeilen lesen, suchen, warten; Sitzungen; senden | [[spec_rest_zeilen]] |
 | Port freigeben, wieder holen, Flash-Hook | [[spec_rest_port]] |
 | Live-Stream (WebSocket) | [[spec_rest_stream]] |

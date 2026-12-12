@@ -16,7 +16,7 @@ revalidiert per ETag, s. [[arch_api]]). Sie spricht ausschließlich die API aus
 
 | Datei | Inhalt |
 |---|---|
-| `web/index.html` | Gerüst: Kopfzeile (Status, Projektwahl, Port-Steuerung, Filter), Leerzustand „No project“, Protokollbereich, Sendezeile, Projekt-Dialog, Dialog „Port taken over“ (`port-taken-dialog`) |
+| `web/index.html` | Gerüst: Kopfzeile (Status, Projektwahl, Port-Steuerung, Filter), Leerzustand „No project“, Protokollbereich, Sendezeile, Projekt-Dialog |
 | `web/app.js` | gesamte Logik in einer Funktion ohne Abhängigkeiten |
 | `web/style.css` | Layout und Farben als CSS-Variablen, helles und dunkles Schema (folgt der Systemeinstellung) |
 
@@ -47,8 +47,7 @@ tragen `?project=<id>` ([[#Projekte]]).
 6. Nachrichten im Strom: `cleared` leert die Ansicht ([[#Clear]]),
    `project_deleted` wechselt auf ein anderes Projekt — trägt es `moved_to`,
    auf dasselbe Projekt unter der neuen `id` ([[#Projekte]]), `error` mit Code
-   `not_found` (Projekt gibt es nicht mehr) ebenso; `port_taken` öffnet die
-   Rückfrage zum Wechsel ([[#Port von außen übernommen]]); jede andere
+   `not_found` (Projekt gibt es nicht mehr) ebenso; jede andere
    `error`-Nachricht erscheint als Hinweis.
 
 Zeilen werden gebündelt (alle 40 ms) ins DOM geschrieben. Im Live-Modus
@@ -81,16 +80,6 @@ hält die UI höchstens 20000 Zeilen; ältere werden entfernt.
   Checkbox „no port (remove port)“. Ist sie angehakt, sendet die UI
   `"port": null` (sonst wird `port` nur bei Änderung geschickt) und das
   Port-Feld zählt nicht.
-- **Port-Übernahme:** Antwortet `POST` oder `PATCH` mit 409 `port_in_use`
-  (Anlegen, Ändern im Dialog und „Apply“ in der Steuerleiste), fragt
-  `withTakeOver` per `window.confirm` „COM3 belongs to X. Take over?“, den
-  Namen des haltenden Projekts aus `held_by` der Fehlerantwort. Bei Ja sendet
-  sie dieselbe Anfrage erneut mit `"take_over": true`; bei Nein bleibt der
-  Dialog offen und es ändert sich nichts. Trägt die erfolgreiche Antwort
-  `taken_from`, löst `takeTakenFrom` den Hinweis „Port COM3 taken over from
-  project X“ aus und entfernt das Feld, bevor die Antwort als `Project` in
-  die Liste geht. Die Projektliste folgt dem abgebenden Projekt (jetzt
-  `no_port`) über die 3-s-Abfrage und den Strom.
 - **ID:** Beim Anlegen ist das Feld „ID (optional, UUID)“ frei; die UI prüft
   die kanonische UUID-Form vor dem Senden (leer: der Daemon erzeugt eine) und
   schickt sie kleingeschrieben als `id`. Antwortet `POST` mit 200, gab es das
@@ -113,37 +102,6 @@ hält die UI höchstens 20000 Zeilen; ältere werden entfernt.
   Bedienelemente sind gesperrt. Die 3-s-Abfrage der Projektliste ist dann auch
   die Daemon-Prüfung und wählt ein Projekt, sobald eines entsteht (auch per
   CLI).
-
-### Port von außen übernommen
-
-Übernimmt ein anderes Projekt den Port des gezeigten (CLI, API, anderer
-Tab), kommt im Strom `port_taken` ([[spec_rest_stream]]); `onPortTaken` fragt
-dann, ob die UI auf das übernehmende Projekt wechseln soll.
-
-- **Dialog:** `<dialog id="port-taken-dialog">` (modal) mit dem Text „Port
-  COM3 was taken over by project X. Switch to X?“ und drei Knöpfen: „No for
-  this session“, „No“, „Yes“ (primär, bekommt den Fokus). Escape oder
-  Schließen gilt als „No“. „Yes“ wechselt wie die Auswahl im Dropdown
-  (`selectProject`); kennt die Projektliste die `id` noch nicht, lädt
-  `portTakenYes` sie zuerst neu, und fehlt das Projekt dann noch, erscheint der
-  Hinweis „Project X does not exist (anymore).“.
-- **Lebensdauer:** Es gibt höchstens einen Dialog; ein weiteres `port_taken`
-  bei offenem Dialog ersetzt nur den Text. Ein Projektwechsel (`setSelected`),
-  `enterNoProject` und `enterStopped` schließen ihn (`closePortTaken`).
-  Nachrichten, die nicht zum gezeigten Projekt gehören oder im Zustand
-  „stopped“ eintreffen, werden ignoriert.
-- **Stumm für den Tab:** „No for this session“ setzt `sessionStorage`
-  `dbgmon.ui.portTakenQuiet` auf `1`. Das gilt nur für diesen Browser-Tab bis
-  zu seinem Schließen; danach erscheint statt des Dialogs der Hinweis „Port
-  COM3 was taken over by project X“. Ohne verfügbaren `sessionStorage` fragt
-  die UI jedes Mal.
-- **Eigene Übernahme:** Übernimmt dieser Tab selbst (die Rückfrage in
-  `withTakeOver`), erscheint kein Dialog. `withTakeOver` merkt sich dafür vor
-  dem Senden mit `take_over` einen Eintrag in `S.ownTakeOvers` (Port
-  und `id`/Name des Zielprojekts, gültig `OWN_TAKE_OVER_MS` = 5 s), weil
-  `port_taken` vor der HTTP-Antwort eintreffen kann; `isOwnTakeOver` vergleicht
-  Port und `id` bzw. Name ohne Beachtung der Schreibweise. Die Antwort meldet
-  die Übernahme selbst über `taken_from`.
 
 ### Clear
 
@@ -201,7 +159,7 @@ Status:
 | Release | ein Port konfiguriert ist (nicht im Zustand `no_port`) | `POST /api/port/release?project=<id>` mit dem Timeout-Feld (1–3600 s) |
 | Acquire | Zustand `released` | `POST /api/port/acquire?project=<id>` |
 | Reset | Zustand `connected` (mit Rückfrage) | `POST /api/reset?project=<id>` |
-| Apply | ein Projekt gewählt ist | `PATCH /api/projects/<id>` mit gewähltem Port und Baudrate (nur gesetzte Felder); bei `port_in_use` mit der Rückfrage zur Übernahme ([[#Projekte]]) |
+| Apply | ein Projekt gewählt ist | `PATCH /api/projects/<id>` mit gewähltem Port und Baudrate (nur gesetzte Felder) |
 | Clear | ein Projekt gewählt ist (mit Rückfrage) | `POST /api/projects/<id>/clear` |
 | Create / Edit / Delete project (Symbolknöpfe) | anlegen immer, die anderen mit gewähltem Projekt (Löschen mit Rückfrage) | `POST`, `PATCH`, `DELETE /api/projects` |
 | Stop daemon | solange der Daemon nicht beendet ist (mit Rückfrage) | `POST /api/shutdown` mit Anlass `web UI` |
@@ -241,6 +199,5 @@ zeigt den Leerzustand), sonst erscheint ein Hinweis.
 Level- und Quellenfilter, Zeilenende, Freigabe-Timeout und die Projektwahl
 (`project`, `projectName`) liegen in `localStorage` (ein Schlüssel). Fehlt der
 Speicher, funktioniert die UI ohne diese Merkhilfe. Die Projektwahl steht
-zusätzlich im URL-Hash ([[#Projekte]]). In `sessionStorage` (nur dieser Tab)
-liegt allein `dbgmon.ui.portTakenQuiet` ([[#Port von außen übernommen]]).
-Alles andere (Suche, Ansicht) beginnt bei jedem Laden neu.
+zusätzlich im URL-Hash ([[#Projekte]]). Alles andere (Suche, Ansicht) beginnt
+bei jedem Laden neu.

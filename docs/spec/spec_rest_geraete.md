@@ -148,8 +148,8 @@ stehen, ins Projekt:
   gewanderten Zeilen anfängt.
 - Die Sitzung dieser Strecke in `Unknown` entfällt; Sitzungsnummern in
   `Unknown` können dadurch Lücken haben.
-- Auf dem Strom von `Unknown` meldet `lines_moved` den Bereich
-  ([[spec_rest_stream]]).
+- Auf dem Strom von `Unknown` meldet `lines_moved` den Bereich und die Zahl
+  der verschobenen Zeilen (`count`, [[spec_rest_stream]]).
 - Wechselt eine Verbindung von einem Projekt zu einem anderen, endet die
   laufende Sitzung des alten Projekts mit `end_reason: "device_left"`.
 

@@ -11,12 +11,12 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from conftest import FakeFactory, wait_until
+from conftest import FakeFactory, FakeMacReader, assign, connected, make_manager, wait_until
 from dbgmon import cli
 from dbgmon import store as store_mod
 from dbgmon.projects import ProjectError, ProjectManager, validate_name
 from dbgmon.server import create_app
-from dbgmon.store import LineFilter, Store
+from dbgmon.store import UNKNOWN_ID, LineFilter, Store
 
 # Schema des Stands vor den Projekten (Git 066f5ae, src/dbgmon/store.py)
 V1_SCHEMA = """
@@ -75,13 +75,16 @@ def _later(delay: float, fn) -> threading.Timer:
 
 @pytest.fixture
 def two(store: Store, factory: FakeFactory, manager: ProjectManager):
-    """Zwei Projekte ``a`` (COM3) und ``b`` (COM4) mit Fake-Serial."""
+    """Zwei Projekte ``a`` (COM3) und ``b`` (COM4) mit Fake-Serial; jede Verbindung ist
+    ihrem Projekt zugeordnet."""
     a = manager.create("a", "COM3")
     b = manager.create("b", "COM4")
     with TestClient(create_app(manager)) as client:
+        assign(manager, "COM3", a["id"])
+        assign(manager, "COM4", b["id"])
         for name in ("a", "b"):
             mon = manager.get(name)
-            wait_until(lambda mon=mon: mon.status()["state"] == "connected")
+            wait_until(lambda mon=mon: mon.status()["session"] == 1)
         yield SimpleNamespace(
             client=client, manager=manager, store=store, factory=factory, a=a["id"], b=b["id"]
         )
@@ -98,11 +101,11 @@ def _inject(ctx, port: str, project: str, data: bytes, expect: str) -> None:
 def test_status_and_project_list(two) -> None:
     c = two.client
     body = c.get("/api/status").json()
-    assert [p["name"] for p in body["projects"]] == ["a", "b"]
-    assert [p["port"] for p in body["projects"]] == ["COM3", "COM4"]
+    assert [p["name"] for p in body["projects"]] == ["Unknown", "a", "b"]  # System-Projekt zuerst
+    assert [p["port"] for p in body["projects"]] == [None, "COM3", "COM4"]
     listed = c.get("/api/projects").json()
     assert set(listed) == {"projects"}
-    assert [p["id"] for p in listed["projects"]] == [two.a, two.b]
+    assert [p["id"] for p in listed["projects"]] == [UNKNOWN_ID, two.a, two.b]
     assert c.get(f"/api/projects/{two.a}").json()["name"] == "a"
     assert c.get("/api/projects/B").json()["id"] == two.b  # Name ohne Beachtung der Schreibweise
     _assert_error(c.get("/api/projects/zzz"), 404, "not_found")
@@ -115,9 +118,13 @@ def test_create_starts_connection_immediately(two) -> None:
     st = r.json()
     assert st["name"] == "neu" and st["port"] == "COM9" and st["baud"] == 9600 and st["created"]
     wait_until(lambda: c.get("/api/projects/neu").json()["state"] == "connected")
+    assert c.get("/api/projects/neu").json()["board"] == "unknown"
+    assert two.factory.port("COM9").baudrate == 9600
     texts = _texts(c, "neu", "&source=system")
-    assert texts[0] == "Project created, port COM9 at 9600 baud"
-    assert "Session 1 started (connect)" in texts
+    assert texts == ["Project created, port COM9 at 9600 baud"]  # Zeilen erst nach der Zuordnung
+    two.manager.assign("COM9", "neu")
+    texts = _texts(c, "neu", "&source=system")
+    assert "Session 1 started (connect)" in texts and "Board unknown on COM9 assigned (select)" in texts
 
     r = c.post("/api/projects", json={"name": "ohne"})
     assert r.status_code == 201
@@ -161,15 +168,19 @@ def test_name_taken(two) -> None:
     assert two.store.get_project(two.a)["name"] == "A"
 
 
-def test_port_in_use(two) -> None:
+def test_several_projects_share_a_port(two) -> None:
+    """Mehrere Projekte dürfen denselben Port eintragen — es bleibt eine Verbindung."""
     c = two.client
-    _assert_error(c.post("/api/projects", json={"name": "c", "port": "com3"}), 409, "port_in_use")
-    _assert_error(c.patch("/api/projects/b", json={"port": "COM3"}), 409, "port_in_use")
-    assert c.get("/api/projects/b").json()["port"] == "COM4"  # nichts geändert
-    # der eigene Port ist kein Konflikt; URL-Ports sind ausgenommen
+    r = c.post("/api/projects", json={"name": "c", "port": "com3"})
+    assert r.status_code == 201 and r.json()["port"] == "com3"
+    assert len(two.factory.opened) == 2  # keine zweite Verbindung
+    st = c.get("/api/projects/c").json()
+    assert st["state"] == "connected" and st["board"] == "other"
+    assert st["board_owner"] == {"id": two.a, "name": "a"}
     assert c.patch("/api/projects/a", json={"port": "COM3"}).status_code == 200
-    assert c.post("/api/projects", json={"name": "l1", "port": "loop://"}).status_code == 201
-    assert c.post("/api/projects", json={"name": "l2", "port": "loop://"}).status_code == 201
+    [conn] = [x for x in c.get("/api/status").json()["connections"] if x["port"] == "COM3"]
+    assert [p["name"] for p in conn["projects"]] == ["a", "c"]
+    assert conn["project"] == {"id": two.a, "name": "a"}
 
 
 def test_rename_keeps_connection(two) -> None:
@@ -191,12 +202,32 @@ def test_delete_project(two) -> None:
     _assert_error(c.get("/api/projects/a"), 404, "not_found")
     _assert_error(c.get("/api/lines?project=a"), 404, "not_found")
     _assert_error(c.delete("/api/projects/a"), 404, "not_found")
-    assert [p["name"] for p in c.get("/api/projects").json()["projects"]] == ["b"]
+    assert [p["name"] for p in c.get("/api/projects").json()["projects"]] == ["Unknown", "b"]
     assert two.store.query_lines(LineFilter(project=two.a))[0] == []
     assert two.store.list_sessions(two.a) == []
     assert _texts(c, "b")[: len(b_before)] == b_before
     # der Port ist wieder frei
     assert c.post("/api/projects", json={"name": "c", "port": "COM3"}).status_code == 201
+
+
+def test_unknown_system_project(two) -> None:
+    c = two.client
+    st = c.get("/api/projects/unknown").json()  # per Name, ohne Beachtung der Schreibweise
+    assert (st["id"], st["state"], st["port"]) == (UNKNOWN_ID, "no_port", None)
+    _assert_error(c.patch(f"/api/projects/{UNKNOWN_ID}", json={"name": "x"}), 409, "system_project")
+    _assert_error(c.patch("/api/projects/Unknown", json={"port": "COM9"}), 409, "system_project")
+    _assert_error(c.delete("/api/projects/Unknown"), 409, "system_project")
+    # Name und id sind reserviert
+    _assert_error(c.post("/api/projects", json={"name": "UNKNOWN"}), 409, "name_taken")
+    _assert_error(c.post("/api/projects", json={"name": "fw", "id": UNKNOWN_ID}), 409, "id_taken")
+    _assert_error(c.patch("/api/projects/a", json={"name": "unknown"}), 409, "name_taken")
+    _assert_error(c.patch("/api/projects/a", json={"id": UNKNOWN_ID}), 409, "id_taken")
+    assert c.get("/api/projects/a").json()["id"] == two.a
+    # mark und clear sind erlaubt
+    assert c.post("/api/mark?project=Unknown", json={"text": "hier"}).status_code == 200
+    assert "hier" in _texts(c, UNKNOWN_ID)
+    assert c.post("/api/projects/Unknown/clear").status_code == 200
+    assert [p["name"] for p in c.get("/api/projects").json()["projects"]] == ["Unknown", "a", "b"]
 
 
 # ---------------------------------------------------------------- vorgegebene id, Umschlüsseln
@@ -225,7 +256,7 @@ def test_create_with_given_id(two) -> None:
     assert len(two.factory.opened) == 3
     # auch mit einem Namen, den ein anderes Projekt hat: es zählt nur die id
     assert c.post("/api/projects", json={"name": "a", "id": ID_X}).status_code == 200
-    assert [p["name"] for p in c.get("/api/projects").json()["projects"]] == ["a", "b", "fw"]
+    assert [p["name"] for p in c.get("/api/projects").json()["projects"]] == ["Unknown", "a", "b", "fw"]
 
 
 def test_create_with_invalid_id(two) -> None:
@@ -255,7 +286,7 @@ def test_create_with_new_id_name_taken(two) -> None:
     assert two.client.get(f"/api/projects/{ID_X}").status_code == 404
 
 
-def test_rekey_moves_history_and_reopens_port(two) -> None:
+def test_rekey_moves_history_and_keeps_connection(two) -> None:
     c = two.client
     boot = "rst:0x1 (POWERON_RESET)"
     _inject(two, "COM3", "a", f"vor dem Umschluesseln\r\n{boot}\r\n".encode(), boot)
@@ -266,17 +297,17 @@ def test_rekey_moves_history_and_reopens_port(two) -> None:
 
     st = c.patch("/api/projects/a", json={"id": ID_X.upper()}).json()
     assert st["id"] == ID_X and st["name"] == "a" and st["port"] == "COM3"
-    assert not ser.is_open  # Verbindung neu aufgebaut
-    wait_until(lambda: c.get(f"/api/projects/{ID_X}").json()["session"] == 3)
-    assert c.get(f"/api/projects/{ID_X}").json()["state"] == "connected"
+    assert ser.is_open and len(two.factory.opened) == 2  # die Verbindung bleibt offen
+    assert st["state"] == "connected" and st["session"] == 2 and st["board"] == "own"
+    [conn] = [x for x in c.get("/api/status").json()["connections"] if x["port"] == "COM3"]
+    assert conn["project"] == {"id": ID_X, "name": "a"}
 
     lines = c.get(f"/api/lines?project={ID_X}&last=10000").json()["lines"]
     assert lines[: len(old_lines)] == old_lines  # gleiche Zeilen, gleiche ids
     texts = [x["text"] for x in lines]
     assert f"Project ID changed (was {two.a}), port COM3 at 115200 baud" in texts
     sessions = c.get(f"/api/sessions?project={ID_X}").json()["sessions"]
-    assert [s["session"] for s in sessions] == [3, 2, 1]
-    assert sessions[0]["reason"] == "connect" and sessions[1]["end"] is not None
+    assert [s["session"] for s in sessions] == [2, 1]
     assert c.get(f"/api/sessions/1?project={ID_X}").json() == old_sessions[1]
 
     # die alte id ist unbekannt, der Name gilt weiter
@@ -285,9 +316,12 @@ def test_rekey_moves_history_and_reopens_port(two) -> None:
     assert c.get("/api/projects/a").json()["id"] == ID_X
     assert two.store.query_lines(LineFilter(project=two.a))[0] == []
     # Reihenfolge der Liste bleibt; das andere Projekt ist unberührt
-    assert [p["id"] for p in c.get("/api/projects").json()["projects"]] == [ID_X, two.b]
+    assert [p["id"] for p in c.get("/api/projects").json()["projects"]] == [UNKNOWN_ID, ID_X, two.b]
     assert c.get("/api/projects/b").json()["state"] == "connected"
     _inject(two, "COM3", "a", b"danach\r\n", "danach")
+    last = c.get(f"/api/lines?project={ID_X}&last=5").json()["lines"]
+    danach = next(x for x in last if x["text"] == "danach")
+    assert danach["session"] == 2  # die Sitzung der Verbindung läuft unter der neuen id weiter
 
 
 def test_rekey_combined_with_name_port_baud(two) -> None:
@@ -310,7 +344,7 @@ def test_rekey_conflicts_change_nothing(two) -> None:
     _assert_error(c.patch("/api/projects/a", json={"id": two.b}), 409, "id_taken")
     _assert_error(c.patch("/api/projects/a", json={"id": two.b.upper()}), 409, "id_taken")
     _assert_error(c.patch("/api/projects/a", json={"id": ID_X, "name": "B"}), 409, "name_taken")
-    _assert_error(c.patch("/api/projects/a", json={"id": ID_X, "port": "COM4"}), 409, "port_in_use")
+    _assert_error(c.patch("/api/projects/a", json={"id": ID_X, "take_over": True}), 400, "invalid_param")
     _assert_error(c.patch("/api/projects/a", json={"id": "kaputt"}), 400, "invalid_param")
     _assert_error(c.patch("/api/projects/zzz", json={"id": ID_X}), 404, "not_found")
     after = c.get("/api/projects/a").json()
@@ -461,23 +495,23 @@ def test_stream_is_separate(two) -> None:
         assert msg["type"] == "line" and msg["line"]["text"] == "von a"
 
 
-def test_two_loop_projects_in_parallel(tmp_path) -> None:
-    """Zwei Projekte an echten ``loop://``-Ports: Echo landet nur im eigenen Projekt."""
+def test_two_loop_projects_share_one_connection(tmp_path) -> None:
+    """Zwei Projekte am echten ``loop://``: eine Verbindung; das Echo landet im zugeordneten
+    Projekt, das andere darf nicht senden."""
     store = Store(tmp_path / "loop.db")
-    manager = ProjectManager(store, retry_interval=0.05)
+    manager = ProjectManager(store, retry_interval=0.05, port_lister=lambda: [], mac_reader=FakeMacReader())
     try:
         manager.create("l1", "loop://")
-        manager.create("l2", "loop://")
+        manager.create("l2", "LOOP://")
         with TestClient(create_app(manager)) as c:
-            for name in ("l1", "l2"):
-                wait_until(lambda name=name: c.get(f"/api/projects/{name}").json()["state"] == "connected")
+            assert len(manager.connections()) == 1
+            assign(manager, "loop://", "l1")
             _later(0.2, lambda: c.post("/api/send?project=l1", json={"text": "ping"}))
             r = c.get("/api/wait?project=l1&pattern=^ping$&source=device&timeout=5").json()
             assert r["result"] == "match"
-            c.post("/api/send?project=l2", json={"text": "pong"})
-            wait_until(lambda: "pong" in _texts(c, "l2", "&source=device"))
-            assert _texts(c, "l1", "&source=device") == ["ping"]
-            assert _texts(c, "l2", "&source=device") == ["pong"]
+            _assert_error(c.post("/api/send?project=l2", json={"text": "pong"}), 409, "device_owned")
+            assert _texts(c, "l2", "&source=device") == []
+            assert c.get("/api/projects/l2").json()["board"] == "other"
     finally:
         manager.stop()
         store.close()
@@ -586,7 +620,8 @@ def test_operations_on_deleted_monitor_are_404(two) -> None:
 def test_release_by_port_and_acquire_by_id(two) -> None:
     c = two.client
     r = c.post("/api/port/release", json={"port": "com4", "timeout_s": 60}).json()
-    assert r["released"] is True and r["project"] == two.b
+    assert r["released"] is True and r["project"] == two.b and r["port"] == "COM4"
+    assert r["mac"] is None and r["forced"] is False
     assert r["status"]["name"] == "b" and r["status"]["state"] == "released"
     assert not two.factory.port("COM4").is_open
     assert c.get("/api/projects/a").json()["state"] == "connected"
@@ -594,13 +629,20 @@ def test_release_by_port_and_acquire_by_id(two) -> None:
     st = c.post(f"/api/port/acquire?project={r['project']}").json()
     assert st["state"] == "connected" and st["id"] == two.b
 
-    assert c.post("/api/port/release", json={"port": "COM9"}).json() == {
-        "released": False, "project": None, "status": None,
+    not_released = {
+        "released": False, "project": None, "port": None, "mac": None, "forced": False, "status": None,
     }
-    # project und port zusammen: nur freigeben, wenn der Port passt
-    r = c.post("/api/port/release?project=a", json={"port": "COM4"}).json()
-    assert r == {"released": False, "project": None, "status": None}
-    assert c.get("/api/projects/a").json()["state"] == "connected"
+    assert c.post("/api/port/release", json={"port": "COM9"}).json() == not_released
+    # project und port zusammen: die Verbindung des Ports wird dem Projekt zugeordnet (flash)
+    r = c.post("/api/port/release?project=a", json={"port": "COM4", "timeout_s": 60}).json()
+    assert r["released"] is True and r["project"] == two.a and r["port"] == "COM4"
+    [conn] = [x for x in c.get("/api/status").json()["connections"] if x["port"] == "COM4"]
+    assert conn["project"] == {"id": two.a, "name": "a"} and conn["assigned_by"] == "flash"
+    assert c.get("/api/projects/a").json()["state"] == "connected"  # a zeigt seinen Port COM3
+    # acquire per Port (Body)
+    st = c.post("/api/port/acquire", json={"port": "com4"}).json()
+    assert st["id"] == two.a and two.manager.connection("COM4").link.status().state != "released"
+    _assert_error(c.post("/api/port/acquire", json={"port": "COM9"}), 404, "not_found")
     _assert_error(c.post("/api/port/release"), 400, "invalid_param")
     _assert_error(c.post("/api/port/release", json={"timeout_s": 60}), 400, "invalid_param")
     _assert_error(c.post("/api/port/release?project=zzz"), 404, "not_found")
@@ -615,8 +657,8 @@ def test_ports_used_by(two, monkeypatch) -> None:
     monkeypatch.setattr(server_mod.list_ports, "comports", lambda: fake)
     two.client.post("/api/port/release?project=b")
     ports = two.client.get("/api/ports").json()["ports"]
-    assert [(p["port"], p["in_use"], p["used_by"]) for p in ports] == [
-        ("COM3", True, "a"), ("COM4", False, None), ("COM5", False, None),
+    assert [(p["port"], p["in_use"], p["used_by"], p["mac"]) for p in ports] == [
+        ("COM3", True, "a", None), ("COM4", False, "b", None), ("COM5", False, None, None),
     ]
 
 
@@ -641,11 +683,10 @@ def test_patch_port_null_removes_port(two) -> None:
     assert st.status_code == 200, st.text
     st = st.json()
     assert st["port"] is None and st["state"] == "no_port" and st["last_error"] is None
-    assert st["baud"] == 115200 and st["taken_from"] is None
-    assert not ser.is_open
-    assert _texts(c, "a", "&source=system")[-2:] == [
-        "Port COM3 removed", "State no_port: no port configured",
-    ]
+    assert st["baud"] == 115200 and "taken_from" not in st and st["board"] is None
+    assert not ser.is_open  # kein anderes Projekt trägt COM3 ein: Verbindung zu
+    assert two.manager.connection("COM3") is None
+    assert _texts(c, "a", "&source=system")[-1] == "Port COM3 removed"
     sess = _last_session(c, "a")
     assert sess["end"] is not None and sess["end_reason"] == "port_removed"
     assert two.store.get_project(two.a)["port"] is None
@@ -685,10 +726,22 @@ def test_patch_without_port_keeps_port(two) -> None:
 
 
 def test_post_port_null_is_like_missing(two) -> None:
-    r = two.client.post("/api/projects", json={"name": "x", "port": None, "take_over": True})
+    r = two.client.post("/api/projects", json={"name": "x", "port": None})
     assert r.status_code == 201
     st = r.json()
-    assert st["port"] is None and st["state"] == "no_port" and st["taken_from"] is None
+    assert st["port"] is None and st["state"] == "no_port" and st["board"] is None
+
+
+def test_take_over_is_gone(two) -> None:
+    """``take_over`` gibt es nicht mehr: jeder Request mit dem Feld ist 400 (auch ``null``)."""
+    c = two.client
+    for value in (True, False, None):
+        _assert_error(c.post("/api/projects", json={"name": "c", "port": "COM3", "take_over": value}),
+                      400, "invalid_param")
+        _assert_error(c.patch("/api/projects/b", json={"port": "COM3", "take_over": value}),
+                      400, "invalid_param")
+    assert c.get("/api/projects/c").status_code == 404
+    assert c.get("/api/projects/b").json()["port"] == "COM4"
 
 
 def test_set_and_clear_port_together_is_invalid(two) -> None:
@@ -698,138 +751,32 @@ def test_set_and_clear_port_together_is_invalid(two) -> None:
     assert two.manager.get("a").port == "COM3"
 
 
-# ---------------------------------------------------------------- Port-Übernahme (take_over)
+# ---------------------------------------------------------------- Ports teilen, Port wechseln
 
 
-def test_port_in_use_names_holder(two) -> None:
+def test_port_change_ends_session_without_reason(two) -> None:
+    """``PATCH`` auf einen anderen Port: die Sitzung der alten (zugeordneten) Verbindung endet
+    ohne ``end_reason``; die Zuordnung bleibt am Gerät."""
     c = two.client
-    for resp in (
-        c.post("/api/projects", json={"name": "c", "port": "COM3"}),
-        c.patch("/api/projects/b", json={"port": "com3"}),
-        c.post("/api/projects", json={"name": "c", "port": "COM3", "take_over": False}),
-    ):
-        _assert_error(resp, 409, "port_in_use")
-        err = resp.json()["error"]
-        assert err["held_by"] == {"id": two.a, "name": "a"}
-        assert "project a" in err["message"] and '"take_over": true' in err["message"]
-    assert c.get("/api/projects/c").status_code == 404
-    assert c.get("/api/projects/b").json()["port"] == "COM4"
-    assert c.get("/api/projects/a").json()["state"] == "connected"
+    c.post("/api/projects", json={"name": "c", "port": "COM3"})  # hält COM3 offen
+    st = c.patch("/api/projects/a", json={"port": "COM5"}).json()
+    assert st["port"] == "COM5" and st["board"] == "unknown"
+    sess = c.get("/api/sessions/1?project=a").json()
+    assert sess["end"] is not None and sess["end_reason"] is None
+    assert two.factory.port("COM3").is_open
+    [conn] = [x for x in c.get("/api/status").json()["connections"] if x["port"] == "COM3"]
+    assert conn["project"] == {"id": two.a, "name": "a"}
+    assert c.get("/api/projects/c").json()["board"] == "other"
+    assert "Configuration: port COM5 at 115200 baud" in _texts(c, "a", "&source=system")
 
 
-def test_take_over_with_post(two) -> None:
+def test_remove_port_while_shared_keeps_connection(two) -> None:
     c = two.client
-    old = two.factory.port("COM3")
-    for i in range(3):
-        old.inject(f"alt {i}\n".encode())
-    wait_until(lambda: "alt 2" in _texts(c, "a"))
-    r = c.post("/api/projects", json={"name": "c", "port": "COM3", "take_over": True})
-    assert r.status_code == 201, r.text
-    st = r.json()
-    assert st["port"] == "COM3" and st["taken_from"] == {"id": two.a, "name": "a"}
-    wait_until(lambda: c.get("/api/projects/c").json()["state"] == "connected")
-    assert not old.is_open and two.factory.port("COM3") is not old
-
-    a = c.get("/api/projects/a").json()
-    assert a["port"] is None and a["state"] == "no_port" and a["last_error"] is None
-    assert a["baud"] == 115200
-    assert _texts(c, "a", "&source=system")[-2:] == [
-        "Port COM3 handed over to project c", "State no_port: no port configured",
-    ]
-    assert {"alt 0", "alt 1", "alt 2"} <= set(_texts(c, "a"))  # Historie bleibt
-    sess = _last_session(c, "a")
-    assert sess["end"] is not None and sess["end_reason"] == "port_taken"
-
-    texts = _texts(c, "c", "&source=system")
-    assert "Port COM3 taken over from project a" in texts
-    assert "Project created, port COM3 at 115200 baud" in texts
-    assert texts.index("Port COM3 taken over from project a") < texts.index("Session 1 started (connect)")
-    # beide Projekte in der DB umgezogen
-    assert two.store.get_project(two.a)["port"] is None
-    assert two.store.get_project(st["id"])["port"] == "COM3"
-
-    # der Flash-Hook findet per Port das neue Projekt
-    r = c.post("/api/port/release", json={"port": "COM3", "timeout_s": 60}).json()
-    assert r["released"] is True and r["project"] == st["id"]
-    assert c.get("/api/projects/a").json()["state"] == "no_port"
-
-
-def test_take_over_with_patch(two) -> None:
-    c = two.client
-    com4 = two.factory.port("COM4")
-    st = c.patch("/api/projects/b", json={"port": "COM3", "take_over": True})
-    assert st.status_code == 200, st.text
-    assert st.json()["taken_from"] == {"id": two.a, "name": "a"}
-    wait_until(lambda: c.get("/api/projects/b").json()["state"] == "connected")
-    assert not com4.is_open
-    assert c.get("/api/projects/a").json()["state"] == "no_port"
-    texts = _texts(c, "b", "&source=system")
-    i = texts.index("Port COM3 taken over from project a")
-    assert texts[i + 1] == "Configuration: port COM3, 115200 baud"
-    assert "Port COM3 handed over to project b" in _texts(c, "a", "&source=system")
-    # danach ist COM4 frei und COM3 gehört b
-    ports = {p["id"]: p["port"] for p in c.get("/api/projects").json()["projects"]}
-    assert ports[two.a] is None and ports[two.b].upper() == "COM3"
-
-
-def test_take_over_with_rekey(two) -> None:
-    c = two.client
-    st = c.patch("/api/projects/b", json={"id": ID_X, "port": "COM3", "take_over": True}).json()
-    assert st["id"] == ID_X and st["port"] == "COM3" and st["taken_from"]["id"] == two.a
-    wait_until(lambda: c.get(f"/api/projects/{ID_X}").json()["state"] == "connected")
-    assert c.get("/api/projects/a").json()["state"] == "no_port"
-
-
-def test_take_over_open_fails_keeps_config_moved(two) -> None:
-    import serial
-
-    c = two.client
-    two.factory.fail = serial.SerialException("could not open port COM3")
-    r = c.post("/api/projects", json={"name": "c", "port": "COM3", "take_over": True})
-    assert r.status_code == 201, r.text
-    wait_until(lambda: c.get("/api/projects/c").json()["last_error"] is not None)
-    st = c.get("/api/projects/c").json()
-    assert st["state"] == "connecting" and st["port"] == "COM3"
-    a = c.get("/api/projects/a").json()
-    assert a["state"] == "no_port" and a["port"] is None and a["last_error"] is None
-    two.factory.fail = None
-    wait_until(lambda: c.get("/api/projects/c").json()["state"] == "connected")
-
-
-def test_take_over_while_released_changes_nothing(two) -> None:
-    c = two.client
-    assert c.post("/api/port/release?project=a", json={"timeout_s": 60}).json()["released"] is True
-    for resp in (
-        c.post("/api/projects", json={"name": "c", "port": "COM3", "take_over": True}),
-        c.patch("/api/projects/b", json={"port": "COM3", "take_over": True}),
-    ):
-        _assert_error(resp, 409, "port_released")
-        assert resp.json()["error"]["held_by"] == {"id": two.a, "name": "a"}
-    assert c.get("/api/projects/c").status_code == 404
-    a = c.get("/api/projects/a").json()
-    assert a["state"] == "released" and a["port"] == "COM3"
-    b = c.get("/api/projects/b").json()
-    assert b["state"] == "connected" and b["port"] == "COM4"
-    assert two.store.get_project(two.a)["port"] == "COM3"
-    assert two.store.get_project(two.b)["port"] == "COM4"
-
-
-def test_take_over_without_effect(two) -> None:
-    c = two.client
-    # freier Port, eigener Port, URL-Port: wie ohne take_over
-    st = c.post("/api/projects", json={"name": "c", "port": "COM5", "take_over": True}).json()
-    assert st["taken_from"] is None
-    st = c.patch("/api/projects/a", json={"port": "COM3", "take_over": True}).json()
-    assert st["taken_from"] is None and st["port"] == "COM3"
-    st = c.post("/api/projects", json={"name": "l", "port": "loop://", "take_over": True}).json()
-    assert st["taken_from"] is None
-    # take_over ohne port wirkt nicht
-    st = c.patch("/api/projects/b", json={"name": "bb", "take_over": True}).json()
-    assert st["taken_from"] is None and st["port"] == "COM4"
-    # POST mit bestehender id ändert nie etwas, auch nicht mit take_over
-    r = c.post("/api/projects", json={"id": two.b, "name": "bb", "port": "COM3", "take_over": True})
-    assert r.status_code == 200 and r.json()["taken_from"] is None and r.json()["port"] == "COM4"
-    assert c.get("/api/projects/a").json()["port"] == "COM3"
+    c.post("/api/projects", json={"name": "c", "port": "COM3"})
+    ser = two.factory.port("COM3")
+    st = c.patch("/api/projects/a", json={"port": None}).json()
+    assert st["state"] == "no_port" and ser.is_open  # c trägt COM3 weiter ein
+    assert c.get("/api/sessions/1?project=a").json()["end_reason"] == "port_removed"
 
 
 def _until_type(ws, kind: str) -> list[dict]:
@@ -840,84 +787,39 @@ def _until_type(ws, kind: str) -> list[dict]:
     return msgs
 
 
-def test_stream_gets_port_taken_after_handed_over_line(two) -> None:
+def test_stream_reassign_device_left(two) -> None:
+    """Zuordnung zu einem anderen Projekt: system-Zeile und ``device_left`` im alten, Status an beide."""
     c = two.client
+    c.post("/api/projects", json={"name": "c", "port": "COM3"})
     with c.websocket_connect("/api/stream?project=a") as ws, \
-            c.websocket_connect("/api/stream?project=b") as ws_b:
+            c.websocket_connect("/api/stream?project=c") as ws_c:
         assert ws.receive_json()["type"] == "status"
-        assert ws_b.receive_json()["type"] == "status"
-        st = c.post("/api/projects", json={"name": "c", "port": "com3", "take_over": True}).json()
-        msgs = _until_type(ws, "port_taken")
-        # Port in der Schreibweise des abgebenden Projekts, by = übernehmendes Projekt
-        assert msgs[-1] == {"type": "port_taken", "port": "COM3", "by": {"id": st["id"], "name": "c"}}
-        texts = [m["line"]["text"] if m["type"] == "line" else m["type"] for m in msgs]
-        i_line = texts.index("Port COM3 handed over to project c")
-        i_status = next(
-            i for i, m in enumerate(msgs) if m["type"] == "status" and m["status"]["state"] == "no_port"
-        )
-        assert i_line < i_status < len(msgs) - 1
-        assert [m["type"] for m in msgs].count("port_taken") == 1
-        # die Verbindung bleibt offen
-        c.post("/api/mark?project=a", json={"text": "noch da"})
+        assert ws_c.receive_json()["type"] == "status"
+        two.manager.assign("COM3", "c")
         msgs = _until_type(ws, "line")
-        assert msgs[-1]["line"]["text"] == "noch da"
-        # andere Projekte bekommen nichts davon
-        two.factory.port("COM4").inject(b"b lebt\r\n")
-        msg = ws_b.receive_json()
-        assert msg["type"] == "line" and msg["line"]["text"] == "b lebt"
+        assert msgs[-1]["line"]["text"] == "Board unknown on COM3 now assigned to project c"
+        st = _until_type(ws, "status")[-1]["status"]
+        assert st["board"] == "other" and st["board_owner"]["name"] == "c"
+        texts = []
+        while "Board unknown on COM3 assigned (select)" not in texts:
+            m = ws_c.receive_json()
+            if m["type"] == "line":
+                texts.append(m["line"]["text"])
+        assert texts[0] == "Session 1 started (assign)"
+    assert c.get("/api/sessions/1?project=a").json()["end_reason"] == "device_left"
+    _inject(two, "COM3", "c", b"jetzt c\r\n", "jetzt c")
+    assert "jetzt c" not in _texts(c, "a")
 
 
-def test_stream_port_taken_with_patch_rename_and_rekey(two) -> None:
-    c = two.client
-    with c.websocket_connect("/api/stream?project=a") as ws:
-        assert ws.receive_json()["type"] == "status"
-        c.patch("/api/projects/b", json={"name": "bb", "port": "COM3", "take_over": True})
-        assert _until_type(ws, "port_taken")[-1] == {
-            "type": "port_taken", "port": "COM3", "by": {"id": two.b, "name": "bb"},
-        }
-    # b gibt COM3 per Umschlüsseln an a zurück
-    with c.websocket_connect("/api/stream?project=bb") as ws:
-        assert ws.receive_json()["type"] == "status"
-        c.patch("/api/projects/a", json={"id": ID_X, "port": "COM3", "take_over": True})
-        assert _until_type(ws, "port_taken")[-1] == {
-            "type": "port_taken", "port": "COM3", "by": {"id": ID_X, "name": "a"},
-        }
-
-
-def test_stream_no_port_taken_without_take_over(two) -> None:
-    c = two.client
-    with c.websocket_connect("/api/stream?project=a") as ws:
-        assert ws.receive_json()["type"] == "status"
-        # Port entfernen und gescheiterte Übernahme (Freigabe läuft): kein port_taken
-        c.patch("/api/projects/a", json={"port": None})
-        c.patch("/api/projects/a", json={"port": "COM3"})
-        wait_until(lambda: c.get("/api/projects/a").json()["state"] == "connected")
-        assert c.post("/api/port/release?project=a", json={"timeout_s": 60}).json()["released"]
-        r = c.post("/api/projects", json={"name": "c", "port": "COM3", "take_over": True})
-        assert r.status_code == 409
-        c.post("/api/mark?project=a", json={"text": "ende"})
-        msgs = []
-        while not (msgs and msgs[-1]["type"] == "line" and msgs[-1]["line"]["text"] == "ende"):
-            msgs.append(ws.receive_json())
-        assert "port_taken" not in [m["type"] for m in msgs]
-
-
-def test_take_over_before_start(store: Store, factory: FakeFactory, manager: ProjectManager) -> None:
-    """Ohne laufenden Daemon: Übernahme nur in der DB, Sitzung des Abgebenden endet."""
-    a = manager.create("a", "COM3")["id"]
-    store.start_session(a, "connect", "COM3")
-    events: list[tuple[str, str, dict]] = []
-    manager.add_listener(lambda pid, kind, payload: events.append((pid, kind, payload)))
-    st = manager.create("c", "COM3", take_over=True)
-    assert st["taken_from"] == {"id": a, "name": "a"}
-    assert events == [(a, "port_taken", {"port": "COM3", "by": {"id": st["id"], "name": "c"}})]
-    assert factory.attempts == 0
-    assert manager.get("a").port is None and store.get_project(a)["port"] is None
-    sess = store.get_session(a, 1)
-    assert sess["end"] is not None and sess["end_reason"] == "port_taken"
+def test_create_before_start(store: Store, factory: FakeFactory, manager: ProjectManager) -> None:
+    """Ohne laufenden Daemon: zwei Projekte am selben Port, keine Verbindung; der Start öffnet eine."""
+    manager.create("a", "COM3")
+    manager.create("c", "com3")
+    assert factory.attempts == 0 and manager.connections() == []
     manager.start()
-    wait_until(lambda: manager.get("c").status()["state"] == "connected")
-    assert manager.get("a").status()["state"] == "no_port"
+    conn = connected(manager, "COM3")
+    assert len(manager.connections()) == 1 and conn.port == "COM3"
+    assert manager.get("c").status()["board"] == "unknown"
 
 
 # ---------------------------------------------------------------- Migration v1 → v2
@@ -951,7 +853,8 @@ def test_migration_v1_to_current(tmp_path) -> None:
     ids = _make_v1(path)
     s = Store(path)
     try:
-        [proj] = s.list_projects()
+        unknown, proj = s.list_projects()  # das System-Projekt kommt beim Öffnen dazu
+        assert unknown["id"] == UNKNOWN_ID
         assert proj["name"] == "default" and proj["port"] == "COM7" and proj["baud"] == 921600
         pid = proj["id"]
         lines = s.query_lines(LineFilter(project=pid))[0]
@@ -980,8 +883,7 @@ def test_migration_v1_to_current(tmp_path) -> None:
     # idempotent: erneutes Öffnen ändert nichts
     s = Store(path)
     try:
-        [again] = s.list_projects()
-        assert again["id"] == pid
+        assert [p["id"] for p in s.list_projects()] == [UNKNOWN_ID, pid]
         assert len(s.query_lines(LineFilter(project=pid))[0]) == 4
     finally:
         s.close()
@@ -1008,7 +910,7 @@ def test_migration_rolls_back_on_error(tmp_path, monkeypatch) -> None:
     monkeypatch.undo()
     s = Store(path)  # danach klappt sie
     try:
-        assert [p["name"] for p in s.list_projects()] == ["default"]
+        assert [p["name"] for p in s.list_projects()] == ["Unknown", "default"]
     finally:
         s.close()
 
@@ -1017,10 +919,10 @@ def test_migrated_db_runs_as_project_default(tmp_path, factory: FakeFactory) -> 
     path = tmp_path / "v1.db"
     _make_v1(path)
     store = Store(path)
-    manager = ProjectManager(store, serial_factory=factory, retry_interval=0.05)
+    manager = make_manager(store, factory)
     try:
         with TestClient(create_app(manager)) as c:
-            wait_until(lambda: c.get("/api/projects/default").json()["state"] == "connected")
+            assign(manager, "COM7", "default")
             st = c.get("/api/projects/default").json()
             assert st["port"] == "COM7" and st["baud"] == 921600 and st["session"] == 2
             assert _texts(c, "default")[:3] == ["v1-0", "v1-1", "v1-2"]
@@ -1034,15 +936,16 @@ def test_migrated_db_runs_as_project_default(tmp_path, factory: FakeFactory) -> 
 
 
 def test_serve_prepare_creates_default(manager: ProjectManager) -> None:
-    cli._prepare_projects(manager, None, "COM3", None)
-    [mon] = manager.monitors
+    cli._prepare_projects(manager, None, "COM3", None)  # das System-Projekt zählt nicht
+    unknown, mon = manager.monitors
+    assert unknown.project_id == UNKNOWN_ID
     assert mon.name == "default" and mon.port == "COM3"
 
 
 def test_serve_prepare_single_project_gets_port(manager: ProjectManager) -> None:
     manager.create("einzig", "COM3")
     cli._prepare_projects(manager, None, None, 9600)
-    [mon] = manager.monitors
+    _unknown, mon = manager.monitors
     assert mon.port == "COM3" and mon.status()["baud"] == 9600
     assert manager.store.get_project(mon.project_id)["baud"] == 9600
 
@@ -1051,14 +954,13 @@ def test_serve_prepare_named_project(manager: ProjectManager) -> None:
     manager.create("a", "COM3")
     manager.create("b", "COM4")
     cli._prepare_projects(manager, None, None, None)  # nichts zu tun, alle starten
-    assert [m.name for m in manager.monitors] == ["a", "b"]
+    assert [m.name for m in manager.monitors] == ["Unknown", "a", "b"]
     with pytest.raises(ProjectError) as exc:
         cli._prepare_projects(manager, None, "COM5", None)
-    assert "a, b" in exc.value.message
+    assert "(a, b)" in exc.value.message  # ohne das System-Projekt
     cli._prepare_projects(manager, "B", "COM5", None)
     assert manager.get("b").port == "COM5"
     cli._prepare_projects(manager, "c", "COM6", 9600)  # wird angelegt
     assert manager.get("c").port == "COM6"
-    with pytest.raises(ProjectError) as exc:
-        cli._prepare_projects(manager, "d", "COM6", None)
-    assert exc.value.code == "port_in_use"
+    cli._prepare_projects(manager, "d", "COM6", None)  # derselbe Port ist erlaubt
+    assert manager.get("d").port == "COM6"

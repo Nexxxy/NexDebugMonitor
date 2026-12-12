@@ -1,65 +1,71 @@
-"""Projektverwaltung: ein gemeinsamer ``Store``, je Projekt ein ``Monitor``.
+"""Projektverwaltung: ein gemeinsamer ``Store``, je Projekt ein ``Monitor``, je Port eine ``Connection``.
 
 Der ``ProjectManager`` legt Projekte an, ändert und löscht sie, führt Clear aus, prüft
-Namen und Port-Konflikte und verteilt die Ereignisse aller Monitore an seine Listener
-als ``(project_id, kind, payload)``. ``kind`` ist ``line``, ``status``, ``cleared``,
-``project_deleted`` oder ``port_taken`` (Payload ``{port, by: {id, name}}``, an das
-abgebende Projekt einer Port-Übernahme). Listener werden aus dem Thread aufgerufen, in dem das Ereignis
-entsteht, und dürfen nicht blockieren.
+Namen und verteilt die Ereignisse aller Monitore an seine Listener als
+``(project_id, kind, payload)``. ``kind`` ist ``line``, ``status``, ``cleared``,
+``lines_moved`` oder ``project_deleted``. Listener werden aus dem Thread aufgerufen, in
+dem das Ereignis entsteht, und dürfen nicht blockieren.
 
 Ein Projekt ist über seine ``id`` (UUID) oder seinen ``name`` ansprechbar (ohne
-Beachtung der Groß-/Kleinschreibung). Die ``id`` lässt sich beim Anlegen vorgeben
-(``ensure``: idempotent) und per ``update`` ändern („umschlüsseln“): Der Monitor der
-alten ``id`` wird geschlossen, Projekt, Zeilen und Sitzungen wechseln in einer
-Transaktion auf die neue ``id``, ein neuer Monitor übernimmt; die Abonnenten der alten
-``id`` bekommen ``project_deleted`` mit ``moved_to``.
+Beachtung der Groß-/Kleinschreibung). Das System-Projekt ``Unknown`` hat immer einen
+Monitor, nie einen Port; ``PATCH``/``DELETE`` darauf sind ``system_project``.
 
-Port entfernen (``update(clear_port=True)``): Verbindung schließen, Zustand ``no_port``,
-die laufende Sitzung endet mit ``port_removed``. Port-Übernahme (``take_over``): Hat ein
-anderes Projekt den Port konfiguriert, schließt es ihn (atomar im Link-Thread geprüft:
-nicht während einer Freigabe), dann wechselt die Konfiguration beider Projekte in einer
-Transaktion, die Sitzung des abgebenden Projekts endet mit ``port_taken``, seine
-Abonnenten bekommen das Ereignis ``port_taken``, zuletzt öffnet das neue Projekt den
-Port. Scheitert die Transaktion, öffnet das abgebende Projekt seinen
-Port wieder. Alles läuft unter der Manager-Sperre.
+Verbindungen (spec_rest_geraete): Läuft der Daemon, gibt es je Port, den mindestens ein
+Projekt einträgt, genau eine ``Connection`` (Vergleich ohne Beachtung der Schreibweise,
+URL-Ports eingeschlossen). Anlegen, Ändern und Löschen öffnen bzw. schließen sie nach
+Bedarf (``_sync_connections``).
+
+**Baudrate-Regel** (``connection_baud``): Eine zugeordnete Verbindung läuft mit der
+``baud`` ihres Projekts, sonst mit der des Projekts, das den Port zuletzt eingetragen
+oder geändert hat (Anlegen, ``PATCH`` mit ``port``/``baud``). Diese „letzte Änderung“
+merkt sich der Manager nur im Speicher; nach einem Daemon-Start gilt das älteste
+Projekt (nach ``created``), das den Port einträgt.
+
+Threads und Sperren: ``_lock`` (RLock) serialisiert die Verwaltungsoperationen der
+API-Threads. Die Tabellen ``_monitors`` und ``_connections`` werden nur unter ``_lock``
+und nur durch Ersetzen geändert (copy-on-write); gelesen werden sie ohne Sperre — so
+können Link-Threads in ihren Callbacks Monitore und Verbindungen finden, ohne je
+``_lock`` zu brauchen (API-Threads warten unter ``_lock`` auf Link-Futures).
+Reihenfolge der Sperren: Manager → Verbindung(en, nach Port sortiert) → Monitor → Store.
+Clear, Umschlüsseln und Löschen halten die Sperren aller Verbindungen, damit keine
+Zeile in einen gelöschten bzw. umgehängten Verlauf fällt.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
 import threading
 import time
 import unicodedata
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
-from .link import RELEASED, LinkError, SerialFactory, open_serial
-from .monitor import Monitor
+from .connection import (
+    BUFFER_LINES,
+    BUFFER_SECONDS,
+    BY_DEVICE,
+    BY_FLASH,
+    BY_SELECT,
+    COMMAND_TIMEOUT_S,
+    ID_KNOWN,
+    IDENTIFY_TIMEOUT_S,
+    Connection,
+)
+from .errors import ProjectError
+from .identify import DEFAULT_READER, MacReader
+from .link import RELEASED, PortLister, SerialFactory, open_serial, system_ports
+from .monitor import CLEARED_TEXT, Monitor
 from .projectfile import canonical_uuid
-from .store import DEFAULT_BAUD, END_PORT_REMOVED, END_PORT_TAKEN, Store
+from .store import DEFAULT_BAUD, END_PORT_REMOVED, UNKNOWN_ID, UNKNOWN_NAME, Store
 
 log = logging.getLogger(__name__)
 
 ProjectListener = Callable[[str, str, dict[str, Any]], None]
 
 NAME_MAX = 40
-
-
-class ProjectError(Exception):
-    """Fehler der Projektverwaltung mit API-Fehlercode.
-
-    ``code`` ist ``invalid_param``, ``not_found``, ``name_taken``, ``id_taken``,
-    ``port_in_use`` oder ``port_released``. ``details`` sind zusätzliche Felder des
-    Fehlerobjekts (``held_by`` bei ``port_in_use``/``port_released``).
-    """
-
-    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None):
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.details = details or {}
 
 
 # ---------------------------------------------------------------------- Prüfungen
@@ -117,9 +123,8 @@ def validate_baud(baud: Any) -> int | None:
     return baud
 
 
-def is_url_port(port: str) -> bool:
-    """URL-Ports (``loop://`` …) sind von der Port-Konflikt-Prüfung ausgenommen."""
-    return "://" in port
+def _key(port: str) -> str:
+    return port.casefold()
 
 
 # ---------------------------------------------------------------------- Manager
@@ -132,41 +137,60 @@ class ProjectManager:
         serial_factory: SerialFactory = open_serial,
         retry_interval: float = 1.0,
         clock: Callable[[], float] = time.monotonic,
+        port_lister: PortLister = system_ports,
+        mac_reader: MacReader = DEFAULT_READER,
+        buffer_seconds: float = BUFFER_SECONDS,
+        buffer_lines: int = BUFFER_LINES,
     ):
         self.store = store
         self._factory = serial_factory
         self._retry_interval = retry_interval
         self._clock = clock
+        self._port_lister = port_lister
+        self._mac_reader = mac_reader
+        self._buffer_seconds = buffer_seconds
+        self._buffer_lines = buffer_lines
         self._lock = threading.RLock()
-        self._monitors: dict[str, Monitor] = {}  # id -> Monitor, in der Reihenfolge des Anlegens
+        self._monitors: dict[str, Monitor] = {}  # id -> Monitor: Unknown zuerst, dann nach created
+        self._connections: dict[str, Connection] = {}  # Port (casefold) -> Verbindung
+        self._baud_source: dict[str, str] = {}  # Port (casefold) -> Projekt, das ihn zuletzt änderte
         self._listeners: list[ProjectListener] = []
         self._started = False
+        monitors: dict[str, Monitor] = {}
         for project in store.list_projects():
-            self._add_monitor(project)
+            mon = self._make_monitor(project)
+            monitors[mon.project_id] = mon
+            if mon.port is not None:
+                self._baud_source.setdefault(_key(mon.port), mon.project_id)  # das älteste
+        self._monitors = monitors
 
     # ------------------------------------------------------------------ Lebenszyklus
 
     def start(self) -> None:
-        """Alle Monitore starten (Daemonstart); später angelegte starten sofort."""
+        """Verbindungen öffnen (Daemonstart); später nötige öffnen sofort."""
         with self._lock:
             if self._started:
                 return
             self._started = True
-            for mon in self._monitors.values():
-                mon.start()
+            for mon in self.monitors:
+                if not mon.system:
+                    mon.note(f"Daemon started, {mon.config_text()}")
+            self._sync_connections()
 
     def stop(self) -> None:
         """Alle Verbindungen schließen."""
         with self._lock:
             self._started = False
-            monitors = list(self._monitors.values())
-        for mon in monitors:
-            mon.stop()
+            conns = list(self._connections.values())
+            self._connections = {}
+        for conn in conns:
+            conn.stop()
 
     def announce_shutdown(self, reason: str) -> None:
-        """Je Projekt die system-Zeile „Daemon wird beendet (…)“."""
+        """Je Projekt (ohne ``Unknown``) die system-Zeile „Daemon shutting down (…)“."""
         for mon in self.monitors:
-            mon.announce_shutdown(reason)
+            if not mon.system:
+                mon.announce_shutdown(reason)
 
     def add_listener(self, fn: ProjectListener) -> None:
         self._listeners.append(fn)
@@ -175,77 +199,244 @@ class ProjectManager:
         if fn in self._listeners:
             self._listeners.remove(fn)
 
-    # ------------------------------------------------------------------ Abfragen
+    # ------------------------------------------------------------------ Abfragen (ohne Sperre)
 
     @property
     def monitors(self) -> list[Monitor]:
-        with self._lock:
-            return list(self._monitors.values())
+        return list(self._monitors.values())
 
     def projects(self) -> list[dict[str, Any]]:
-        """Alle ``Project``-Objekte in der Reihenfolge des Anlegens."""
+        """Alle ``Project``-Objekte: ``Unknown`` zuerst, dann nach ``created``."""
         return [mon.status() for mon in self.monitors]
 
     def exists(self, project_id: str) -> bool:
-        with self._lock:
-            return project_id in self._monitors
+        return project_id in self._monitors
+
+    def monitor(self, project_id: str | None) -> Monitor | None:
+        return self._monitors.get(project_id) if project_id is not None else None
+
+    def project_ref(self, project_id: str | None) -> dict[str, str] | None:
+        mon = self.monitor(project_id)
+        return _ref(mon) if mon is not None else None
 
     def get(self, ref: str) -> Monitor:
         """Projekt über ``id`` oder ``name``; ``ProjectError(not_found)``, wenn es fehlt."""
-        with self._lock:
-            mon = self._monitors.get(ref)
-            if mon is not None:
+        monitors = self._monitors
+        mon = monitors.get(ref)
+        if mon is not None:
+            return mon
+        key = ref.strip().casefold()
+        for mon in monitors.values():
+            if mon.project_id == key or mon.name.casefold() == key:
                 return mon
-            key = ref.strip().casefold()
-            for mon in self._monitors.values():
-                if mon.project_id == key or mon.name.casefold() == key:
-                    return mon
         raise ProjectError("not_found", f"Project {ref} does not exist")
 
-    def find_by_port(self, port: str) -> Monitor | None:
-        """Projekt, dessen konfigurierter Port ``port`` ist (ohne Beachtung der Schreibweise)."""
-        key = port.casefold()
-        for mon in self.monitors:
-            if mon.port is not None and mon.port.casefold() == key:
-                return mon
+    def connection(self, port: str | None) -> Connection | None:
+        """Verbindung des Ports (ohne Beachtung der Schreibweise), sonst ``None``."""
+        return self._connections.get(_key(port)) if port else None
+
+    def connections(self) -> list[Connection]:
+        """Alle Verbindungen, nach Port sortiert."""
+        return sorted(self._connections.values(), key=lambda c: c.key)
+
+    def projects_on_port(self, port: str) -> list[Monitor]:
+        """Projekte, die den Port eintragen, nach ``created``."""
+        key = _key(port)
+        return [m for m in self.monitors if m.port is not None and _key(m.port) == key]
+
+    def refs_on_port(self, port: str) -> list[dict[str, str]]:
+        return [_ref(m) for m in self.projects_on_port(port)]
+
+    def port_of_mac(self, mac: str) -> str | None:
+        """Port, an dem das Gerät gerade identifiziert steckt."""
+        for conn in self._connections.values():
+            if conn.identity == ID_KNOWN and conn.mac == mac:
+                return conn.port
         return None
 
-    def port_users(self) -> dict[str, str]:
-        """Geöffnete Ports (casefold) → Name des Projekts, das sie offen hat."""
-        users: dict[str, str] = {}
+    def connection_baud(self, conn: Connection) -> int:
+        """Baudrate-Regel: zugeordnetes Projekt, sonst das, das den Port zuletzt änderte."""
+        mon = self.monitor(conn.assigned) or self.monitor(self._baud_source.get(conn.key))
+        if mon is None:
+            on_port = self.projects_on_port(conn.port)
+            mon = on_port[0] if on_port else None
+        return mon.baud if mon is not None else DEFAULT_BAUD
+
+    def port_owner(self, conn: Connection) -> Monitor | None:
+        """Projekt einer Verbindung für ``release``/``acquire`` per Port: das zugeordnete,
+        sonst das älteste (ohne System-Projekt), das den Port einträgt."""
+        mon = self.monitor(conn.assigned)
+        if mon is not None:
+            return mon
+        on_port = self.projects_on_port(conn.port)
+        return on_port[0] if on_port else None
+
+    # ------------------------------------------------------------------ Ereignisse
+
+    def connection_changed(self, conn: Connection, extra: Iterable[str] = ()) -> None:
+        """``status`` an alle Projekte, die eine Verbindung betrifft (eingetragen, zugeordnet,
+        ``extra``) — aus beliebigem Thread, ohne Sperre."""
+        ids = {m.project_id for m in self.projects_on_port(conn.port)}
+        ids.update(p for p in (conn.assigned, *extra) if p is not None)
         for mon in self.monitors:
-            port = mon.open_port
-            if port is not None:
-                users.setdefault(port.casefold(), mon.name)
-        return users
+            if mon.project_id in ids:
+                mon.publish_status()
 
-    # ------------------------------------------------------------------ Ändern
+    def sync_baud(self, conn: Connection, wait: bool = True, end_release: bool = False) -> None:
+        """Baudrate der Verbindung nach der Baudrate-Regel setzen (Neu-Öffnen).
 
-    def create(
-        self, name: Any, port: Any = None, baud: Any = None, project_id: Any = None, take_over: bool = False
-    ) -> dict[str, Any]:
-        """Projekt anlegen; läuft der Daemon, startet die Verbindung sofort.
+        Während einer Freigabe nur mit ``end_release`` (Konfigurationsänderung); sonst gilt
+        die Baudrate beim ``acquire``. ``wait=False`` (aus dem Link-Thread): nur anstoßen.
+        """
+        if conn is not self._connections.get(conn.key):
+            return
+        st = conn.link.status()
+        baud = self.connection_baud(conn)
+        if st.baud == baud or (st.state == RELEASED and not end_release):
+            return
+        fut = conn.link.configure(baud=baud)
+        if wait:
+            fut.result(COMMAND_TIMEOUT_S)
+
+    # ------------------------------------------------------------------ Verbindungen: Operationen
+
+    def _conn_for(self, port: Any) -> Connection:
+        if not isinstance(port, str) or not port.strip():
+            raise ProjectError("invalid_param", "port is missing")
+        conn = self.connection(port.strip())
+        if conn is None:
+            raise ProjectError("not_found", f"There is no connection for port {port}")
+        return conn
+
+    def identify(self, port: str, timeout_s: float = IDENTIFY_TIMEOUT_S) -> dict[str, Any]:
+        """Identität der Verbindung ermitteln: ``{identified, message, connection}``."""
+        conn = self._conn_for(port)
+        identified, message = conn.identify(timeout_s)
+        return {"identified": identified, "message": message, "connection": conn.status()}
+
+    def assign(self, port: str, project: str, force: bool = False) -> dict[str, Any]:
+        """Verbindung einem Projekt zuordnen (Auswahl): ``Connection``."""
+        conn = self._conn_for(port)
+        mon = self.get(project)
+        with self._lock:
+            conn.assign(mon.project_id, BY_SELECT, force=force)
+        return conn.status()
+
+    def dismiss(self, port: str) -> dict[str, Any]:
+        conn = self._conn_for(port)
+        conn.dismiss()
+        return conn.status()
+
+    def release(self, project: str | None, port: str | None, timeout_s: float) -> dict[str, Any]:
+        """``POST /api/port/release``: Verbindung freigeben (ohne Flash-Schutz).
+
+        Mit Projekt (nicht ``Unknown``) wird die Verbindung ihm zugeordnet (Regel 7:
+        ``device``, wenn die MAC ihm gehört, sonst ``flash``); gehört die MAC einem
+        anderen Projekt, bleibt die Zuordnung (der Flash-Schutz folgt mit G6).
+        """
+        not_released = {
+            "released": False, "project": None, "port": None, "mac": None, "forced": False, "status": None,
+        }
+        with self._lock:
+            mon = self.get(project) if project else None
+            if mon is not None and port is None:
+                port = mon.port
+                if port is None:
+                    raise ProjectError(
+                        "no_port_configured", f"Project {mon.name} has no port — nothing to release"
+                    )
+            if port is None:
+                raise ProjectError("invalid_param", "project (query) or port (body) is missing")
+            conn = self.connection(port)
+            if conn is None:
+                return not_released
+            if mon is not None and not mon.system:
+                device = self.store.get_device(conn.mac) if conn.identity == ID_KNOWN and conn.mac else None
+                if device is None or device["project_id"] == mon.project_id:
+                    by = BY_DEVICE if device is not None else BY_FLASH
+                    conn.assign(mon.project_id, by, check_released=False)
+            mac = conn.mac if conn.identity == ID_KNOWN else None
+            conn.link.release(timeout_s).result(COMMAND_TIMEOUT_S)
+            affected = mon if mon is not None and not mon.system else self.port_owner(conn)
+            assert affected is not None
+            return {
+                "released": True, "project": affected.project_id, "port": conn.port, "mac": mac,
+                "forced": False, "status": affected.status(),
+            }
+
+    def acquire(self, project: str | None, port: str | None) -> dict[str, Any]:
+        """``POST /api/port/acquire``: Freigabe beenden; Ergebnis ``Project``."""
+        with self._lock:
+            if project:
+                mon: Monitor | None = self.get(project)
+                assert mon is not None
+                if mon.port is None:
+                    raise ProjectError("no_port_configured", f"Project {mon.name} has no port")
+                conn = self.connection(mon.port)
+            elif port:
+                conn = self.connection(port)
+                if conn is None:
+                    raise ProjectError("not_found", f"No project has port {port}")
+                mon = self.port_owner(conn)
+            else:
+                raise ProjectError("invalid_param", "project (query) or port (body) is missing")
+            if conn is not None:
+                conn.link.acquire().result(COMMAND_TIMEOUT_S)
+                self.sync_baud(conn)
+            assert mon is not None
+            return mon.status()
+
+    # ------------------------------------------------------------------ Projekte ändern
+
+    def create(self, name: Any, port: Any = None, baud: Any = None, project_id: Any = None) -> dict[str, Any]:
+        """Projekt anlegen; läuft der Daemon, öffnet die Verbindung des Ports, falls nötig.
 
         ``project_id`` gibt die ``id`` vor (sonst neue UUID4); gibt es sie schon:
-        ``ProjectError(id_taken)``. Idempotentes Anlegen: ``ensure``. ``take_over``
-        übernimmt den Port von dem Projekt, das ihn konfiguriert hat. Ergebnis: ``Project``
-        plus ``taken_from``.
+        ``ProjectError(id_taken)``. Idempotentes Anlegen: ``ensure``.
         """
-        status, _created = self._create(name, port, baud, project_id, existing_ok=False, take_over=take_over)
+        status, _created = self._create(name, port, baud, project_id, existing_ok=False)
         return status
 
     def ensure(
-        self, project_id: Any, name: Any, port: Any = None, baud: Any = None, take_over: bool = False
+        self, project_id: Any, name: Any, port: Any = None, baud: Any = None
     ) -> tuple[dict[str, Any], bool]:
-        """Projekt mit dieser ``id`` sicherstellen: ``(Project plus taken_from, angelegt)``.
+        """Projekt mit dieser ``id`` sicherstellen: ``(Project, angelegt)``.
 
-        Gibt es die ``id`` schon, bleibt das Projekt unverändert (``angelegt`` ist
-        ``False``, auch ``take_over`` wirkt nicht); die übrigen Felder werden trotzdem
-        geprüft.
+        Gibt es die ``id`` schon, bleibt das Projekt unverändert; die übrigen Felder werden
+        trotzdem geprüft.
         """
         if project_id is None:
             raise ProjectError("invalid_param", "id is missing")
-        return self._create(name, port, baud, project_id, existing_ok=True, take_over=take_over)
+        return self._create(name, port, baud, project_id, existing_ok=True)
+
+    def _create(
+        self, name: Any, port: Any, baud: Any, project_id: Any, existing_ok: bool
+    ) -> tuple[dict[str, Any], bool]:
+        name = validate_name(name)
+        port = validate_port(port)
+        baud = validate_baud(baud)
+        pid = validate_project_id(project_id)
+        with self._lock:
+            if pid is not None and pid in self._monitors:
+                existing = self._monitors[pid]
+                if existing_ok and pid != UNKNOWN_ID:  # POST ändert nie ein vorhandenes Projekt
+                    return existing.status(), False
+                raise ProjectError("id_taken", f"The id {pid} already belongs to project {existing.name}")
+            self._check_name_free(name, None, wanted_id=pid)
+            try:
+                project = self.store.create_project(name, port, baud or DEFAULT_BAUD, pid)
+            except sqlite3.IntegrityError as exc:
+                raise ProjectError("name_taken", f"A project named {name} already exists") from exc
+            mon = self._make_monitor(project)
+            self._monitors = {**self._monitors, mon.project_id: mon}
+            if port is not None:
+                self._baud_source[_key(port)] = mon.project_id
+            if self._started:
+                mon.note(f"Project created, {mon.config_text()}")
+                self._sync_connections()
+                self._sync_port_baud(port)
+            status = mon.status()
+        return status, True
 
     def update(
         self,
@@ -255,15 +446,15 @@ class ProjectManager:
         baud: Any = None,
         project_id: Any = None,
         clear_port: bool = False,
-        take_over: bool = False,
     ) -> dict[str, Any]:
-        """Name, Port, Baudrate oder ``id`` ändern, Port entfernen bzw. übernehmen.
+        """Name, Port, Baudrate oder ``id`` ändern bzw. den Port entfernen.
 
-        Port/Baud öffnen die Verbindung neu (neue ``connect``-Sitzung, Freigabe endet);
-        eine reine Umbenennung berührt die Verbindung nicht. ``clear_port`` entfernt den
-        Port (``no_port``, Sitzung endet mit ``port_removed``). Eine neue ``id`` schlüsselt
-        das Projekt um (``_rekey``); die übrigen Felder desselben Aufrufs gelten mit.
-        Ergebnis: ``Project`` plus ``taken_from``.
+        Neu geöffnet wird nur, wenn sich dadurch eine Verbindung ändert (neuer Port, alter
+        Port ohne Projekt, Baudrate nach der Baudrate-Regel); eine reine Umbenennung
+        berührt keine Verbindung. Hatte die Verbindung des alten Ports eine Sitzung in
+        diesem Projekt (zugeordnet), endet sie: beim Entfernen mit ``port_removed``, beim
+        Wechsel auf einen anderen Port ohne ``end_reason``. Eine neue ``id`` schlüsselt um
+        (``_rekey``); die übrigen Felder desselben Aufrufs gelten mit.
         """
         name = validate_name(name) if name is not None else None
         port = validate_port(port)
@@ -273,65 +464,86 @@ class ProjectManager:
             raise ProjectError("invalid_param", "port cannot be set and removed at the same time")
         with self._lock:
             mon = self.get(ref)
+            _check_not_system(mon)
             if name is not None:
                 self._check_name_free(name, mon)
-            holder = self._port_holder(port, mon, take_over)
             rekey = new_id is not None and new_id != mon.project_id
             if rekey and new_id in self._monitors:
                 other = self._monitors[new_id]
                 raise ProjectError("id_taken", f"The id {new_id} already belongs to project {other.name}")
             clear_port = clear_port and mon.port is not None  # ohne Port: nichts zu entfernen
+            old_port, old_baud = mon.port, mon.baud
             if rekey:
                 assert new_id is not None
                 old_id: str | None = mon.project_id
-                status = self._rekey(mon, new_id, name, port, baud, clear_port, holder)
+                mon = self._rekey(mon, new_id, name, port, baud, clear_port)
             else:
                 old_id = None
-                status = self._update_in_place(mon, name, port, baud, clear_port, holder)
+                self._save(mon, name, port, baud, clear_port)
+            self._apply_config(mon, old_port, old_baud, port, baud, clear_port)
+            status = mon.status()
         if old_id is not None:
             self._publish(old_id, "project_deleted", {"moved_to": new_id})
         return status
 
-    def _update_in_place(
+    def _save(
+        self, mon: Monitor, name: str | None, port: str | None, baud: int | None, clear_port: bool
+    ) -> None:
+        """Name/Port/Baud speichern (unter ``_lock``, geprüft)."""
+        if name is None and port is None and baud is None and not clear_port:
+            return
+        try:
+            project = self.store.update_project(
+                mon.project_id, name=name, port=port, baud=baud, clear_port=clear_port
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ProjectError("name_taken", f"A project named {name} already exists") from exc
+        assert project is not None
+        mon.name = project["name"]
+        mon.set_config(project["port"], project["baud"])
+
+    def _apply_config(
         self,
         mon: Monitor,
-        name: str | None,
+        old_port: str | None,
+        old_baud: int,
         port: str | None,
         baud: int | None,
         clear_port: bool,
-        holder: Monitor | None,
-    ) -> dict[str, Any]:
-        """Name, Port, Baudrate ändern, Port entfernen/übernehmen (unter ``self._lock``, geprüft)."""
-        if name is not None and name != mon.name:
-            try:
-                self.store.update_project(mon.project_id, name=name)
-            except sqlite3.IntegrityError as exc:
-                raise ProjectError("name_taken", f"A project named {name} already exists") from exc
-            mon.name = name
-        if port is None and baud is None and not clear_port:
-            return _with_taken_from(mon.status(), None)
-        holder_port = self._detach_holder(holder, mon.name) if holder is not None else None
-        try:
-            project = self.store.update_project(
-                mon.project_id, port=port, baud=baud, clear_port=clear_port, take_port_from=_id_of(holder)
-            )
-        except BaseException:
-            if holder is not None:
-                self._restore_holder(holder, holder_port)
-            raise
-        assert project is not None
-        if holder is not None:
-            self._finish_holder(holder, holder_port, _ref(mon))
-        if not self._started:  # Link läuft noch nicht: Monitor mit neuer Konfiguration neu bauen
-            if clear_port:
-                self.store.end_session(mon.project_id, END_PORT_REMOVED)
-            mon = self._add_monitor(project)
-        elif clear_port:
-            mon.drop_port(baud=baud)
-            mon.end_session(END_PORT_REMOVED)
-        else:
-            mon.apply_config(port, baud, _taken_note(port, holder))
-        return _with_taken_from(mon.status(), holder)
+    ) -> None:
+        """Nach dem Speichern: Sitzungen, Zeilen und Verbindungen an Port/Baud anpassen."""
+        port_changed = clear_port or (port is not None and (old_port is None or _key(port) != _key(old_port)))
+        if port is not None or (baud is not None and mon.port is not None):
+            self._baud_source[_key(mon.port or "")] = mon.project_id
+        if not port_changed and (baud is None or baud == old_baud):
+            return
+        if old_port is not None and port_changed:
+            old_conn = self.connection(old_port)
+            if old_conn is not None and old_conn.assigned == mon.project_id:
+                nr = old_conn.session_of(mon.project_id)
+                if nr is not None:
+                    mon.end_session(END_PORT_REMOVED if clear_port else None, session=nr)
+            if self._baud_source.get(_key(old_port)) == mon.project_id:
+                others = self.projects_on_port(old_port)
+                if others:
+                    self._baud_source[_key(old_port)] = others[0].project_id
+                else:
+                    self._baud_source.pop(_key(old_port), None)
+        if clear_port:
+            mon.note(f"Port {old_port} removed")
+        elif self._started:
+            mon.note(f"Configuration: {mon.config_text()}")
+        if not self._started:
+            return
+        self._sync_connections()
+        self._sync_port_baud(old_port)
+        self._sync_port_baud(mon.port)
+        mon.publish_status()
+
+    def _sync_port_baud(self, port: str | None) -> None:
+        conn = self.connection(port)
+        if conn is not None:
+            self.sync_baud(conn, end_release=True)
 
     def _rekey(
         self,
@@ -341,202 +553,162 @@ class ProjectManager:
         port: str | None,
         baud: int | None,
         clear_port: bool,
-        holder: Monitor | None,
-    ) -> dict[str, Any]:
-        """Projekt auf ``new_id`` umschlüsseln (unter ``self._lock``, alles geprüft).
+    ) -> Monitor:
+        """Projekt auf ``new_id`` umschlüsseln (unter ``_lock``, alles geprüft).
 
-        Erst den Monitor schließen (danach entstehen keine Zeilen unter der alten ``id``
-        mehr), dann Projekt, Zeilen und Sitzungen in einer Transaktion umstellen, zuletzt
-        einen Monitor unter der neuen ``id`` an derselben Stelle der Reihenfolge einsetzen.
-        Läuft der Daemon, öffnet er die Verbindung neu (neue ``connect``-Sitzung).
-        Scheitert die Transaktion, läuft das Projekt unter der alten ``id`` weiter (und ein
-        abgebendes Projekt mit seinem Port).
+        Unter den Sperren aller Verbindungen: Monitor schließen, Projekt, Zeilen, Sitzungen
+        und Geräte in einer Transaktion umstellen, neuen Monitor an derselben Stelle
+        einsetzen; Zuordnungen und Sitzungen der Verbindungen folgen. Die Verbindungen
+        bleiben offen. Scheitert die Transaktion, läuft das Projekt unter der alten ``id``
+        weiter.
         """
         old_id = mon.project_id
-        holder_port = self._detach_holder(holder, name or mon.name) if holder is not None else None
-        mon.close()
-        try:
-            project = self.store.rekey_project(
-                old_id, new_id, name=name, port=port, baud=baud, clear_port=clear_port,
-                take_port_from=_id_of(holder),
-            )
-        except BaseException as exc:
-            self._reopen(old_id, "Project ID not changed")
-            if holder is not None:
-                self._restore_holder(holder, holder_port)
-            if not isinstance(exc, sqlite3.IntegrityError):
-                raise
-            if "projects.name" in str(exc):
-                raise ProjectError("name_taken", f"A project named {name} already exists") from exc
-            raise ProjectError("id_taken", f"The id {new_id} is already taken") from exc
-        if project is None:  # kann unter der Sperre nicht passieren
-            del self._monitors[old_id]
-            raise ProjectError("not_found", f"Project {old_id} does not exist")
-        if holder is not None:
-            self._finish_holder(holder, holder_port, {"id": new_id, "name": project["name"]})
-        if clear_port:
-            self.store.end_session(new_id, END_PORT_REMOVED)
-        new = self._make_monitor(project)
-        self._monitors = {
-            (new_id if pid == old_id else pid): (new if pid == old_id else m)
-            for pid, m in self._monitors.items()
-        }
-        if self._started:
-            note = _taken_note(port, holder)
-            if note is not None:
-                new.note(note)
-            new.start(f"Project ID changed (was {old_id})")
-        return _with_taken_from(new.status(), holder)
-
-    def _reopen(self, project_id: str, note: str) -> None:
-        """Monitor eines Projekts neu aufbauen (gleiche Stelle) und ggf. starten."""
-        project = self.store.get_project(project_id)
-        if project is None:
-            self._monitors.pop(project_id, None)
-            return
-        mon = self._add_monitor(project)
-        if self._started:
-            mon.start(note)
-
-    def _create(
-        self, name: Any, port: Any, baud: Any, project_id: Any, existing_ok: bool, take_over: bool = False
-    ) -> tuple[dict[str, Any], bool]:
-        name = validate_name(name)
-        port = validate_port(port)
-        baud = validate_baud(baud)
-        pid = validate_project_id(project_id)
-        with self._lock:
-            if pid is not None and pid in self._monitors:
-                existing = self._monitors[pid]
-                if existing_ok:  # POST ändert nie ein vorhandenes Projekt, auch kein take_over
-                    return _with_taken_from(existing.status(), None), False
-                raise ProjectError("id_taken", f"The id {pid} already belongs to project {existing.name}")
-            self._check_name_free(name, None, wanted_id=pid)
-            holder = self._port_holder(port, None, take_over)
-            holder_port = self._detach_holder(holder, name) if holder is not None else None
+        with self._all_connections_locked() as conns:
+            mon.close()
             try:
-                project = self.store.create_project(
-                    name, port, baud or DEFAULT_BAUD, pid, take_port_from=_id_of(holder)
+                project = self.store.rekey_project(
+                    old_id, new_id, name=name, port=port, baud=baud, clear_port=clear_port
                 )
             except BaseException as exc:
-                if holder is not None:
-                    self._restore_holder(holder, holder_port)
-                if isinstance(exc, sqlite3.IntegrityError):
+                self._replace_monitor(old_id, self._make_monitor_from_store(old_id))
+                if not isinstance(exc, sqlite3.IntegrityError):
+                    raise
+                if "projects.name" in str(exc):
                     raise ProjectError("name_taken", f"A project named {name} already exists") from exc
-                raise
-            if holder is not None:
-                self._finish_holder(holder, holder_port, {"id": project["id"], "name": project["name"]})
-            mon = self._add_monitor(project)
-            if self._started:
-                note = _taken_note(port, holder)
-                if note is not None:
-                    mon.note(note)
-                mon.start("Project created")
-            status = _with_taken_from(mon.status(), holder)
-        return status, True
+                raise ProjectError("id_taken", f"The id {new_id} is already taken") from exc
+            if project is None:  # kann unter der Sperre nicht passieren
+                self._monitors = {k: v for k, v in self._monitors.items() if k != old_id}
+                raise ProjectError("not_found", f"Project {old_id} does not exist")
+            new = self._make_monitor(project)
+            new._since = mon._since
+            self._monitors = {
+                (new_id if pid == old_id else pid): (new if pid == old_id else m)
+                for pid, m in self._monitors.items()
+            }
+            for conn in conns:
+                conn.project_rekeyed(old_id, new_id)
+            for key, pid in list(self._baud_source.items()):
+                if pid == old_id:
+                    self._baud_source[key] = new_id
+        if self._started:
+            new.note(f"Project ID changed (was {old_id}), {new.config_text()}")
+        return new
 
     def delete(self, ref: str) -> None:
-        """Verbindung stoppen, Projekt samt Zeilen und Sitzungen löschen."""
+        """Projekt samt Zeilen, Sitzungen und Geräten löschen; seine Verbindungen sind danach
+        nicht zugeordnet, Ports ohne Projekt werden geschlossen."""
         with self._lock:
             mon = self.get(ref)
-            mon.close()
-            del self._monitors[mon.project_id]
-            self.store.delete_project(mon.project_id)
-        self._publish(mon.project_id, "project_deleted", {})
+            _check_not_system(mon)
+            pid = mon.project_id
+            with self._all_connections_locked() as conns:
+                mon.close()
+                self.store.delete_project(pid)
+                self._monitors = {k: v for k, v in self._monitors.items() if k != pid}
+                for conn in conns:
+                    conn.project_removed(pid)
+            for key, source in list(self._baud_source.items()):
+                if source == pid:
+                    del self._baud_source[key]
+            if self._started:
+                self._sync_connections()
+                for conn in self.connections():
+                    self.sync_baud(conn)
+                    self.connection_changed(conn)
+        self._publish(pid, "project_deleted", {})
 
     def clear(self, ref: str) -> dict[str, Any]:
-        """Zeilen und Sitzungen des Projekts löschen (Antwort von ``POST …/clear``)."""
-        mon = self.get(ref)
-        lines, sessions = mon.clear()
+        """Zeilen und Sitzungen des Projekts löschen (Antwort von ``POST …/clear``).
+
+        Ist eine Verbindung offen, deren Routing-Ziel das Projekt ist, beginnt sofort eine
+        Sitzung ``clear`` (die erste mit „History cleared“); sonst beginnt Sitzung 1 mit dem
+        nächsten Verbindungsaufbau. ``cleared`` geht vor allen Zeilen der neuen Sitzung hinaus.
+        """
+        with self._lock:
+            mon = self.get(ref)
+            pid = mon.project_id
+            with self._all_connections_locked() as conns:
+                lines, sessions = self.store.clear_project(pid)
+                mon.publish("cleared", {})
+                first: int | None = None
+                for conn in conns:
+                    nr = conn.after_clear(pid)
+                    if nr is not None and first is None:
+                        first = nr
+                        mon.system_line(CLEARED_TEXT, session=nr)
+            if first is None:
+                mon.publish_status()
         return {"cleared": {"lines": lines, "sessions": sessions}, "project": mon.status()}
 
     # ------------------------------------------------------------------ intern
 
+    @contextlib.contextmanager
+    def _all_connections_locked(self) -> Iterator[list[Connection]]:
+        """Sperren aller Verbindungen (nach Port sortiert) halten."""
+        conns = self.connections()
+        with contextlib.ExitStack() as stack:
+            for conn in conns:
+                stack.enter_context(conn.lock)
+            yield conns
+
+    def _sync_connections(self) -> None:
+        """Je eingetragenem Port eine laufende Verbindung; überzählige schließen (unter ``_lock``)."""
+        if not self._started:
+            return
+        wanted: dict[str, Monitor] = {}
+        for mon in self.monitors:
+            if mon.port is not None:
+                wanted.setdefault(_key(mon.port), mon)
+        current = dict(self._connections)
+        removed = [conn for key, conn in current.items() if key not in wanted]
+        added: list[Connection] = []
+        for key, mon in wanted.items():
+            if key not in current:
+                assert mon.port is not None
+                conn = Connection(
+                    self, mon.port, self._initial_baud(key, mon), self._factory, self._retry_interval,
+                    self._clock, self._port_lister, self._mac_reader,
+                    self._buffer_seconds, self._buffer_lines,
+                )
+                current[key] = conn
+                added.append(conn)
+        for conn in removed:
+            del current[conn.key]
+        self._connections = current
+        for conn in removed:
+            conn.stop()
+        for conn in added:
+            conn.start()
+
+    def _initial_baud(self, key: str, fallback: Monitor) -> int:
+        mon = self.monitor(self._baud_source.get(key)) or fallback
+        return mon.baud
+
     def _make_monitor(self, project: dict[str, Any]) -> Monitor:
-        mon = Monitor(self.store, project, self._factory, self._retry_interval, self._clock)
+        mon = Monitor(self.store, project, self)
         pid = mon.project_id
         mon.add_listener(lambda kind, payload: self._publish(pid, kind, payload))
         return mon
 
-    def _add_monitor(self, project: dict[str, Any]) -> Monitor:
-        """Monitor bauen und eintragen (vorhandene ``id``: an derselben Stelle ersetzen)."""
-        mon = self._make_monitor(project)
-        self._monitors[mon.project_id] = mon
-        return mon
+    def _make_monitor_from_store(self, project_id: str) -> Monitor:
+        project = self.store.get_project(project_id)
+        assert project is not None
+        return self._make_monitor(project)
+
+    def _replace_monitor(self, project_id: str, mon: Monitor) -> None:
+        self._monitors = {pid: (mon if pid == project_id else m) for pid, m in self._monitors.items()}
 
     def _check_name_free(self, name: str, own: Monitor | None, wanted_id: str | None = None) -> None:
         key = name.casefold()
         for mon in self._monitors.values():
             if mon is not own and mon.name.casefold() == key:
                 message = f"A project named {mon.name} already exists"
-                if wanted_id is not None:
+                if wanted_id is not None and not mon.system:
                     message += (
                         f" (id {mon.project_id}) — to move it to the id {wanted_id}:"
                         f' PATCH /api/projects/{mon.project_id} with {{"id": "{wanted_id}"}}'
                     )
                 raise ProjectError("name_taken", message)
-
-    def _port_holder(self, port: str | None, own: Monitor | None, take_over: bool) -> Monitor | None:
-        """Anderes Projekt, das ``port`` konfiguriert hat (unter ``self._lock``), sonst ``None``.
-
-        Ohne ``take_over`` ist ein solches Projekt ein Konflikt (``port_in_use``); mit
-        ``take_over`` ist es der Abgebende, außer es hat den Port gerade freigegeben
-        (``port_released``). URL-Ports sind ausgenommen.
-        """
-        if port is None or is_url_port(port):
-            return None
-        key = port.casefold()
-        for mon in self._monitors.values():
-            if mon is not own and mon.port is not None and mon.port.casefold() == key:
-                if not take_over:
-                    raise ProjectError(
-                        "port_in_use",
-                        f'Port {port} is already configured in project {mon.name} — take it over with'
-                        f' "take_over": true',
-                        {"held_by": _ref(mon)},
-                    )
-                if mon.state == RELEASED:
-                    raise _released_error(mon)
-                return mon
-        return None
-
-    def _detach_holder(self, holder: Monitor, new_name: str) -> str | None:
-        """Abgebendes Projekt schließt seinen Port (unter ``self._lock``); liefert den Port.
-
-        Läuft der Daemon, prüft der Link-Thread atomar, dass keine Freigabe läuft.
-        """
-        port = holder.port
-        if self._started:
-            try:
-                holder.drop_port(f"Port {port} handed over to project {new_name}", refuse_released=True)
-            except LinkError as exc:
-                if exc.code == "port_released":
-                    raise _released_error(holder) from exc
-                raise
-        return port
-
-    def _restore_holder(self, holder: Monitor, port: str | None) -> None:
-        """Transaktion gescheitert: das abgebende Projekt öffnet seinen Port wieder."""
-        if not self._started or port is None:
-            return
-        try:
-            holder.apply_config(port, note=f"Port takeover failed, port {port} reopened")
-        except Exception:
-            log.exception("Could not reopen port %s of project %s", port, holder.name)
-
-    def _finish_holder(self, holder: Monitor, port: str | None, by: dict[str, str]) -> None:
-        """Nach der Transaktion: Sitzung des abgebenden Projekts endet mit ``port_taken``.
-
-        Danach geht das Ereignis ``port_taken`` (``{port, by}``) an die Abonnenten des
-        abgebenden Projekts — nach dessen „handed over“-Zeile und ``status`` (``no_port``),
-        die ``_detach_holder`` schon erzeugt hat.
-        """
-        holder.end_session(END_PORT_TAKEN)
-        if not self._started:  # Link läuft nicht: Monitor ohne Port neu bauen
-            project = self.store.get_project(holder.project_id)
-            if project is not None:
-                self._add_monitor(project)
-        self._publish(holder.project_id, "port_taken", {"port": port, "by": dict(by)})
 
     def _publish(self, project_id: str, kind: str, payload: dict[str, Any]) -> None:
         for fn in list(self._listeners):
@@ -546,32 +718,14 @@ class ProjectManager:
                 log.exception("Listener error")
 
 
+def _check_not_system(mon: Monitor) -> None:
+    """``PATCH``/``DELETE`` des System-Projekts ``Unknown``: ``system_project``."""
+    if mon.project_id == UNKNOWN_ID:
+        raise ProjectError("system_project", f"{UNKNOWN_NAME} is the system project and cannot be changed")
+
+
 def _ref(mon: Monitor) -> dict[str, str]:
     return {"id": mon.project_id, "name": mon.name}
-
-
-def _id_of(mon: Monitor | None) -> str | None:
-    return mon.project_id if mon is not None else None
-
-
-def _released_error(holder: Monitor) -> ProjectError:
-    return ProjectError(
-        "port_released",
-        f"Port {holder.port} of project {holder.name} is currently released (e.g. flashing)"
-        " — try again once it is acquired again",
-        {"held_by": _ref(holder)},
-    )
-
-
-def _taken_note(port: str | None, holder: Monitor | None) -> str | None:
-    """system-Zeile des übernehmenden Projekts."""
-    return f"Port {port} taken over from project {holder.name}" if holder is not None else None
-
-
-def _with_taken_from(status: dict[str, Any], holder: Monitor | None) -> dict[str, Any]:
-    """Antwort von POST/PATCH: ``Project`` plus ``taken_from`` (``{id, name}`` oder ``None``)."""
-    status["taken_from"] = _ref(holder) if holder is not None else None
-    return status
 
 
 __all__ = ["ProjectError", "ProjectListener", "ProjectManager", "validate_name", "validate_project_id"]

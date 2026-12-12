@@ -10,14 +10,22 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from conftest import FakeFactory, wait_until
+from conftest import FakeFactory, assign, make_manager, wait_until
 from dbgmon import server as server_mod
 from dbgmon.monitor import Monitor
-from dbgmon.projects import ProjectManager
 from dbgmon.server import create_app
-from dbgmon.store import Store
+from dbgmon.store import UNKNOWN_ID, Store
 
 NAME = "wetter"
+
+PROJECT_KEYS = {
+    "id", "name", "state", "state_since", "port", "baud", "session", "last_id",
+    "lease_remaining_s", "last_error", "created", "system", "devices", "board", "board_owner",
+}
+CONNECTION_KEYS = {
+    "port", "baud", "state", "state_since", "lease_remaining_s", "last_error", "identity", "mac",
+    "chip", "project", "assigned_by", "needs_assignment", "projects",
+}
 
 
 def q(path: str, project: str = NAME) -> str:
@@ -26,7 +34,7 @@ def q(path: str, project: str = NAME) -> str:
 
 
 def _make(store: Store, factory: FakeFactory, port: str | None = "COM3", **app_kw):
-    manager = ProjectManager(store, serial_factory=factory, retry_interval=0.05)
+    manager = make_manager(store, factory)
     manager.create(NAME, port)
     return manager, TestClient(create_app(manager, **app_kw))
 
@@ -36,7 +44,8 @@ def ctx(store: Store, factory: FakeFactory):
     manager, client = _make(store, factory)
     with client:
         monitor = manager.get(NAME)
-        wait_until(lambda: monitor.status()["state"] == "connected")
+        assign(manager, "COM3", NAME)
+        wait_until(lambda: monitor.status()["session"] == 1)
         yield SimpleNamespace(client=client, manager=manager, monitor=monitor, store=store, factory=factory)
 
 
@@ -70,18 +79,25 @@ def _assert_error(resp, status: int, code: str) -> None:
 
 def test_status(ctx) -> None:
     body = ctx.client.get("/api/status").json()
-    assert set(body) == {"version", "projects"} and body["version"]
-    [st] = body["projects"]
+    assert set(body) == {"version", "projects", "connections"} and body["version"]
+    unknown, st = body["projects"]  # das System-Projekt steht zuerst
+    assert unknown["id"] == UNKNOWN_ID and unknown["state"] == "no_port" and unknown["system"] is True
+    assert unknown["devices"] == [] and unknown["board"] is None
     assert st["name"] == NAME and st["id"] == ctx.monitor.project_id
-    assert st["state"] == "connected"
+    assert st["state"] == "connected" and st["system"] is False
     assert st["port"] == "COM3" and st["baud"] == 115200
     assert st["session"] == 1
     assert st["last_id"] >= 1
     assert st["lease_remaining_s"] is None and st["last_error"] is None
-    assert set(st) == {
-        "id", "name", "state", "state_since", "port", "baud", "session", "last_id",
-        "lease_remaining_s", "last_error", "created",
-    }
+    assert st["board"] == "own" and st["board_owner"] is None and st["devices"] == []
+    assert set(st) == PROJECT_KEYS
+    [conn] = body["connections"]
+    assert set(conn) == CONNECTION_KEYS
+    assert conn["port"] == "COM3" and conn["baud"] == 115200 and conn["state"] == "connected"
+    assert conn["identity"] == "unknown" and conn["mac"] is None and conn["chip"] is None
+    assert conn["project"] == {"id": st["id"], "name": NAME} and conn["assigned_by"] == "select"
+    assert conn["needs_assignment"] is False
+    assert conn["projects"] == [{"id": st["id"], "name": NAME}]
 
 
 def test_status_without_board(store: Store, factory: FakeFactory) -> None:
@@ -215,7 +231,7 @@ def test_wait_timeout(ctx) -> None:
 
 
 def test_wait_ignores_system_lines_by_default(ctx) -> None:
-    _later(0.1, lambda: ctx.monitor.release(5))
+    _later(0.1, lambda: ctx.manager.release(NAME, None, 5))
     r = ctx.client.get(q("/api/wait?pattern=State&timeout=0.6")).json()
     assert r["result"] == "timeout"
     assert any(x["source"] == "system" for x in r["lines"])  # Kontext enthält alle Zeilen
@@ -273,11 +289,14 @@ def test_release_acquire(ctx) -> None:
     c = ctx.client
     ser = ctx.factory.current
     r = c.post(q("/api/port/release"), json={"port": "COM7", "timeout_s": 60}).json()
-    assert r == {"released": False, "project": None, "status": None}
+    assert r == {
+        "released": False, "project": None, "port": None, "mac": None, "forced": False, "status": None,
+    }
     assert ctx.monitor.status()["state"] == "connected"
 
     r = c.post(q("/api/port/release"), json={"port": "com3", "timeout_s": 60}).json()
     assert r["released"] is True and r["project"] == ctx.monitor.project_id
+    assert r["port"] == "COM3" and r["mac"] is None and r["forced"] is False
     assert r["status"]["state"] == "released"
     assert 0 < r["status"]["lease_remaining_s"] <= 60
     assert not ser.is_open
@@ -320,11 +339,19 @@ def test_reset(ctx) -> None:
 
 def test_patch_port_and_baud(ctx) -> None:
     c = ctx.client
+    com3 = ctx.factory.port("COM3")
     st = c.patch(f"/api/projects/{NAME}", json={"port": "COM5", "baud": 921600}).json()
-    assert st["port"] == "COM5" and st["baud"] == 921600 and st["state"] == "connected"
-    assert st["session"] == 2  # neue connect-Sitzung
-    assert ctx.factory.current.port == "COM5"
+    assert st["port"] == "COM5" and st["baud"] == 921600
+    assert not com3.is_open  # kein Projekt trägt COM3 mehr ein
+    # die Sitzung der alten Verbindung endet ohne end_reason; COM5 ist (noch) nicht zugeordnet
+    assert st["session"] == 1 and st["board"] == "unknown"
+    sess = c.get(q("/api/sessions/1")).json()
+    assert sess["end"] is not None and sess["end_reason"] is None
     assert ctx.store.get_project(ctx.monitor.project_id)["port"] == "COM5"
+    assign(ctx.manager, "COM5", NAME)
+    assert ctx.factory.current.port == "COM5" and ctx.factory.current.baudrate == 921600
+    st = c.get(f"/api/projects/{NAME}").json()
+    assert st["state"] == "connected" and st["session"] == 2 and st["board"] == "own"
     _assert_error(c.patch(f"/api/projects/{NAME}", json={"baud": 0}), 400, "invalid_param")
     _assert_error(c.patch(f"/api/projects/{NAME}", json={"baud": "schnell"}), 400, "invalid_param")
     _assert_error(c.patch(f"/api/projects/{NAME}", json={"port": ""}), 400, "invalid_param")
@@ -362,6 +389,7 @@ def test_ports(ctx, monkeypatch) -> None:
     assert [p["port"] for p in ports] == ["COM1", "COM3"]
     assert [p["in_use"] for p in ports] == [False, True]
     assert [p["used_by"] for p in ports] == [None, NAME]
+    assert [p["mac"] for p in ports] == [None, None]
     assert ports[1]["description"] == "CP210x" and ports[1]["hwid"].startswith("USB")
 
 
@@ -388,7 +416,7 @@ def test_stream_filters_and_status(ctx) -> None:
         ctx.factory.current.inject(b"\x1b[0;32m1 ] info\r\n\x1b[0;31m2 ] err\r\n")
         msg = ws.receive_json()
         assert msg["line"]["text"] == "err"
-        ctx.monitor.release(30)
+        ctx.manager.release(NAME, None, 30)
         states = []
         while "released" not in states:
             m = ws.receive_json()
@@ -415,7 +443,8 @@ def stopping(store: Store, factory: FakeFactory):
     manager, client = _make(store, factory, on_shutdown=lambda: calls.append(time.monotonic()))
     with client:
         monitor: Monitor = manager.get(NAME)
-        wait_until(lambda: monitor.status()["state"] == "connected")
+        assign(manager, "COM3", NAME)
+        wait_until(lambda: monitor.status()["session"] == 1)
         yield SimpleNamespace(client=client, monitor=monitor, store=store, factory=factory, calls=calls)
 
 
@@ -431,7 +460,8 @@ def test_shutdown_answers_logs_stops_and_calls_hook(stopping) -> None:
     assert _system_texts(stopping)[-1] == "Daemon shutting down (Test)"
     wait_until(lambda: len(stopping.calls) == 1)
     assert not ser.is_open  # Port geschlossen
-    _assert_error(stopping.client.post(q("/api/send"), json={"text": "x"}), 500, "internal")
+    # die Verbindungen sind weg
+    _assert_error(stopping.client.post(q("/api/send"), json={"text": "x"}), 409, "port_not_connected")
     # ein zweiter Aufruf beendet nicht noch einmal
     assert stopping.client.post("/api/shutdown").json() == {"shutting_down": True}
     time.sleep(0.1)

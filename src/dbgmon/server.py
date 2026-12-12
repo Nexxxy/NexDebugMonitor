@@ -10,10 +10,14 @@ App-Version ist zugleich die Vertragsversion) und vergleicht sie mit der des Cli
 Ereignisse der Monitore gelangen über den ``Hub`` in die asyncio-Welt: Er verteilt je
 Projekt an die Subscriber dieses Projekts. Wartende (``wait``, WebSocket) werden nur
 geweckt und lesen neue Zeilen dann aus dem Store — so ist die Reihenfolge immer die der
-``id`` und es geht nichts verloren. Nicht-Zeilen-Ereignisse (``status``, ``cleared``,
-``project_deleted``, ``port_taken``) legt der Hub im veröffentlichenden Thread zusammen mit der
-damaligen ``last_id`` ab; der WebSocket sendet erst die Zeilen bis zu dieser Grenze,
-dann das Ereignis. Damit kommt ``cleared`` vor allen Zeilen der neuen Sitzung.
+``id`` und es geht nichts verloren (auch Zeilen, die aus ``Unknown`` ins Projekt wandern,
+bekommen neue, höhere ``id``s). Nicht-Zeilen-Ereignisse (``status``, ``cleared``,
+``lines_moved``, ``project_deleted``) legt der Hub im veröffentlichenden Thread zusammen
+mit der damaligen ``last_id`` ab; der WebSocket sendet erst die Zeilen bis zu dieser
+Grenze, dann das Ereignis. Damit kommt ``cleared`` vor allen Zeilen der neuen Sitzung.
+
+Ports: eine Verbindung je Port (``Connection``, spec_rest_geraete); ``GET /api/status``
+nennt sie unter ``connections``. ``take_over`` gibt es nicht mehr (400).
 
 Beenden (``POST /api/shutdown``): je Projekt eine system-Zeile schreiben, antworten,
 danach als Hintergrund-Aufgabe der Antwort ``Hub.close()`` (offene ``wait`` enden mit
@@ -50,10 +54,11 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
 from .apiinfo import docs_paths, handshake, parse_version
+from .errors import ProjectError
 from .link import LinkError
 from .monitor import Monitor
 from .parser import ALL_LEVELS, levels_at_least
-from .projects import ProjectError, ProjectManager
+from .projects import ProjectManager
 from .store import SOURCES, LineFilter, epoch_of
 
 WEB_DIR = Path(__file__).parent / "web"
@@ -76,10 +81,11 @@ _ERROR_STATUS = {
     "not_found": 404,
     "port_not_connected": 409,
     "no_port_configured": 409,
-    "port_in_use": 409,
     "name_taken": 409,
     "id_taken": 409,
     "port_released": 409,
+    "device_owned": 409,
+    "system_project": 409,
     "internal": 500,
 }
 
@@ -176,7 +182,7 @@ class Subscriber:
         """Ereignis ablegen (beliebiger Thread).
 
         Über ``PENDING_EVENTS_MAX`` fällt nur das älteste ``status`` weg (ein neueres folgt);
-        ``cleared``, ``project_deleted`` und ``port_taken`` gehen nie verloren.
+        ``cleared``, ``lines_moved`` und ``project_deleted`` gehen nie verloren.
         """
         if kind == "project_deleted":
             self.deleted = True
@@ -266,22 +272,31 @@ class Hub:
 # ---------------------------------------------------------------------- Request-Bodies
 
 
-class ProjectCreateBody(BaseModel):
+TAKE_OVER_GONE = "take_over is no longer supported — several projects may enter the same port"
+
+
+class _NoTakeOver(BaseModel):
+    take_over: Any = None  # gibt es nicht mehr: jeder Request mit dem Feld ist 400
+
+    def check_take_over(self) -> None:
+        if "take_over" in self.model_fields_set:
+            raise ApiError(400, "invalid_param", TAKE_OVER_GONE)
+
+
+class ProjectCreateBody(_NoTakeOver):
     name: str
     port: Annotated[str, Field(min_length=1)] | None = None
     baud: Annotated[int, Field(gt=0)] | None = None
     id: str | None = None  # kanonische UUID; prüft ProjectManager
-    take_over: bool | None = None  # Port von einem anderen Projekt übernehmen; null = false
 
 
-class ProjectPatchBody(BaseModel):
+class ProjectPatchBody(_NoTakeOver):
     """JSON-Merge-Patch: ein fehlendes Feld bleibt; ``"port": null`` entfernt den Port."""
 
     name: str | None = None
     port: Annotated[str, Field(min_length=1)] | None = None
     baud: Annotated[int, Field(gt=0)] | None = None
     id: str | None = None
-    take_over: bool | None = None
 
     @property
     def clear_port(self) -> bool:
@@ -300,6 +315,10 @@ class MarkBody(BaseModel):
 
 class ReleaseBody(BaseModel):
     timeout_s: Annotated[float, Field(ge=1, le=3600)] = 120
+    port: str | None = None
+
+
+class AcquireBody(BaseModel):
     port: str | None = None
 
 
@@ -476,21 +495,27 @@ def create_app(
 
     @app.get("/api/status")
     def get_status() -> dict[str, Any]:
-        return {"version": __version__, "projects": manager.projects()}
+        return {
+            "version": __version__,
+            "projects": manager.projects(),
+            "connections": [conn.status() for conn in manager.connections()],
+        }
 
     @app.get("/api/ports")
     def get_ports() -> dict[str, Any]:
-        users = manager.port_users()
         ports = []
         for p in sorted(list_ports.comports(), key=lambda p: p.device):
-            used_by = users.get(p.device.casefold())
+            conn = manager.connection(p.device)
+            info = conn.info() if conn is not None else {}
+            owner = manager.project_ref(info.get("assigned"))
             ports.append(
                 {
                     "port": p.device,
                     "description": p.description,
                     "hwid": p.hwid,
-                    "in_use": used_by is not None,
-                    "used_by": used_by,
+                    "in_use": conn is not None and conn.link.status().open_port is not None,
+                    "used_by": owner["name"] if owner is not None else None,
+                    "mac": info.get("mac") if info.get("identity") == "known" else None,
                 }
             )
         return {"ports": ports}
@@ -503,9 +528,10 @@ def create_app(
 
     @app.post("/api/projects", status_code=201)
     def post_project(body: ProjectCreateBody, response: Response) -> dict[str, Any]:
+        body.check_take_over()
         if body.id is None:
-            return manager.create(body.name, body.port, body.baud, take_over=bool(body.take_over))
-        project, created = manager.ensure(body.id, body.name, body.port, body.baud, bool(body.take_over))
+            return manager.create(body.name, body.port, body.baud)
+        project, created = manager.ensure(body.id, body.name, body.port, body.baud)
         if not created:  # mit id: das Projekt gab es schon, unverändert
             response.status_code = 200
         return project
@@ -516,10 +542,8 @@ def create_app(
 
     @app.patch("/api/projects/{p}")
     def patch_project(p: str, body: ProjectPatchBody) -> dict[str, Any]:
-        return manager.update(
-            p, body.name, body.port, body.baud, body.id,
-            clear_port=body.clear_port, take_over=bool(body.take_over),
-        )
+        body.check_take_over()
+        return manager.update(p, body.name, body.port, body.baud, body.id, clear_port=body.clear_port)
 
     @app.delete("/api/projects/{p}")
     def delete_project(p: str) -> dict[str, Any]:
@@ -653,20 +677,16 @@ def create_app(
     @app.post("/api/port/release")
     def post_release(project: str | None = None, body: ReleaseBody | None = None) -> dict[str, Any]:
         body = body or ReleaseBody()
-        not_released: dict[str, Any] = {"released": False, "project": None, "status": None}
-        if project:
-            mon: Monitor | None = manager.get(project)
-        elif body.port:
-            mon = manager.find_by_port(body.port)
-        else:
+        if not project and not body.port:
             raise ApiError(400, "invalid_param", "project (query) or port (body) is missing")
-        if mon is None or not mon.release(body.timeout_s, body.port):
-            return not_released
-        return {"released": True, "project": mon.project_id, "status": mon.status()}
+        return manager.release(project or None, body.port or None, body.timeout_s)
 
     @app.post("/api/port/acquire")
-    def post_acquire(mon: ProjectDep) -> dict[str, Any]:
-        return mon.acquire()
+    def post_acquire(project: str | None = None, body: AcquireBody | None = None) -> dict[str, Any]:
+        port = body.port if body is not None else None
+        if not project and not port:
+            raise ApiError(400, "invalid_param", "project (query) or port (body) is missing")
+        return manager.acquire(project or None, port or None)
 
     @app.post("/api/reset")
     def post_reset(mon: ProjectDep) -> dict[str, Any]:
@@ -734,8 +754,8 @@ def create_app(
                             await ws.send_json({"type": "status", "status": payload})
                         elif kind == "cleared":
                             await ws.send_json({"type": "cleared"})
-                        elif kind == "port_taken":  # Port an ein anderes Projekt abgegeben
-                            await ws.send_json({"type": "port_taken", **payload})
+                        elif kind == "lines_moved":  # nur in Unknown: Zeilen ins Projekt gewandert
+                            await ws.send_json({"type": "lines_moved", **payload})
                         elif kind == "project_deleted":  # beim Umschlüsseln mit moved_to
                             await ws.send_json({"type": "project_deleted", **payload})
                             await ws.close(code=WS_CLOSE_NORMAL)

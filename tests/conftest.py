@@ -5,10 +5,13 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from typing import Any
 
 import pytest
 import serial
 
+from dbgmon.connection import Connection
+from dbgmon.identify import IdentifyError, IdentifyResult
 from dbgmon.projects import ProjectManager
 from dbgmon.store import Store
 
@@ -98,20 +101,34 @@ class FakeSerial:
 
 
 class FakeFactory:
-    """Serial-Fabrik für Link/Monitor; ``fail`` lässt das Öffnen scheitern."""
+    """Serial-Fabrik für Link/Verbindung; ``fail`` lässt das Öffnen scheitern.
+
+    Zugleich die Port-Liste des Systems (``listed``): jeder Port, der je geöffnet werden
+    sollte, gilt als vorhanden — außer er steht in ``absent`` (Board abgezogen).
+    """
 
     def __init__(self) -> None:
         self.fail: Exception | None = None
         self.opened: list[FakeSerial] = []
         self.attempts = 0
+        self.requested: set[str] = set()
+        self.absent: set[str] = set()
 
     def __call__(self, port: str, baud: int) -> FakeSerial:
         self.attempts += 1
+        self.requested.add(port)
         if self.fail is not None:
             raise self.fail
+        if port.casefold() in {p.casefold() for p in self.absent}:
+            raise serial.SerialException(f"could not open port '{port}': FileNotFoundError")
         ser = FakeSerial(port, baud)
         self.opened.append(ser)
         return ser
+
+    def listed(self) -> list[str]:
+        """Port-Liste für ``port_lister`` (statt ``comports()``)."""
+        absent = {p.casefold() for p in self.absent}
+        return [p for p in sorted(self.requested) if p.casefold() not in absent]
 
     @property
     def current(self) -> FakeSerial:
@@ -120,6 +137,56 @@ class FakeFactory:
     def port(self, name: str) -> FakeSerial:
         """Zuletzt geöffnetes Serial für diesen Port (mehrere Projekte)."""
         return next(s for s in reversed(self.opened) if s.port == name)
+
+
+class FakeMacReader:
+    """``MacReader`` ohne esptool: ``macs[port]`` ist eine MAC (bzw. ``(mac, chip)``) oder
+    eine Exception (z. B. ``IdentifyError``); fehlt der Port: ``IdentifyError``."""
+
+    def __init__(self) -> None:
+        self.macs: dict[str, str | tuple[str, str | None] | Exception] = {}
+        self.calls: list[str] = []
+
+    def __call__(self, port: str, timeout_s: float) -> IdentifyResult:
+        self.calls.append(port)
+        value = self.macs.get(port)
+        if value is None:
+            raise IdentifyError(f"No ESP chip found on {port}")
+        if isinstance(value, Exception):
+            raise value
+        if isinstance(value, tuple):
+            return IdentifyResult(value[0], value[1])
+        return IdentifyResult(value, "ESP32-D0WD-V3")
+
+
+def make_manager(
+    store: Store, factory: FakeFactory, macs: FakeMacReader | None = None, **kw: Any
+) -> ProjectManager:
+    """ProjectManager mit Fake-Serial, Fake-Port-Liste und Fake-MAC-Leser (kein ``comports()``)."""
+    return ProjectManager(
+        store,
+        serial_factory=factory,
+        retry_interval=kw.pop("retry_interval", 0.05),
+        port_lister=factory.listed,
+        mac_reader=macs if macs is not None else FakeMacReader(),
+        **kw,
+    )
+
+
+def connected(manager: ProjectManager, port: str) -> Connection:
+    """Wartet, bis die Verbindung des Ports offen ist, und liefert sie."""
+    wait_until(lambda: (c := manager.connection(port)) is not None and c.link.status().state == "connected")
+    conn = manager.connection(port)
+    assert conn is not None
+    return conn
+
+
+def assign(manager: ProjectManager, port: str, project: str) -> Connection:
+    """Verbindung des Ports (nach dem Öffnen) dem Projekt zuordnen — so landen die Zeilen
+    des Boards in diesem Projekt statt in ``Unknown``."""
+    conn = connected(manager, port)
+    manager.assign(port, project)
+    return conn
 
 
 @pytest.fixture
@@ -135,8 +202,13 @@ def factory() -> FakeFactory:
 
 
 @pytest.fixture
-def manager(store: Store, factory: FakeFactory):
+def macs() -> FakeMacReader:
+    return FakeMacReader()
+
+
+@pytest.fixture
+def manager(store: Store, factory: FakeFactory, macs: FakeMacReader):
     """ProjectManager mit Fake-Serial; noch nicht gestartet (das macht z. B. die App)."""
-    m = ProjectManager(store, serial_factory=factory, retry_interval=0.05)
+    m = make_manager(store, factory, macs)
     yield m
     m.stop()

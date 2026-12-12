@@ -17,9 +17,24 @@ den Projekten (v1), 2 der Stand ohne ``sessions.end_reason``, 3 der Stand ohne
 ``devices``; alle werden beim Öffnen in einer Transaktion auf die aktuelle Version (4)
 gebracht.
 
-Port-Übernahme: ``create_project``, ``update_project`` und ``rekey_project`` nehmen
-``take_port_from`` (``id`` des abgebenden Projekts) an — dessen Port wird in derselben
-Transaktion auf ``NULL`` gesetzt, in der das Zielprojekt ihn bekommt.
+System-Projekt ``Unknown`` (``UNKNOWN_ID``, ``UNKNOWN_NAME``): ein Datensatz, den das
+Öffnen anlegt, falls er fehlt (kein Schema-Wechsel). Dabei wird einmalig aufgeräumt: Ein
+Projekt, das schon die Null-UUID trägt, aber nicht ``Unknown`` heißt, bekommt eine neue
+UUID4 (samt Zeilen, Sitzungen, Geräten); ein Projekt namens ``Unknown`` (ohne Beachtung
+der Schreibweise) heißt danach ``Unknown-1`` bzw. die nächste freie Nummer.
+``list_projects`` liefert es zuerst. Name und ``id`` sind reserviert
+(``sqlite3.IntegrityError`` wie bei vergebenem Namen bzw. vergebener ``id``); das Projekt
+selbst lässt sich nicht ändern, umschlüsseln oder löschen (``SystemProjectError``) —
+``clear_project`` und Zeilen/Sitzungen sind erlaubt.
+
+Sitzungen je Verbindung: In ein Projekt können mehrere Verbindungen (Ports) gleichzeitig
+schreiben. ``start_session`` beendet deshalb nur die offenen Sitzungen des Projekts mit
+demselben Port (ohne Beachtung der Schreibweise) sowie solche ohne Port; eine Sitzung ohne
+Port beendet alle offenen Sitzungen des Projekts. Die Nummern zählen je Projekt weiter
+(höchste + 1). ``add_line``, ``end_session`` und ``set_boot_reason`` nehmen eine
+ausdrückliche Sitzungsnummer an; ohne sie gilt die zuletzt begonnene Sitzung
+(``current_session``). ``move_lines`` verschiebt die Zeilen ganzer Sitzungen in einer
+Transaktion in ein anderes Projekt (nachträgliche Zuordnung aus ``Unknown``).
 """
 
 from __future__ import annotations
@@ -49,7 +64,13 @@ DEFAULT_PROJECT = "default"
 
 # Sitzungsende ohne Nachfolge-Sitzung (Feld ``end_reason``)
 END_PORT_REMOVED = "port_removed"
-END_PORT_TAKEN = "port_taken"
+END_DEVICE_LEFT = "device_left"
+
+# System-Projekt für alles, was keinem Projekt zugeordnet ist
+UNKNOWN_ID = "00000000-0000-0000-0000-000000000000"
+UNKNOWN_NAME = "Unknown"
+
+REASON_ASSIGN = "assign"
 
 
 class _Keep(Enum):
@@ -58,6 +79,14 @@ class _Keep(Enum):
 
 KEEP = _Keep.KEEP
 """Platzhalter für „Feld unverändert lassen“ (im Unterschied zu ``None`` = auf NULL setzen)."""
+
+
+class _Latest(Enum):
+    LATEST = "latest"
+
+
+LATEST = _Latest.LATEST
+"""``add_line(session=LATEST)``: die zuletzt begonnene Sitzung des Projekts (``None`` = keine)."""
 
 _DEVICES_TABLE = """
 CREATE TABLE devices (
@@ -123,6 +152,7 @@ CREATE INDEX lines_ts ON lines(ts_epoch);
 
 _LINE_COLS = "id, ts, session, source, level, device_ms, text, raw, partial"
 _LINE_DATA_COLS = "ts, ts_epoch, session, source, level, device_ms, text, raw, partial"
+_INSERT_LINE = f"INSERT INTO lines (project, {_LINE_DATA_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 _SESSION_DATA_COLS = (
     'session, start, "end", reason, boot_reason, port, first_id, last_id,'
     " n_debug, n_info, n_warn, n_error, n_raw"
@@ -133,6 +163,28 @@ _DEVICE_COLS = "mac, project_id, label, chip, first_seen, last_seen"
 
 class SchemaError(Exception):
     """Die Datenbank hat eine unbekannte (neuere) Schema-Version."""
+
+
+class SystemProjectError(Exception):
+    """Das System-Projekt ``Unknown`` lässt sich nicht ändern, umschlüsseln oder löschen."""
+
+
+def is_reserved_name(name: str | None) -> bool:
+    """``True`` für den Namen des System-Projekts (ohne Beachtung der Schreibweise)."""
+    return name is not None and name.strip().casefold() == UNKNOWN_NAME.casefold()
+
+
+def _check_reserved(name: str | None = None, project_id: str | None = None) -> None:
+    """Reservierten Namen bzw. die Null-UUID abweisen — wie ein vergebener Name bzw. ``id``."""
+    if is_reserved_name(name):
+        raise sqlite3.IntegrityError("UNIQUE constraint failed: projects.name (reserved name Unknown)")
+    if project_id is not None and project_id.lower() == UNKNOWN_ID:
+        raise sqlite3.IntegrityError("UNIQUE constraint failed: projects.id (reserved id of Unknown)")
+
+
+def _check_not_system(project: str) -> None:
+    if project == UNKNOWN_ID:
+        raise SystemProjectError(f"{UNKNOWN_NAME} is the system project and cannot be changed")
 
 
 def default_db_path() -> Path:
@@ -284,6 +336,7 @@ class Store:
             self._db.execute("PRAGMA synchronous=NORMAL")
             self._db.execute("PRAGMA foreign_keys=ON")
             self._ensure_schema()
+            self._ensure_unknown()
             self._last_id: int = self._load_last_id()
             rows = self._db.execute("SELECT project, MAX(session) FROM sessions GROUP BY project").fetchall()
             self._sessions: dict[str, int] = dict(rows)
@@ -341,6 +394,52 @@ class Store:
         except BaseException:
             db.rollback()
             raise
+
+    def _ensure_unknown(self) -> None:
+        """System-Projekt ``Unknown`` anlegen, falls es fehlt — eine Transaktion, idempotent.
+
+        Vorher einmalig aufräumen: ein Projekt mit der Null-UUID, das nicht ``Unknown``
+        heißt, bekommt eine neue UUID4; ein Projekt namens ``Unknown`` (ohne Beachtung der
+        Schreibweise) wird in ``Unknown-<n>`` (kleinstes freies ``n`` ab 1) umbenannt.
+        """
+        db = self._db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            row = db.execute("SELECT name FROM projects WHERE id = ?", (UNKNOWN_ID,)).fetchone()
+            if row is not None and row[0] != UNKNOWN_NAME:
+                new_id = str(uuid.uuid4())
+                db.execute("UPDATE projects SET id = ? WHERE id = ?", (new_id, UNKNOWN_ID))
+                self._move_project_rows(UNKNOWN_ID, new_id)
+                row = None
+            if row is None:
+                names = [r[0] for r in db.execute("SELECT name FROM projects").fetchall()]
+                taken = {n.casefold() for n in names}
+                for name in names:
+                    if is_reserved_name(name):
+                        n = 1
+                        while f"{UNKNOWN_NAME}-{n}".casefold() in taken:
+                            n += 1
+                        new_name = f"{UNKNOWN_NAME}-{n}"
+                        taken.add(new_name.casefold())
+                        db.execute("UPDATE projects SET name = ? WHERE name = ?", (new_name, name))
+                db.execute(
+                    f"INSERT INTO projects ({_PROJECT_COLS}) VALUES (?, ?, NULL, ?, ?)",
+                    (UNKNOWN_ID, UNKNOWN_NAME, DEFAULT_BAUD, iso(now_local())),
+                )
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+
+    def _move_project_rows(self, old_id: str, new_id: str) -> None:
+        """Zeilen, Sitzungen und Geräte auf die neue Projekt-``id`` umhängen, nachdem der
+        Projekt-Datensatz sie bekommen hat (Transaktion des Aufrufers)."""
+        db = self._db
+        db.execute("UPDATE lines SET project = ? WHERE project = ?", (new_id, old_id))
+        db.execute("UPDATE sessions SET project = ? WHERE project = ?", (new_id, old_id))
+        # ON UPDATE CASCADE hat die Geräte schon umgehängt; explizit, falls die
+        # Fremdschlüsselprüfung einmal aus ist
+        db.execute("UPDATE devices SET project_id = ? WHERE project_id = ?", (new_id, old_id))
 
     def _has_table(self, name: str) -> bool:
         row = self._db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,))
@@ -422,9 +521,11 @@ class Store:
     # ------------------------------------------------------------------ Projekte
 
     def list_projects(self) -> list[dict[str, Any]]:
-        """Alle Projekte in der Reihenfolge ihres Anlegens."""
+        """Alle Projekte: ``Unknown`` zuerst, danach in der Reihenfolge ihres Anlegens."""
         with self._reader() as conn:
-            rows = conn.execute(f"SELECT {_PROJECT_COLS} FROM projects ORDER BY created, rowid").fetchall()
+            rows = conn.execute(
+                f"SELECT {_PROJECT_COLS} FROM projects ORDER BY id <> ?, created, rowid", (UNKNOWN_ID,)
+            ).fetchall()
         return [_row_to_project(r) for r in rows]
 
     def get_project(self, project: str) -> dict[str, Any] | None:
@@ -438,19 +539,18 @@ class Store:
         port: str | None = None,
         baud: int = DEFAULT_BAUD,
         project_id: str | None = None,
-        take_port_from: str | None = None,
     ) -> dict[str, Any]:
         """Projekt anlegen; ``project_id`` vorgegeben (geprüft vom Aufrufer), sonst neue UUID4.
 
-        ``take_port_from``: diesem Projekt in derselben Transaktion den Port nehmen.
-        ``sqlite3.IntegrityError`` (nichts geändert) bei vergebenem Namen oder ``id``.
+        ``sqlite3.IntegrityError`` (nichts geändert) bei vergebenem Namen oder ``id`` —
+        auch beim Namen ``Unknown`` und der Null-UUID.
         """
+        _check_reserved(name, project_id)
         project = {"id": project_id or str(uuid.uuid4()), "name": name, "port": port, "baud": baud,
                    "created": iso(now_local())}
         db = self._db
         with self._lock:
             try:
-                self._take_port(take_port_from)
                 db.execute(
                     f"INSERT INTO projects ({_PROJECT_COLS}) VALUES (?, ?, ?, ?, ?)",
                     tuple(project[k] for k in ("id", "name", "port", "baud", "created")),
@@ -468,24 +568,21 @@ class Store:
         port: str | None = None,
         baud: int | None = None,
         clear_port: bool = False,
-        take_port_from: str | None = None,
     ) -> dict[str, Any] | None:
         """Nur die übergebenen Felder ändern — eine Transaktion; ``None`` bei unbekanntem Projekt.
 
-        ``clear_port`` entfernt den Port; ``take_port_from`` nimmt diesem Projekt seinen
-        Port (für die Übernahme durch ``project``).
+        ``clear_port`` entfernt den Port. ``SystemProjectError`` für ``Unknown``,
+        ``sqlite3.IntegrityError`` beim reservierten Namen.
         """
+        _check_not_system(project)
+        _check_reserved(name)
         fields = _project_fields(name=name, port=port, baud=baud, clear_port=clear_port)
-        if fields or take_port_from:
+        if fields:
             db = self._db
             with self._lock:
                 try:
-                    self._take_port(take_port_from)
-                    if fields:
-                        assignments = ", ".join(f"{k} = ?" for k in fields)
-                        db.execute(
-                            f"UPDATE projects SET {assignments} WHERE id = ?", (*fields.values(), project)
-                        )
+                    assignments = ", ".join(f"{k} = ?" for k in fields)
+                    db.execute(f"UPDATE projects SET {assignments} WHERE id = ?", (*fields.values(), project))
                     db.commit()
                 except BaseException:
                     db.rollback()
@@ -500,33 +597,29 @@ class Store:
         port: str | None = None,
         baud: int | None = None,
         clear_port: bool = False,
-        take_port_from: str | None = None,
     ) -> dict[str, Any] | None:
         """Projekt samt Zeilen, Sitzungen und Geräten auf ``new_id`` umstellen — eine Transaktion.
 
-        ``name``/``port``/``baud`` (sofern nicht ``None``), ``clear_port`` und
-        ``take_port_from`` gelten in derselben Transaktion. ``None``, wenn es das Projekt
+        ``name``/``port``/``baud`` (sofern nicht ``None``) und ``clear_port`` gelten in
+        derselben Transaktion. ``None``, wenn es das Projekt
         nicht gibt; ``sqlite3.IntegrityError`` (nichts geändert), wenn ``new_id`` oder
-        ``name`` schon vergeben ist.
+        ``name`` schon vergeben bzw. reserviert ist. ``SystemProjectError`` für ``Unknown``.
         """
+        _check_not_system(project)
+        _check_reserved(name, new_id)
         fields: dict[str, Any] = {"id": new_id}
         fields.update(_project_fields(name=name, port=port, baud=baud, clear_port=clear_port))
         assignments = ", ".join(f"{k} = ?" for k in fields)
         db = self._db
         with self._lock:
             try:
-                self._take_port(take_port_from)
                 found = db.execute(
                     f"UPDATE projects SET {assignments} WHERE id = ?", (*fields.values(), project)
                 ).rowcount
                 if not found:
                     db.rollback()
                     return None
-                db.execute("UPDATE lines SET project = ? WHERE project = ?", (new_id, project))
-                db.execute("UPDATE sessions SET project = ? WHERE project = ?", (new_id, project))
-                # ON UPDATE CASCADE hat die Geräte schon umgehängt; explizit, falls die
-                # Fremdschlüsselprüfung einmal aus ist
-                db.execute("UPDATE devices SET project_id = ? WHERE project_id = ?", (new_id, project))
+                self._move_project_rows(project, new_id)
                 db.commit()
             except BaseException:
                 db.rollback()
@@ -535,11 +628,6 @@ class Store:
             if current is not None:
                 self._sessions[new_id] = current
         return self.get_project(new_id)
-
-    def _take_port(self, project: str | None) -> None:
-        """Port des Projekts entfernen — innerhalb der Transaktion des Aufrufers (unter ``_lock``)."""
-        if project is not None:
-            self._db.execute("UPDATE projects SET port = NULL WHERE id = ?", (project,))
 
     def clear_project(self, project: str) -> tuple[int, int]:
         """Alle Zeilen und Sitzungen des Projekts löschen; liefert ``(zeilen, sitzungen)``.
@@ -554,7 +642,11 @@ class Store:
         return n_lines, n_sessions
 
     def delete_project(self, project: str) -> bool:
-        """Projekt samt Zeilen, Sitzungen und Geräten löschen; ``False``, wenn es das Projekt nicht gab."""
+        """Projekt samt Zeilen, Sitzungen und Geräten löschen; ``False``, wenn es das Projekt nicht gab.
+
+        ``SystemProjectError`` für ``Unknown``.
+        """
+        _check_not_system(project)
         with self._lock:
             self._db.execute("DELETE FROM lines WHERE project = ?", (project,))
             self._db.execute("DELETE FROM sessions WHERE project = ?", (project,))
@@ -659,7 +751,15 @@ class Store:
         device_ms: int | None = None,
         partial: bool = False,
         when: datetime | None = None,
+        session: int | None | _Latest = LATEST,
     ) -> dict[str, Any]:
+        """Zeile anhängen; ``session`` ist die Sitzung, zu der sie gehört.
+
+        ``LATEST`` (Standard) ist die zuletzt begonnene Sitzung des Projekts
+        (``current_session``, vor der ersten ``None``); ``None`` heißt ausdrücklich ohne
+        Sitzung. ``when`` ist die Empfangszeit (Standard: jetzt), etwa für Zeilen aus
+        einem Zwischenpuffer.
+        """
         if source not in SOURCES:
             raise ValueError(f"unknown source: {source}")
         if level not in ALL_LEVELS:
@@ -668,9 +768,11 @@ class Store:
         ts = iso(when)
         raw = text if raw is None else raw
         with self._lock:
-            session = self._sessions.get(project)
+            if session is LATEST:
+                session = self._sessions.get(project)
+            assert not isinstance(session, _Latest)
             cur = self._db.execute(
-                f"INSERT INTO lines (project, {_LINE_DATA_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                _INSERT_LINE,
                 (project, ts, when.timestamp(), session, source, level, device_ms, text, raw, int(partial)),
             )
             line_id = cur.lastrowid
@@ -697,57 +799,203 @@ class Store:
         }
 
     def start_session(
-        self, project: str, reason: str, port: str | None, boot_reason: str | None = None
+        self,
+        project: str,
+        reason: str,
+        port: str | None,
+        boot_reason: str | None = None,
+        when: datetime | None = None,
     ) -> int:
-        """Neue Sitzung des Projekts beginnen; die vorige endet jetzt."""
-        ts = iso(now_local())
+        """Neue Sitzung des Projekts beginnen; liefert ihre Nummer (höchste + 1).
+
+        Es enden (ohne ``end_reason``) die offenen Sitzungen des Projekts, die zur
+        selben Verbindung gehören können: mit demselben ``port`` (ohne Beachtung der
+        Schreibweise) oder ohne Port. Eine neue Sitzung ohne ``port`` beendet alle offenen
+        Sitzungen des Projekts. Sitzungen anderer Ports laufen weiter. ``when`` ist der
+        Beginn (Standard: jetzt) und zugleich das Ende der beendeten Sitzungen.
+        """
+        ts = iso(when or now_local())
         with self._lock:
-            current = self._sessions.get(project)
-            if current is not None:
-                self._db.execute(
-                    'UPDATE sessions SET "end" = ? WHERE project = ? AND session = ? AND "end" IS NULL',
-                    (ts, project, current),
-                )
-            nr = (current or 0) + 1
-            self._db.execute(
-                "INSERT INTO sessions (project, session, start, reason, boot_reason, port)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (project, nr, ts, reason, boot_reason, port),
-            )
-            self._db.commit()
-            self._sessions[project] = nr
+            try:
+                nr = self._start_session_locked(project, reason, port, boot_reason, ts, ts)
+                self._db.commit()
+            except BaseException:
+                self._db.rollback()
+                self._reload_session(project)
+                raise
         return nr
 
-    def end_session(self, project: str, reason: str) -> int | None:
-        """Laufende Sitzung des Projekts ohne Nachfolgerin beenden (``end`` + ``end_reason``).
+    def _start_session_locked(
+        self,
+        project: str,
+        reason: str,
+        port: str | None,
+        boot_reason: str | None,
+        start: str,
+        now: str,
+    ) -> int:
+        """Sitzung anlegen (unter ``_lock``, Transaktion des Aufrufers); ``now`` beendet die
+        offenen Sitzungen desselben Ports, ``start`` ist der Beginn der neuen."""
+        db = self._db
+        if port is None:
+            db.execute('UPDATE sessions SET "end" = ? WHERE project = ? AND "end" IS NULL', (now, project))
+        else:
+            db.execute(
+                'UPDATE sessions SET "end" = ? WHERE project = ? AND "end" IS NULL'
+                " AND (port IS NULL OR port = ? COLLATE NOCASE)",
+                (now, project, port),
+            )
+        nr = (self._sessions.get(project) or 0) + 1
+        db.execute(
+            "INSERT INTO sessions (project, session, start, reason, boot_reason, port)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (project, nr, start, reason, boot_reason, port),
+        )
+        self._sessions[project] = nr  # nach einem Rollback liest der Aufrufer neu (_reload_session)
+        return nr
 
-        Liefert ihre Nummer; ``None``, wenn es keine laufende gibt (keine Sitzung oder schon
-        beendet). Sie bleibt die höchste Sitzung des Projekts (``current_session``).
+    def _reload_session(self, project: str) -> None:
+        """``current_session`` des Projekts aus der Datenbank neu lesen (unter ``_lock``)."""
+        row = self._db.execute("SELECT MAX(session) FROM sessions WHERE project = ?", (project,)).fetchone()
+        if row[0] is None:
+            self._sessions.pop(project, None)
+        else:
+            self._sessions[project] = row[0]
+
+    def end_session(
+        self, project: str, reason: str | None, session: int | None = None, port: str | None = None
+    ) -> int | None:
+        """Offene Sitzung ohne Nachfolgerin beenden (``end`` + ``end_reason``; ``None`` lässt
+        ``end_reason`` leer — wie beim Beginn einer Nachfolgerin).
+
+        Welche: ``session`` (diese Nummer), sonst ``port`` (die offenen Sitzungen mit
+        diesem Port, ohne Beachtung der Schreibweise), sonst die zuletzt begonnene
+        (``current_session``). Liefert die (höchste) beendete Nummer; ``None``, wenn keine
+        offen war. Die Sitzungsnummern bleiben (``current_session`` unverändert).
         """
         ts = iso(now_local())
         with self._lock:
-            current = self._sessions.get(project)
-            if current is None:
+            if session is None and port is None:
+                session = self._sessions.get(project)
+                if session is None:
+                    return None
+            if session is not None:
+                cond, args = "session = ?", [session]
+            else:
+                cond, args = "port = ? COLLATE NOCASE", [port]
+            rows = self._db.execute(
+                f'SELECT session FROM sessions WHERE project = ? AND "end" IS NULL AND {cond}',
+                (project, *args),
+            ).fetchall()
+            if not rows:
                 return None
-            cur = self._db.execute(
+            self._db.execute(
                 'UPDATE sessions SET "end" = ?, end_reason = ?'
-                ' WHERE project = ? AND session = ? AND "end" IS NULL',
-                (ts, reason, project, current),
+                f' WHERE project = ? AND "end" IS NULL AND {cond}',
+                (ts, reason, project, *args),
             )
             self._db.commit()
-        return current if cur.rowcount else None
+        return max(r[0] for r in rows)
 
-    def set_boot_reason(self, project: str, boot_reason: str) -> None:
-        """Boot-Grund an der laufenden Sitzung des Projekts speichern."""
+    def set_boot_reason(self, project: str, boot_reason: str, session: int | None = None) -> None:
+        """Boot-Grund an der Sitzung ``session`` (Standard: zuletzt begonnene) speichern."""
         with self._lock:
-            current = self._sessions.get(project)
-            if current is None:
+            if session is None:
+                session = self._sessions.get(project)
+            if session is None:
                 return
             self._db.execute(
                 "UPDATE sessions SET boot_reason = ? WHERE project = ? AND session = ?",
-                (boot_reason, project, current),
+                (boot_reason, project, session),
             )
             self._db.commit()
+
+    def move_lines(
+        self,
+        src_project: str,
+        src_sessions: Sequence[int],
+        dst_project: str,
+        dst_reason: str = REASON_ASSIGN,
+        port: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int | None, int | None, int]:
+        """Zeilen ganzer Sitzungen in ein anderes Projekt verschieben — eine Transaktion.
+
+        Im Zielprojekt beginnt eine Sitzung ``dst_reason`` mit ``port`` (Regeln wie
+        ``start_session``); sie beginnt mit der ersten verschobenen Zeile (``start`` = deren
+        ``ts``, ohne Zeilen jetzt) und übernimmt den ``boot_reason`` der höchsten
+        Quell-Sitzung. Alle Zeilen der Sitzungen ``src_sessions`` von ``src_project``
+        werden nach ``id`` geordnet mit **neuen** ``id``s in diese Sitzung eingefügt
+        (``ts``, ``source``, ``level``, ``device_ms``, ``text``, ``raw``, ``partial``
+        bleiben), die Zähler der Sitzung entsprechend gesetzt. Danach sind Quell-Zeilen und
+        Quell-Sitzungen gelöscht; ``current_session`` des Quellprojekts ist wieder die
+        höchste verbliebene Sitzung.
+
+        Liefert ``(verschobene Zeilen mit neuen ids, kleinste alte id, größte alte id,
+        neue Sitzungsnummer)``; ohne Zeilen sind die alten ids ``None`` (nur die
+        Zielsitzung beginnt).
+        """
+        if src_project == dst_project:
+            raise ValueError("source and destination project must differ")
+        sessions = sorted(set(src_sessions))
+        now = iso(now_local())
+        db = self._db
+        with self._lock:
+            try:
+                rows: list[Any] = []
+                boot_reason: str | None = None
+                if sessions:
+                    marks = ",".join("?" * len(sessions))
+                    rows = db.execute(
+                        f"SELECT id, {_LINE_DATA_COLS} FROM lines"
+                        f" WHERE project = ? AND session IN ({marks}) ORDER BY id",
+                        (src_project, *sessions),
+                    ).fetchall()
+                    row = db.execute(
+                        f"SELECT boot_reason FROM sessions WHERE project = ? AND session IN ({marks})"
+                        " ORDER BY session DESC LIMIT 1",
+                        (src_project, *sessions),
+                    ).fetchone()
+                    boot_reason = row[0] if row else None
+                start = rows[0][1] if rows else now
+                nr = self._start_session_locked(dst_project, dst_reason, port, boot_reason, start, now)
+                moved: list[dict[str, Any]] = []
+                counts = dict.fromkeys(ALL_LEVELS, 0)
+                for r in rows:
+                    _old_id, ts, ts_epoch, _session, source, level, device_ms, text, raw, partial = r
+                    cur = db.execute(
+                        _INSERT_LINE,
+                        (dst_project, ts, ts_epoch, nr, source, level, device_ms, text, raw, partial),
+                    )
+                    assert cur.lastrowid is not None
+                    if source == "device":
+                        counts[level] += 1
+                    new = (cur.lastrowid, ts, nr, source, level, device_ms, text, raw, partial)
+                    moved.append(_row_to_line(new))
+                if moved:
+                    db.execute(
+                        "UPDATE sessions SET first_id = ?, last_id = ?, "
+                        + ", ".join(f"n_{lvl} = ?" for lvl in ALL_LEVELS)
+                        + " WHERE project = ? AND session = ?",
+                        (moved[0]["id"], moved[-1]["id"], *counts.values(), dst_project, nr),
+                    )
+                if sessions:
+                    marks = ",".join("?" * len(sessions))
+                    for table in ("lines", "sessions"):
+                        db.execute(
+                            f"DELETE FROM {table} WHERE project = ? AND session IN ({marks})",
+                            (src_project, *sessions),
+                        )
+                db.commit()
+            except BaseException:
+                db.rollback()
+                self._reload_session(dst_project)
+                raise
+            self._reload_session(src_project)
+            if moved:
+                self._last_id = max(self._last_id, moved[-1]["id"])
+        first_old = rows[0][0] if rows else None
+        last_old = rows[-1][0] if rows else None
+        return moved, first_old, last_old, nr
 
     # ------------------------------------------------------------------ Lesen
 

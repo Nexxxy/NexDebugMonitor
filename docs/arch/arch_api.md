@@ -22,17 +22,20 @@ beendet ([[#Beenden]]).
   Listener des `ProjectManager`, startet diesen (im Threadpool; damit alle
   Projekte) und stoppt ihn beim Beenden.
 - **Projektauflösung:** Projektbezogene Endpunkte (`lines`, `wait`,
-  `sessions`, `send`, `mark`, `port/acquire`, `reset`, `WS /api/stream`) lösen
+  `sessions`, `send`, `mark`, `reset`, `WS /api/stream`) lösen
   den Pflicht-Query-Parameter `project` (`id` oder Name, ohne Beachtung der
   Schreibweise) über eine gemeinsame Abhängigkeit in den `Monitor` des
   Projekts auf. Fehlt er, ist das ein 400 `invalid_param`, ein unbekanntes
-  Projekt ein 404 `not_found`. `POST /api/port/release` löst stattdessen ein
-  `project` auf oder sucht über `find_by_port` das Projekt mit dem Port aus
-  dem Body.
+  Projekt ein 404 `not_found`. `POST /api/port/release` und
+  `POST /api/port/acquire` nehmen stattdessen ein `project` oder einen `port`
+  im Body; beides fehlt: 400 `invalid_param`. Die Auflösung auf die
+  `Connection` übernimmt der `ProjectManager` ([[arch_api_projekte#Port-Operationen]]).
 - **Endpunkte:** synchrone Funktionen (`def`) laufen im Threadpool;
   `GET /api/wait` und `WS /api/stream` sind `async` und lesen den Store über
-  `run_in_threadpool`. Operationen, die den Port betreffen, gehen über den
-  `Monitor` des Projekts an dessen Link-Thread ([[arch_verbindung]]).
+  `run_in_threadpool`. Operationen, die den Port betreffen, gehen über die
+  `Connection` des Ports an deren Link-Thread ([[arch_verbindung]]);
+  `GET /api/status` nennt neben den Projekten alle Verbindungen
+  (`connections`).
 - **Statisches:** `GET /` liefert `web/index.html`, `/ui` das Verzeichnis
   `web/` ([[arch_ui]]). Beide Antworten tragen `Cache-Control: no-cache`
   (Konstante `_NO_CACHE`, `/ui` über `_NoCacheStaticFiles`): Der Browser
@@ -72,99 +75,12 @@ Die Vertragsversion ist die App-Version `__version__` aus
 
 ### Projektverwaltung
 
-`projects.py` kapselt alles, was die Projektmenge betrifft; `server.py` ruft
-nur dessen Methoden auf (`/api/projects*`).
-
-- **Anlegen:** Name, Port, Baudrate und eine vorgegebene `id` werden geprüft
-  (Namen und Ports von Leerraum befreit; Namen 1–40 Zeichen, ohne
-  Steuerzeichen, nicht UUID-förmig; Baudrate positive Ganzzahl; `id` eine
-  kanonische UUID, `validate_project_id` über `canonical_uuid`, gespeichert
-  kleingeschrieben). Namenskonflikte (ohne Beachtung der Schreibweise)
-  liefern `name_taken`, ein bereits in einem anderen Projekt konfigurierter
-  Port `port_in_use` bzw. mit `take_over` die Port-Übernahme
-  ([[#Port entfernen und übernehmen]]; URL-Ports mit `://` sind ausgenommen).
-  Läuft der Daemon, startet der neue `Monitor` sofort. Ohne Port steht er im
-  Zustand `no_port`.
-- **Idempotentes Anlegen:** `POST /api/projects` ohne `id` ruft `create`
-  (neue UUID, Status 201). Mit `id` ruft der Server `ensure`: Gibt es die
-  `id` schon, liefert es das vorhandene Projekt unverändert (Status 200,
-  keine Zeile, kein Verbindungsaufbau), sonst legt es das Projekt mit dieser
-  `id` an (201). Die übrigen Felder prüft `ensure` immer; ein vorhandenes
-  Projekt bleibt auch mit `take_over` unangetastet. Eine neue `id` mit
-  vergebenem Namen ist `name_taken`; die Meldung nennt die `id` des
-  vorhandenen Projekts und das `PATCH` zum Umschlüsseln.
-- **Ändern:** Umbenennen berührt die Verbindung nicht. Port oder Baudrate
-  gehen über `Store.update_project` in die Datenbank und dann an
-  `Monitor.apply_config` (der Link öffnet neu, neue `connect`-Sitzung).
-  `PATCH` ist ein JSON-Merge-Patch: Das Request-Modell merkt sich über
-  `model_fields_set`, ob `port` ausdrücklich gesetzt war; `"port": null`
-  wird so zu `clear_port=True`, ein fehlendes Feld lässt den Port
-  unverändert. Bei `POST` ist `null` wie ein fehlendes Feld.
-- **Port entfernen und übernehmen:** `update(clear_port=True)` schließt den
-  Port über `Monitor.drop_port` (Link-Zustand `no_port`,
-  [[arch_verbindung#Zustände und Übergänge]]) und beendet die laufende
-  Sitzung mit `end_reason` `port_removed` (`Monitor.end_session`). Hat das
-  Projekt keinen Port, geschieht nichts. Mit `take_over` bestimmt
-  `_port_holder` (unter der Sperre des Managers) das Projekt, das den Port
-  konfiguriert hat; ohne `take_over` ist es ein `port_in_use` mit `held_by`,
-  mit `take_over` und Zustand `released` ein `port_released`. Die Übernahme
-  läuft in dieser Reihenfolge:
-  1. `_detach_holder`: Das abgebende Projekt schließt den Port
-     (`drop_port` mit `refuse_released`, im Link-Thread geprüft) und schreibt
-     „Port COM3 handed over to project <neu>“.
-  2. Eine Transaktion im Store: `take_port_from` setzt den Port des
-     Abgebenden auf `NULL`, im selben `COMMIT` wird das neue Projekt
-     angelegt bzw. geändert (auch beim Umschlüsseln,
-     [[arch_history#Projekte]]).
-  3. `_finish_holder`: Die Sitzung des Abgebenden endet mit `port_taken`;
-     danach veröffentlicht der Manager — noch unter seiner Sperre — das
-     Ereignis `port_taken` ([[#Hub und Wartende]]).
-  4. Das neue Projekt schreibt „Port COM3 taken over from project <alt>“
-     und öffnet den Port. Scheitert das Öffnen, bleibt die Konfiguration
-     umgezogen, der Zustand ist `connecting`.
-
-  Scheitert die Transaktion (Schritt 2), rollt der Store zurück und
-  `_restore_holder` lässt das abgebende Projekt seinen Port wieder öffnen
-  (Zeile „Port takeover failed, port COM3 reopened“). Die Antwort von `POST`
-  und `PATCH` trägt `taken_from` (`{id, name}` des Abgebenden oder `null`).
-  Ist der Manager noch nicht gestartet (nur Tests, Vorbereitung vor `serve`),
-  entfällt das Schließen; der Manager baut die betroffenen Monitore mit der
-  neuen Konfiguration neu auf.
-- **Umschlüsseln:** `update` mit einer neuen `id` (`_rekey`, unter der Sperre
-  des Managers; eine `id` eines anderen Projekts ist `id_taken`): Der alte
-  `Monitor` wird geschlossen, `Store.rekey_project` stellt Projekt, Zeilen und
-  Sitzungen in einer Transaktion um ([[arch_history#Projekte]]; `name`,
-  `port`, `baud`, Port entfernen und Port-Übernahme des Aufrufs gelten in
-  derselben Transaktion), ein neuer
-  `Monitor` übernimmt an derselben Stelle der Reihenfolge und beginnt — läuft
-  der Daemon — mit der `system`-Zeile „Project ID changed (was …)“ eine neue
-  `connect`-Sitzung. Scheitert die Transaktion, baut der Manager den Monitor
-  unter der alten `id` neu auf. Danach geht an die Abonnenten der alten `id`
-  das Ereignis `project_deleted` mit `{"moved_to": <neue id>}`.
-- **Löschen:** `Monitor.close()` stoppt den Link und markiert den Monitor als
-  geschlossen — danach schreibt er keine Zeilen mehr, und jede Operation
-  darauf endet mit `not_found`. Dann entfernt der Manager das Projekt und löscht
-  es samt Zeilen und Sitzungen aus dem Store; zuletzt geht das Ereignis
-  `project_deleted` hinaus.
-- **Clear:** `ProjectManager.clear` ruft `Monitor.clear` ([[arch_protokoll#Clear]])
-  und liefert Anzahlen und Projekt-Objekt.
-- **Ereignisse:** Der Manager hängt sich als Listener an jeden Monitor und
-  veröffentlicht `(project_id, kind, payload)` mit `kind` `line`, `status`,
-  `cleared`, `project_deleted` (beim Umschlüsseln mit `moved_to` im
-  Payload) oder `port_taken`; Listener werden im auslösenden Thread aufgerufen und dürfen nicht
-  blockieren.
-- **`port_taken`:** Das Ereignis (Payload `{port, by: {id, name}}`) geht nur
-  an das abgebende Projekt, und zwar erst nach der Transaktion und dem
-  Sitzungsende (`_finish_holder`). Auf dem Strom folgt es damit der
-  `system`-Zeile „Port COM3 handed over to project …“, der `system`-Zeile
-  „State no_port“ und dem `status`. `port` steht in der Schreibweise, in der
-  das abgebende Projekt den Port konfiguriert hatte. Es entsteht nur bei einer
-  wirksamen Übernahme: nicht bei `"port": null`, nicht bei einer gescheiterten
-  Transaktion (dort öffnet `_restore_holder` den Port wieder) und nicht, wenn
-  nichts zu übernehmen ist (freier, eigener oder URL-Port).
-- **Port-Nutzer:** `port_users()` liefert die geöffneten Ports (ohne
-  Beachtung der Schreibweise) mit dem Namen des Projekts; `GET /api/ports`
-  setzt daraus `in_use`/`used_by`.
+`ProjectManager` (`projects.py`) kapselt alles, was die Projektmenge und die
+Verbindungen betrifft; `server.py` ruft nur dessen Methoden auf
+(`/api/projects*`, `/api/port/*`): Anlegen (auch idempotent mit `id`), Ändern
+und Umschlüsseln, Löschen, Clear, Port-Freigabe und Ereignisverteilung. Die
+Beschreibung steht in [[arch_api_projekte]]; wie eine `Connection` Zeilen
+einem Projekt zuordnet, in [[arch_verbindung_geraete]].
 
 ### Fehlerbehandlung
 
@@ -174,7 +90,7 @@ Alle Fehler gehen durch Handler, die das Fehlerformat aus
 | Quelle | Antwort |
 |---|---|
 | `ApiError` (eigene Prüfungen: Regex, Level, Quelle, Zeitpunkt, Ganzzahl, Sitzung, fehlendes `project`) | Status und Code aus dem Fehler |
-| `ProjectError` (Projektverwaltung) | 400 `invalid_param`, 404 `not_found`, 409 `name_taken`, `id_taken`, `port_in_use` und `port_released`; `details` des Fehlers (`held_by` bei `port_in_use`/`port_released`) landen als zusätzliche Felder im `error`-Objekt |
+| `ProjectError` (Projekt- und Verbindungsverwaltung, `errors.py`) | 400 `invalid_param`, 404 `not_found`, 409 `name_taken`, `id_taken`, `port_released`, `device_owned` und `system_project` (außerdem `no_port_configured` und `port_not_connected`, beide 409); `details` des Fehlers (`held_by` und `mac` bei `device_owned`) landen als zusätzliche Felder im `error`-Objekt |
 | `LinkError` | 409 für `port_not_connected`, `no_port_configured` und `port_released`, 404 für `not_found` (Projekt wurde gelöscht), sonst 500 `internal` |
 | `RequestValidationError` (FastAPI/Pydantic) | 400 `invalid_param` mit zusammengesetzter Meldung |
 | Starlette-`HTTPException` | 404 `not_found`; ab 500 `internal`; jeder andere Status (z. B. 405) bleibt erhalten, Code `invalid_param` |
@@ -203,9 +119,9 @@ Projekt:
   nicht.
 - Jeder Wartende (`wait`, WebSocket) hat einen `Subscriber` mit Projekt-`id`,
   einem `asyncio.Event` und — für den WebSocket — einer kleinen Warteschlange
-  für Nicht-Zeilen-Ereignisse (`status`, `cleared`, `project_deleted`,
-  `port_taken`; höchstens 100, darüber fallen nur die ältesten
-  `status`-Einträge weg — `cleared`, `project_deleted` und `port_taken` nie). Das
+  für Nicht-Zeilen-Ereignisse (`status`, `cleared`, `lines_moved`,
+  `project_deleted`; höchstens 100, darüber fallen nur die ältesten
+  `status`-Einträge weg — `cleared`, `lines_moved` und `project_deleted` nie). Das
   Ereignis **weckt** nur; die Zeilen selbst kommen nicht über den Hub.
 - **Ereignis-Grenze:** Jedes Nicht-Zeilen-Ereignis legt der Hub im
   veröffentlichenden Thread zusammen mit der damaligen `last_id` ab. Der
@@ -240,10 +156,13 @@ eigenen Timeout weiter (s. [[todo]]).
    Ereignisse ab und wartet auf das nächste.
 3. Je Ereignis aus der Warteschlange sendet er zuerst die Zeilen bis zu dessen
    Grenze ([[#Hub und Wartende]]), dann die Nachricht: `status`, `cleared`
-   (der Cursor bleibt — die `id`s steigen global weiter), `port_taken`
-   (`port`, `by`; die Verbindung bleibt offen) oder
+   (der Cursor bleibt — die `id`s steigen global weiter), `lines_moved`
+   (nur im Strom von `Unknown`: `port`, `to`, `first_id`, `last_id`, `count`;
+   die Verbindung bleibt offen) oder
    `project_deleted` mit anschließendem Close 1000; der Payload des Ereignisses
-   (beim Umschlüsseln `moved_to`) wird in die Nachricht übernommen. Wurde das Projekt
+   (beim Umschlüsseln `moved_to`) wird in die Nachricht übernommen. Die Zeilen,
+   die aus `Unknown` ins Zielprojekt wandern, haben dort neue, höhere `id`s und
+   erreichen die Leser des Ziels über den gewöhnlichen Cursor. Wurde das Projekt
    zwischen Auflösen und Abonnieren gelöscht, legt der Server
    `project_deleted` selbst ab.
 4. Eine zweite Aufgabe liest `ws.receive()`, um Trennungen zu erkennen;
@@ -341,12 +260,7 @@ Befehl ein dünner Client.
   (`request_status`); bei `name_taken` mit vorgegebener `id` ersetzt es die
   Meldung durch den Befehl `dbgmon project set NAME --id UUID`. `add` meldet
   ein vorhandenes Projekt (200) auf stderr und endet mit Exit 0.
-  `--take-over` fügt dem Body `"take_over": true` hinzu (`_with_take_over`),
-  `project set --no-port` setzt `"port": null`. Antwortet der Daemon mit
-  `port_in_use`, ersetzt `_port_conflict` die Meldung durch den fertigen
-  Befehl samt `--take-over` und das haltende Projekt aus `details["held_by"]`
-  (Exit 4); `_report_taken` meldet ein übernommenes `taken_from` auf stderr.
-  `project rm` und `clear` lesen das Projekt zuerst (`GET`),
+  `project set --no-port` setzt `"port": null`. `project rm` und `clear` lesen das Projekt zuerst (`GET`),
   fragen auf stderr nach (`_confirm`; ohne Terminal und ohne `--yes` keine
   Bestätigung, Exit 4) und rufen dann mit der Projekt-`id` auf.
 - **`init`:** `init_project_file` sucht die Projekt-Datei wie die
@@ -357,9 +271,8 @@ Befehl ein dünner Client.
   UUID (Version 4) an; `NAME` oder der Verzeichnisname gehen zuerst durch
   `validate_name` des `ProjectManager`. Dann folgt `POST /api/projects` mit
   der `id`; gab es das Projekt schon und sind `--port`/`--baud` gegeben,
-  `PATCH` mit genau diesen Werten. `take_over` geht in beide Anfragen, denn
-  `POST` ändert ein vorhandenes Projekt nie — die Übernahme für ein Projekt,
-  das der Daemon schon kennt, übernimmt erst das `PATCH`. Die Datei entsteht vor der Anfrage; ist
+  `PATCH` mit genau diesen Werten, denn `POST` ändert ein vorhandenes Projekt
+  nie. Die Datei entsteht vor der Anfrage; ist
   der Daemon nicht erreichbar, bleibt sie bestehen (Exit 3).
 - **Ausgabe:** Die Klasse `Output` schreibt Text oder JSON-Zeilen
   ([[spec_cli#Textformat]]). Farbe nur an einem Terminal ohne `NO_COLOR`;
@@ -371,6 +284,8 @@ Befehl ein dünner Client.
   `Unreachable` (Exit 3), eine `error`-Nachricht ein `ApiError`, die
   Nachricht `shutdown` ebenfalls ein `Unreachable` („daemon was shut down“).
   `cleared` gibt einen Hinweis auf stderr aus und der Strom läuft weiter;
+  ebenso `lines_moved` (`_moved_text`: „N lines moved to project X“, aus `count`
+  und `to.name`; bereits ausgegebene Zeilen bleiben stehen);
   `project_deleted` ist ein `ApiError` („project was deleted“, Exit 4).
 - **`wait`:** Der HTTP-Lese-Timeout ist `--timeout` plus 15 s Reserve.
 - **`flash`:** Ablauf nach dem Flash-Hook ([[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]]):
@@ -386,7 +301,9 @@ Befehl ein dünner Client.
 - **`serve`:** öffnet den Store, richtet die Projekte nach `--project`,
   `--port` und `--baud` ein (`_prepare_projects`: Projekt bei Bedarf anlegen,
   Port/Baud setzen, bei mehreren Projekten ohne `--project` ein Fehler,
-  wenn `--port`/`--baud` kommen) und startet uvicorn (über
+  wenn `--port`/`--baud` kommen; das System-Projekt `Unknown` zählt dabei
+  nicht mit und steht weder in der Startausgabe noch in der Liste „Existing
+  projects“ von `_require_project`) und startet uvicorn (über
   `uvicorn.Server`) mit der App ([[arch_system#Lebenszyklus des Daemons]],
   Beenden: [[#Beenden]]).
 - **`shutdown`:** `POST /api/shutdown` mit Anlass `CLI`, Ausgabe „Daemon is

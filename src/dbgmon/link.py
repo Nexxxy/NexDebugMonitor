@@ -11,15 +11,31 @@ Ereignisse meldet der Link an einen ``LinkListener`` (Aufruf im Worker-Thread).
 Ohne Port steht der Link im Zustand ``no_port``: Er öffnet nichts, versucht nichts erneut
 und hat keinen ``last_error``. ``drop_port`` schließt den Port und entfernt ihn (Port
 entfernen, Port-Übernahme durch ein anderes Projekt).
+
+Identifizieren (``identify``): Der Link schließt den Port, wechselt nach ``identifying``,
+lässt im Worker-Thread den ``MacReader`` laufen (``esptool``) und öffnet den Port danach
+wieder (``connecting`` → ``connected``) — auch wenn das Lesen scheitert. Solange es
+läuft, sind ``send``/``reset`` sofort ``port_not_connected``; andere Kommandos warten.
+
+Port-Präsenz: Ob der Port noch in der Port-Liste des Systems steht (``port_lister``,
+Standard ``serial.tools.list_ports.comports()``, Vergleich ohne Beachtung der
+Schreibweise), prüft der Link nach einem Lesefehler (Verbindung verloren), nach jedem
+gescheiterten Öffnen und während einer Freigabe höchstens einmal je Sekunde. Fehlt er,
+meldet ``link_port_vanished()`` das einmal je Verschwinden; sobald der Port wieder da
+ist (gefunden oder geöffnet), ist die Meldung wieder scharf. Am Anfang gilt der Port als
+vorhanden — fehlt er schon beim Start, kommt die Meldung beim ersten gescheiterten
+Öffnen. URL-Ports (``://``) verschwinden nie. Neu-Öffnen mit anderer Baudrate (gleicher
+Port) ist kein Verschwinden; ein neuer Port macht die Meldung wieder scharf.
 """
 
 from __future__ import annotations
 
 import contextlib
+import logging
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime
@@ -27,14 +43,30 @@ from typing import Any, Protocol
 
 import serial
 
+from .identify import IdentifyResult, MacReader
+
+log = logging.getLogger(__name__)
+
 CONNECTED = "connected"
 CONNECTING = "connecting"
+IDENTIFYING = "identifying"
 RELEASED = "released"
 NO_PORT = "no_port"
 
 NO_PORT_TEXT = "no port configured"
 READ_TIMEOUT = 0.05
 RESET_PULSE_S = 0.1
+PRESENCE_INTERVAL_S = 1.0  # Präsenzprüfung während einer Freigabe
+
+PortLister = Callable[[], Iterable[str]]
+"""Liefert die Gerätenamen der Ports, die das System gerade kennt (z. B. ``COM3``)."""
+
+
+def system_ports() -> list[str]:
+    """Ports laut ``serial.tools.list_ports.comports()`` (Feld ``device``)."""
+    from serial.tools import list_ports
+
+    return [p.device for p in list_ports.comports()]
 
 
 class LinkError(Exception):
@@ -96,6 +128,8 @@ class LinkListener(Protocol):  # pragma: no cover - nur Typbeschreibung
 
     def link_event(self, text: str, level: str, status_changed: bool) -> None: ...
 
+    def link_port_vanished(self) -> None: ...
+
 
 @dataclass(frozen=True)
 class LinkStatus:
@@ -124,16 +158,20 @@ class Link:
         serial_factory: SerialFactory = open_serial,
         retry_interval: float = 1.0,
         clock: Callable[[], float] = time.monotonic,
+        port_lister: PortLister = system_ports,
     ):
         self._listener = listener
         self._factory = serial_factory
         self._retry_interval = retry_interval
         self._clock = clock
+        self._port_lister = port_lister
         self._cmds: queue.Queue[_Cmd] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._stopping = False
         self._ser: SerialLike | None = None
         self._next_attempt = 0.0
+        self._vanished = False  # Verschwinden schon gemeldet (bis der Port wieder da ist)
+        self._next_presence = 0.0  # nächste Präsenzprüfung während einer Freigabe
 
         self._lock = threading.Lock()  # schützt die Statusfelder für Leser anderer Threads
         self._port = port
@@ -196,10 +234,31 @@ class Link:
         return self._submit("acquire")
 
     def send(self, data: bytes) -> Future[int]:
-        return self._submit("send", data)
+        return self._reject_identifying() or self._submit("send", data)
 
     def reset(self) -> Future[None]:
-        return self._submit("reset")
+        return self._reject_identifying() or self._submit("reset")
+
+    def identify(self, reader: MacReader, timeout_s: float) -> Future[IdentifyResult]:
+        """MAC am Port lesen: Port schließen, ``identifying``, ``reader(port, timeout_s)``,
+        Port wieder öffnen.
+
+        Ergebnis ``IdentifyResult``, Fehler des Lesens als ``IdentifyError`` — in beiden
+        Fällen ist der Port danach wieder offen (bzw. ``connecting``). ``LinkError``:
+        ``port_released`` während einer Freigabe, ``no_port_configured`` ohne Port.
+        """
+        return self._submit("identify", reader, timeout_s)
+
+    def _reject_identifying(self) -> Future[Any] | None:
+        """Während ``identifying`` sofort scheitern statt hinter dem Lesen zu warten."""
+        with self._lock:
+            if self._state != IDENTIFYING:
+                return None
+            port = self._port or "-"
+        fut: Future[Any] = Future()
+        message = f"Port {port} is not connected (state: {IDENTIFYING})"
+        fut.set_exception(LinkError("port_not_connected", message))
+        return fut
 
     # ------------------------------------------------------------------ Worker
 
@@ -232,7 +291,10 @@ class Link:
                         self._set_state(CONNECTING, "release expired")
                         self._try_open()
                         continue
-                    wait = remaining
+                    if now >= self._next_presence:
+                        self._next_presence = now + PRESENCE_INTERVAL_S
+                        self._check_presence()
+                    wait = min(remaining, max(0.0, self._next_presence - now))
                 elif self._port is None:
                     wait = None
                 elif now >= self._next_attempt:
@@ -285,6 +347,7 @@ class Link:
             self._set_error(_error_text(exc))
             self._set_state(CONNECTING, f"connection lost: {self._last_error}", level="warn")
             self._next_attempt = self._clock() + self._retry_interval
+            self._check_presence()
             return
         if data:
             self._listener.link_data(data)
@@ -302,13 +365,36 @@ class Link:
             if msg != self._last_error:
                 self._set_error(msg)
                 self._listener.link_event(f"Cannot open port {port}: {msg}", "warn", True)
+            self._check_presence()
             return
         self._ser = ser
+        self._vanished = False  # geöffnet heißt vorhanden
         with self._lock:
             self._open_port = port
             self._last_error = None
         self._listener.link_opened(port, self._baud)
         self._set_state(CONNECTED, f"{port} opened at {self._baud} baud")
+
+    def _check_presence(self) -> None:
+        """Steht der Port noch in der Port-Liste? Wenn nicht: einmal ``link_port_vanished``."""
+        port = self._port
+        if port is None or "://" in port:
+            return
+        try:
+            present = {name.casefold() for name in self._port_lister()}
+        except Exception:  # Liste nicht lesbar: nichts folgern
+            log.exception("Could not list serial ports")
+            return
+        if port.casefold() in present:
+            self._vanished = False
+            return
+        if self._vanished:
+            return
+        self._vanished = True
+        try:
+            self._listener.link_port_vanished()
+        except Exception:  # der Worker-Thread darf nicht sterben
+            log.exception("Listener error (port vanished)")
 
     def _close(self, detail: str | None, new_state: str | None) -> None:
         """Port schließen (falls offen); optional Zustand wechseln."""
@@ -373,6 +459,8 @@ class Link:
         return self.status()
 
     def _cmd_configure(self, port: str | None, baud: int | None, note: str | None = None) -> LinkStatus:
+        if port is not None and (self._port is None or port.casefold() != self._port.casefold()):
+            self._vanished = False  # anderer Port: Meldung wieder scharf
         with self._lock:
             if port is not None:
                 self._port = port
@@ -402,6 +490,7 @@ class Link:
                     self._baud = baud
             return self.status()
         self._close(None, new_state=None)
+        self._vanished = False
         with self._lock:
             self._port = None
             if baud is not None:
@@ -410,6 +499,21 @@ class Link:
         self._listener.link_event(note or f"Port {old} removed", "info", False)
         self._set_state(NO_PORT, NO_PORT_TEXT)
         return self.status()
+
+    def _cmd_identify(self, reader: MacReader, timeout_s: float) -> IdentifyResult:
+        port = self._port
+        if port is None:
+            raise LinkError("no_port_configured", "No port is configured — nothing to identify")
+        if self._state == RELEASED:
+            raise LinkError("port_released", f"Port {port} is currently released")
+        self._close(None, new_state=None)
+        self._set_state(IDENTIFYING, f"reading the board's MAC on {port}")
+        try:
+            return reader(port, timeout_s)
+        finally:
+            self._set_error(None)
+            self._set_state(CONNECTING, "identification finished")
+            self._try_open()
 
     def _require_open(self) -> SerialLike:
         if self._ser is None:

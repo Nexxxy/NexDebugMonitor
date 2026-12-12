@@ -28,7 +28,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import wait_until
+from conftest import FakeMacReader, assign, wait_until
 from dbgmon.apiinfo import REPO_ROOT
 from dbgmon.link import open_serial
 from dbgmon.parser import LineParser
@@ -202,11 +202,13 @@ def test_loopback_through_daemon(lib_output: bytes, tmp_path: Path) -> None:
         return ser
 
     store = Store(tmp_path / "loopback.db")
-    manager = ProjectManager(store, serial_factory=factory, retry_interval=0.05)
+    manager = ProjectManager(
+        store, serial_factory=factory, retry_interval=0.05, port_lister=lambda: [], mac_reader=FakeMacReader()
+    )
     try:
         manager.create("lib", "loop://")
         with TestClient(create_app(manager)) as c:
-            wait_until(lambda: c.get("/api/projects/lib").json()["state"] == "connected")
+            assign(manager, "loop://", "lib")  # sonst landen die Zeilen in Unknown
 
             def device_lines() -> list[dict]:
                 return c.get("/api/lines?project=lib&source=device&last=1000").json()["lines"]

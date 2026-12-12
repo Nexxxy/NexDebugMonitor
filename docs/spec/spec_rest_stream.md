@@ -55,7 +55,7 @@ Der Server sendet JSON-Nachrichten, eine je Frame:
 { "type": "cleared" }
 { "type": "project_deleted" }
 { "type": "project_deleted", "moved_to": "<neue id>" }
-{ "type": "lines_moved", "port": "COM3", "to": { "id": "<id>", "name": "<name>" }, "first_id": 4502, "last_id": 4711 }
+{ "type": "lines_moved", "port": "COM3", "to": { "id": "<id>", "name": "<name>" }, "first_id": 4502, "last_id": 4711, "count": 38 }
 { "type": "error",  "error":  { "code": "invalid_param", "message": "…" } }
 { "type": "shutdown" }
 ```
@@ -78,8 +78,13 @@ Der Server sendet JSON-Nachrichten, eine je Frame:
 - `lines_moved` kommt nur auf dem Strom des System-Projekts `Unknown`: Die
   Zeilen mit den `id`s `first_id` bis `last_id` sind in das Projekt `to`
   gewandert ([[spec_rest_geraete#Nachträgliche Zuordnung]]), `port` ist der
-  Port der Verbindung. Der Client entfernt diese Zeilen aus seiner Anzeige.
+  Port der Verbindung und `count` die Zahl der verschobenen Zeilen (es müssen
+  nicht alle `id`s zwischen `first_id` und `last_id` dazugehören: der Bereich
+  kann Zeilen anderer Verbindungen einschließen). Wanderten keine Zeilen, kommt
+  die Nachricht nicht. Der Client entfernt diese Zeilen aus seiner Anzeige.
   Im Ziel-Projekt kommen sie als normale `line`-Nachrichten mit neuen `id`s.
+  `dbgmon tail -f` gibt auf stderr „N lines moved to project X“ aus
+  ([[spec_cli]]); die schon ausgegebenen Zeilen bleiben stehen.
 - Clients ignorieren Nachrichten mit unbekanntem `type`.
 - Bei ungültigen Parametern (fehlendes oder unbekanntes `project`, `after`
   keine Ganzzahl, ungültige Regex, unbekanntes Level oder unbekannte

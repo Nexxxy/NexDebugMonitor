@@ -16,9 +16,9 @@ Eine SQLite-Datei für alle Projekte, mit vier Tabellen.
 
 | Tabelle | Inhalt |
 |---|---|
-| `projects` | `id` (UUID, Primärschlüssel), `name` (eindeutig, ohne Beachtung der Schreibweise: `COLLATE NOCASE`), `port` (leer, solange keiner gesetzt ist), `baud` (Standard 115200), `created` (ISO 8601) |
+| `projects` | `id` (UUID, Primärschlüssel), `name` (eindeutig, ohne Beachtung der Schreibweise: `COLLATE NOCASE`), `port` (leer, solange keiner gesetzt ist), `baud` (Standard 115200), `created` (ISO 8601); das System-Projekt `Unknown` ist ein Datensatz wie jeder andere ([[#Das System-Projekt Unknown]]) |
 | `lines` | eine Zeile je Datensatz: `id` (fortlaufend, `AUTOINCREMENT`, **global** über alle Projekte), `project` (Projekt-`id`), `ts` (ISO 8601, lokale Zeit mit Offset und Millisekunden), `ts_epoch` (Sekunden als Zahl, für `since`/`until`), `session`, `source`, `level`, `device_ms`, `text`, `raw`, `partial` |
-| `sessions` | Primärschlüssel `(project, session)`; `session` (Nummer, je Projekt ab 1), `start`, `end`, `reason`, `end_reason` (leer, außer die Sitzung endete ohne Nachfolgerin: `port_removed`, `port_taken`), `boot_reason`, `port`, `first_id`, `last_id` und je Level ein Zähler (`n_debug` … `n_raw`) |
+| `sessions` | Primärschlüssel `(project, session)`; `session` (Nummer, je Projekt ab 1), `start`, `end`, `reason`, `end_reason` (leer, außer die Sitzung endete ohne Nachfolgerin: `port_removed`, `device_left`), `boot_reason`, `port`, `first_id`, `last_id` und je Level ein Zähler (`n_debug` … `n_raw`) |
 | `devices` | Boards eines Projekts: `mac` (Primärschlüssel, kleingeschrieben mit Doppelpunkten), `project_id` (`NOT NULL`, Fremdschlüssel auf `projects(id)` mit `ON UPDATE CASCADE ON DELETE CASCADE`), `label`, `chip`, `first_seen`, `last_seen` (ISO 8601) |
 
 Indizes auf `lines(project, id)`, `lines(project, session, id)`,
@@ -58,7 +58,7 @@ wiederholbar.
 ## Verbindungen
 
 - **Schreiben:** eine Verbindung unter einer Sperre. Sie dient den
-  Link-Threads aller Projekte (Zeilen, Sitzungen) und den API-Threads
+  Link-Threads aller Ports (Zeilen, Sitzungen) und den API-Threads
   (`mark`, `send`, Projektverwaltung, Clear) zugleich.
 - **Lesen:** jede Abfrage öffnet eine eigene Verbindung und schließt sie
   danach. Im WAL-Modus blockiert das den Schreiber nicht.
@@ -71,25 +71,21 @@ wiederholbar.
 
 ## Projekte
 
-- `list_projects` (nach `created`, dann Einfügereihenfolge), `get_project`,
+- `list_projects` (`Unknown` zuerst, danach nach `created`, dann
+  Einfügereihenfolge), `get_project`,
   `create_project` (neue UUID oder die vorgegebene `id`; ein vergebener Name
   oder eine vergebene `id` löst `sqlite3.IntegrityError` aus, den der
   `ProjectManager` als `name_taken` bzw. `id_taken` meldet) und
   `update_project` (nur die übergebenen Felder; `clear_port` setzt den Port
-  auf `NULL`).
-- **Port-Übernahme:** `create_project`, `update_project` und `rekey_project`
-  nehmen `take_port_from` (`id` des abgebenden Projekts) an. Dessen Port
-  wird innerhalb derselben Transaktion auf `NULL` gesetzt, in der das
-  Zielprojekt angelegt bzw. geändert wird — beide Änderungen werden
-  gemeinsam festgeschrieben oder gemeinsam zurückgerollt, ein Port hat nie
-  zwei Besitzer.
-- `rekey_project(alt, neu, name, port, baud, clear_port, take_port_from)`
+  auf `NULL`). Mehrere Projekte dürfen denselben Port tragen; der Store
+  kennt keine Port-Eindeutigkeit.
+- `rekey_project(alt, neu, name, port, baud, clear_port)`
   stellt ein Projekt auf eine
   andere `id` um: `UPDATE` auf `projects`, `lines` und `sessions` in **einer**
   Transaktion (Name, Port und Baudrate, sofern übergeben, im selben
   Statement). `lines` und `sessions` haben keine Fremdschlüssel; ihre
   Zuordnung läuft nur über die Spalte `project`, deshalb genügt das
-  Umschreiben. Die Geräte wandern über `ON UPDATE CASCADE` mit. Zeilen-`id`s
+  Umschreiben (`_move_project_rows`). Die Geräte wandern über `ON UPDATE CASCADE` mit. Zeilen-`id`s
   und Sitzungsnummern bleiben, die globale `id`-Folge ebenso. Bei vergebener
   `id` oder vergebenem Namen (`IntegrityError`) und bei jedem anderen Fehler
   wird zurückgerollt, nichts ändert sich; gibt es das Projekt nicht, liefert
@@ -100,6 +96,24 @@ wiederholbar.
   `id`-Folge bleibt global unberührt; die Geräte des Projekts bleiben.
 - `delete_project` löscht zusätzlich den Projekt-Datensatz und (über
   `ON DELETE CASCADE`) dessen Geräte.
+
+### Das System-Projekt Unknown
+
+`Unknown` (`UNKNOWN_ID` = Null-UUID, `UNKNOWN_NAME`) nimmt alle Zeilen auf, die
+keinem Projekt zugeordnet sind ([[spec_rest_geraete#Das Projekt „Unknown“]]).
+
+- **Anlegen:** Das Öffnen des Stores legt den Datensatz an, falls er fehlt
+  (`_ensure_unknown`, eine Transaktion, idempotent, kein Schema-Wechsel). Dabei
+  räumt es einmalig auf: Ein Projekt mit der Null-UUID, das nicht `Unknown`
+  heißt, bekommt eine neue UUID4 samt Zeilen, Sitzungen und Geräten; ein
+  Projekt namens `Unknown` (ohne Beachtung der Schreibweise) heißt danach
+  `Unknown-<n>` mit der kleinsten freien Nummer ab 1.
+- **Schutz:** `update_project`, `rekey_project` und `delete_project` auf
+  `Unknown` werfen `SystemProjectError` (der Manager meldet `system_project`).
+  Name und `id` sind reserviert: `create_project`, `update_project` und
+  `rekey_project` lösen dafür `sqlite3.IntegrityError` aus, wie bei vergebenem
+  Namen bzw. vergebener `id`. `clear_project` und das Schreiben von Zeilen und
+  Sitzungen sind erlaubt.
 
 ## Geräte
 
@@ -120,24 +134,61 @@ der Store speichert, was er bekommt.
 ## Schreiben
 
 - Alle Schreib- und Lesemethoden nehmen die Projekt-`id`.
-- `add_line` fügt eine Zeile in die laufende Sitzung des Projekts ein (ohne
-  Sitzung, solange es noch keine gibt: `session` leer) und aktualisiert die
-  Sitzung: `first_id` beim ersten Eintrag, `last_id` bei jedem, den
-  Zähler des Levels nur für `device`-Zeilen. Es liefert den fertigen
-  Datensatz zurück, den der Monitor an Listener weitergibt.
-- `start_session` setzt `end` der vorigen Sitzung des Projekts auf jetzt
-  (sofern noch offen) und legt die nächste Nummer an (höchste + 1,
-  beginnend bei 1).
-- `end_session(projekt, grund)` beendet die laufende Sitzung ohne
-  Nachfolgerin: `end` auf jetzt, `end_reason` auf den Grund (`port_removed`,
-  `port_taken`). Sie bleibt die höchste Sitzung des Projekts
-  (`current_session`); gibt es keine laufende, tut die Methode nichts. Der
-  Monitor ruft sie nach der Konfigurationsänderung auf, nicht innerhalb der
-  Transaktion.
-- `set_boot_reason` schreibt den Boot-Grund in die laufende Sitzung des
-  Projekts.
-- Port und Baudrate speichert `update_project`; der Monitor ruft es bei
-  jeder Änderung über `configure`, der `ProjectManager` beim Umbenennen.
+- `add_line(…, session=LATEST, when=None)` fügt eine Zeile in eine Sitzung des
+  Projekts ein und aktualisiert sie: `first_id` beim ersten Eintrag, `last_id`
+  bei jedem, den Zähler des Levels nur für `device`-Zeilen. `session` ist
+  die ausdrückliche Sitzungsnummer; `LATEST` (Standard) heißt die zuletzt
+  begonnene Sitzung des Projekts (`current_session`), `None` ausdrücklich ohne
+  Sitzung (auch solange es noch keine gibt). `when` ist die Empfangszeit
+  (Standard: jetzt), etwa für Zeilen aus dem RAM-Puffer einer Verbindung. Der
+  Rückgabewert ist der fertige Datensatz, den der Monitor an Listener
+  weitergibt.
+- `set_boot_reason(projekt, grund, session=None)` schreibt den Boot-Grund in
+  die Sitzung `session`, sonst in die zuletzt begonnene.
+- Port und Baudrate speichert `update_project`; der `ProjectManager` ruft es
+  bei jeder Änderung von Name, Port und Baudrate.
+
+### Sitzungen je Verbindung
+
+In ein Projekt können mehrere Verbindungen (Ports) gleichzeitig schreiben,
+jede in ihre eigene Sitzung. Die Nummern zählen je Projekt weiter (höchste
++ 1, beginnend bei 1); `current_session` ist die höchste.
+
+- `start_session(projekt, grund, port, boot_reason, when)` beendet (ohne
+  `end_reason`) die offenen Sitzungen des Projekts mit demselben `port` (ohne
+  Beachtung der Schreibweise) sowie solche ohne Port; eine neue Sitzung ohne
+  Port beendet alle offenen des Projekts. Sitzungen anderer Ports laufen
+  weiter. `when` ist der Beginn der neuen und das Ende der beendeten
+  Sitzungen (Standard: jetzt).
+- `end_session(projekt, grund, session=None, port=None)` beendet offene
+  Sitzungen ohne Nachfolgerin: `end` auf jetzt, `end_reason` auf den Grund
+  (`port_removed`, `device_left`; `None` lässt es leer). Welche, bestimmt in
+  dieser Reihenfolge `session` (genau diese Nummer), `port` (alle offenen
+  mit diesem Port) oder die zuletzt begonnene. Die Methode liefert die
+  höchste beendete Nummer, `None`, wenn keine offen war. Die Sitzungsnummern
+  bleiben (`current_session` ändert sich nicht). Der Aufrufer ruft sie nach der
+  Konfigurationsänderung auf, nicht innerhalb deren Transaktion.
+
+### Zeilen verschieben
+
+`move_lines(quelle, sitzungen, ziel, grund, port)` verschiebt die Zeilen
+ganzer Sitzungen eines Projekts in ein anderes — die nachträgliche Zuordnung
+einer Verbindung aus `Unknown` ([[arch_verbindung_geraete#Strecke und Puffer]]):
+
+- **Eine Transaktion:** Im Zielprojekt beginnt eine Sitzung `grund` (`assign`)
+  mit `port`, nach den Regeln von `start_session`; ihr `start` ist der `ts`
+  der ersten verschobenen Zeile (ohne Zeilen: jetzt), den `boot_reason` erbt
+  sie von der höchsten Quell-Sitzung.
+- Alle Zeilen der Quell-Sitzungen kommen nach `id` geordnet mit **neuen**
+  `id`s in diese Sitzung; `ts`, `source`, `level`, `device_ms`, `text`,
+  `raw` und `partial` bleiben. Die Zähler der Zielsitzung (`first_id`,
+  `last_id`, je Level) werden entsprechend gesetzt. Quell-Zeilen und
+  Quell-Sitzungen sind danach gelöscht; `current_session` der Quelle ist
+  wieder die höchste verbliebene.
+- Rückgabe: die verschobenen Zeilen mit ihren neuen `id`s, die kleinste und
+  die größte alte `id` (ohne Zeilen `None`) und die neue Sitzungsnummer.
+  `last_id` des Stores steigt auf die größte neue `id`; Fehler rollen alles
+  zurück. Quell- und Zielprojekt müssen verschieden sein.
 
 ## Lesen
 

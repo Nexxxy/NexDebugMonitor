@@ -6,7 +6,19 @@ import pytest
 import serial
 
 from conftest import FakeFactory, wait_until
-from dbgmon.link import CONNECTED, CONNECTING, NO_PORT, RELEASED, Link, LinkError, open_serial
+from dbgmon import link as link_mod
+from dbgmon.identify import IdentifyError, IdentifyResult
+from dbgmon.link import (
+    CONNECTED,
+    CONNECTING,
+    IDENTIFYING,
+    NO_PORT,
+    RELEASED,
+    Link,
+    LinkError,
+    open_serial,
+    system_ports,
+)
 
 
 class Recorder:
@@ -17,6 +29,7 @@ class Recorder:
         self.events: list[tuple[str, str, bool]] = []
         self.opened: list[tuple[str, int]] = []
         self.closed = 0
+        self.vanished = 0
         self._lock = threading.Lock()
 
     def link_opened(self, port: str, baud: int) -> None:
@@ -35,6 +48,9 @@ class Recorder:
     def link_event(self, text: str, level: str, status_changed: bool) -> None:
         self.events.append((text, level, status_changed))
 
+    def link_port_vanished(self) -> None:
+        self.vanished += 1
+
     def texts(self) -> list[str]:
         return [e[0] for e in self.events]
 
@@ -45,12 +61,19 @@ def rec() -> Recorder:
 
 
 @pytest.fixture
-def make_link(rec: Recorder, factory: FakeFactory):
+def present() -> list[str]:
+    """Port-Liste des Systems für die Präsenzprüfung (Tests ändern sie)."""
+    return ["COM3", "COM5"]
+
+
+@pytest.fixture
+def make_link(rec: Recorder, factory: FakeFactory, present: list[str]):
     links: list[Link] = []
 
     def _make(port: str | None = "COM3", **kw) -> Link:
         kw.setdefault("serial_factory", factory)
         kw.setdefault("retry_interval", 0.05)
+        kw.setdefault("port_lister", lambda: list(present))
         link = Link(rec, port, 115200, **kw)
         link.start()
         links.append(link)
@@ -335,3 +358,194 @@ def test_stop_closes_port(rec: Recorder, factory: FakeFactory) -> None:
     wait_until(lambda: link.status().state == CONNECTED)
     link.stop()
     assert not factory.current.is_open
+
+
+# ---------------------------------------------------------------- Identifizieren
+
+
+class FakeReader:
+    """``MacReader``: hält, bis ``go`` gesetzt ist, und merkt sich den Zustand beim Lesen."""
+
+    def __init__(self, link_ref: list[Link], factory: FakeFactory, fail: str | None = None) -> None:
+        self.link_ref = link_ref
+        self.factory = factory
+        self.fail = fail
+        self.go = threading.Event()
+        self.running = threading.Event()
+        self.calls: list[tuple[str, float, str, bool]] = []
+
+    def __call__(self, port: str, timeout_s: float) -> IdentifyResult:
+        st = self.link_ref[0].status()
+        self.calls.append((port, timeout_s, st.state, self.factory.current.is_open))
+        self.running.set()
+        self.go.wait(5)
+        if self.fail:
+            raise IdentifyError(self.fail)
+        return IdentifyResult(mac="24:0a:c4:12:34:56", chip="ESP32-D0WD-V3")
+
+
+def test_identify_closes_reads_and_reopens(make_link, rec: Recorder, factory: FakeFactory) -> None:
+    link = make_link()
+    wait_until(lambda: link.status().state == CONNECTED)
+    reader = FakeReader([link], factory)
+    reader.go.set()
+    result = link.identify(reader, 7.5).result(5)
+    assert result == IdentifyResult(mac="24:0a:c4:12:34:56", chip="ESP32-D0WD-V3")
+    # gelesen bei geschlossenem Port im Zustand identifying
+    assert reader.calls == [("COM3", 7.5, IDENTIFYING, False)]
+    assert link.status().state == CONNECTED and len(factory.opened) == 2 and factory.current.is_open
+    assert rec.opened == [("COM3", 115200), ("COM3", 115200)]
+    states = [t for t in rec.texts() if t.startswith("State ")]
+    expected = ["State identifying", "State connecting", "State connected"]
+    assert [s.split(":")[0] for s in states[-3:]] == expected
+    assert rec.vanished == 0
+
+
+def test_identify_failure_reopens_port(make_link, factory: FakeFactory) -> None:
+    link = make_link()
+    wait_until(lambda: link.status().state == CONNECTED)
+    reader = FakeReader([link], factory, fail="No ESP32 answered on COM3")
+    reader.go.set()
+    with pytest.raises(IdentifyError, match="No ESP32 answered"):
+        link.identify(reader, 1).result(5)
+    assert link.status().state == CONNECTED and factory.current.is_open
+
+
+def test_send_and_reset_fail_while_identifying(make_link, factory: FakeFactory) -> None:
+    link = make_link()
+    wait_until(lambda: link.status().state == CONNECTED)
+    reader = FakeReader([link], factory)
+    fut = link.identify(reader, 1)
+    assert reader.running.wait(2)
+    for cmd in (lambda: link.send(b"x"), link.reset):
+        with pytest.raises(LinkError) as ei:
+            cmd().result(0.5)  # sofort, nicht erst nach dem Lesen
+        assert ei.value.code == "port_not_connected"
+    reader.go.set()
+    fut.result(5)
+    assert link.send(b"x").result(2) == 1  # danach wieder offen
+    assert bytes(factory.current.written) == b"x"
+
+
+def test_identify_refused_when_released_or_without_port(make_link, factory: FakeFactory) -> None:
+    link = make_link()
+    wait_until(lambda: link.status().state == CONNECTED)
+    reader = FakeReader([link], factory)
+    reader.go.set()
+    link.release(60).result(2)
+    with pytest.raises(LinkError) as ei:
+        link.identify(reader, 1).result(2)
+    assert ei.value.code == "port_released"
+    assert link.status().state == RELEASED and reader.calls == []
+    link.drop_port().result(2)
+    with pytest.raises(LinkError) as ei:
+        link.identify(reader, 1).result(2)
+    assert ei.value.code == "no_port_configured"
+
+
+# ---------------------------------------------------------------- Port-Präsenz
+
+
+def test_port_vanished_once_per_disappearance(
+    make_link, rec: Recorder, factory: FakeFactory, present: list[str]
+) -> None:
+    link = make_link()
+    wait_until(lambda: link.status().state == CONNECTED)
+    # Abstecken: Lesefehler, Port fehlt in der Liste, Öffnen scheitert mehrfach
+    factory.fail = serial.SerialException("FileNotFoundError: COM3")
+    present.remove("COM3")
+    factory.current.unplug()
+    wait_until(lambda: rec.vanished == 1)
+    attempts = factory.attempts
+    wait_until(lambda: factory.attempts >= attempts + 3)
+    assert rec.vanished == 1  # nur einmal je Verschwinden
+    # wieder eingesteckt: öffnet, Meldung wieder scharf
+    present.append("COM3")
+    factory.fail = None
+    wait_until(lambda: link.status().state == CONNECTED)
+    factory.fail = serial.SerialException("FileNotFoundError: COM3")
+    present.remove("COM3")
+    factory.current.unplug()
+    wait_until(lambda: rec.vanished == 2)
+
+
+def test_busy_port_is_not_vanished(make_link, rec: Recorder, factory: FakeFactory) -> None:
+    factory.fail = PermissionError(13, "Zugriff verweigert")  # belegt, aber vorhanden
+    make_link()
+    wait_until(lambda: factory.attempts >= 3)
+    assert rec.vanished == 0
+
+
+def test_missing_at_start_reports_once(make_link, rec: Recorder, factory: FakeFactory) -> None:
+    factory.fail = serial.SerialException("FileNotFoundError: COM7")
+    make_link("COM7")
+    wait_until(lambda: factory.attempts >= 3)
+    assert rec.vanished == 1
+
+
+def test_port_vanished_while_released(
+    make_link, rec: Recorder, factory: FakeFactory, present: list[str], monkeypatch
+) -> None:
+    monkeypatch.setattr(link_mod, "PRESENCE_INTERVAL_S", 0.05)
+    link = make_link()
+    wait_until(lambda: link.status().state == CONNECTED)
+    link.release(60).result(2)
+    threading.Event().wait(0.2)
+    assert rec.vanished == 0
+    present.remove("COM3")
+    wait_until(lambda: rec.vanished == 1)
+    threading.Event().wait(0.2)
+    assert rec.vanished == 1 and link.status().state == RELEASED
+    attempts = factory.attempts
+    present.append("COM3")  # wieder da: scharf
+    threading.Event().wait(0.2)
+    present.remove("COM3")
+    wait_until(lambda: rec.vanished == 2)
+    assert factory.attempts == attempts  # die Prüfung öffnet nichts
+
+
+def test_presence_check_while_released_is_rate_limited(
+    make_link, factory: FakeFactory, present: list[str]
+) -> None:
+    calls: list[float] = []
+
+    def lister() -> list[str]:
+        calls.append(0)
+        return list(present)
+
+    link = make_link(port_lister=lister)
+    wait_until(lambda: link.status().state == CONNECTED)
+    link.release(60).result(2)
+    threading.Event().wait(0.5)
+    assert 1 <= len(calls) <= 2  # höchstens einmal je Sekunde (PRESENCE_INTERVAL_S)
+
+
+def test_url_ports_never_vanish(make_link, rec: Recorder, factory: FakeFactory, present: list[str]) -> None:
+    present.clear()
+    factory.fail = serial.SerialException("kaputt")
+    make_link("loop://")
+    wait_until(lambda: factory.attempts >= 3)
+    assert rec.vanished == 0
+
+
+def test_baud_change_is_not_vanished(make_link, rec: Recorder, factory: FakeFactory) -> None:
+    link = make_link()
+    wait_until(lambda: link.status().state == CONNECTED)
+    st = link.configure(baud=9600).result(2)
+    assert st.state == CONNECTED and st.port == "COM3" and st.baud == 9600
+    assert factory.current.baudrate == 9600 and rec.vanished == 0
+
+
+def test_lister_error_is_no_disappearance(make_link, rec: Recorder, factory: FakeFactory) -> None:
+    def broken() -> list[str]:
+        raise OSError("SetupAPI kaputt")
+
+    factory.fail = serial.SerialException("FileNotFoundError: COM3")
+    make_link(port_lister=broken)
+    wait_until(lambda: factory.attempts >= 3)
+    assert rec.vanished == 0
+
+
+def test_system_ports_lists_device_names() -> None:
+    ports = system_ports()  # ohne Hardware evtl. leer; Typ zählt
+    assert isinstance(ports, list) and all(isinstance(p, str) for p in ports)

@@ -6,8 +6,8 @@ status: aktuell
 
 # Parser und Sitzungsbildung
 
-Ist-Stand: wie `parser.py` den Byte-Strom des Boards zerlegt und wie der
-Monitor daraus Sitzungen macht. Was dabei verbindlich gilt, steht in
+Ist-Stand: wie `parser.py` den Byte-Strom des Boards zerlegt und wie die
+Verbindung daraus Sitzungen macht. Was dabei verbindlich gilt, steht in
 [[spec_protokoll]]; Überblick über die Module in [[arch_system]].
 
 ## Module
@@ -21,10 +21,10 @@ Monitor daraus Sitzungen macht. Was dabei verbindlich gilt, steht in
 
 Der Parser legt **keine** Sitzungen an. Er meldet in `session_start` den
 Grund (`connect`, `rom_reset`, `boot_marker`, `millis_jump`), und der
-Aufrufer (`Monitor`) legt die Sitzung an. Die Uhr des Parsers ist
+Aufrufer (`Connection`) legt die Sitzung an. Die Uhr des Parsers ist
 injizierbar (`clock`), das Teilzeilen-Timeout einstellbar (Standard 0,2 s).
-Jedes Projekt hat einen eigenen `LineParser` in seinem `Monitor`; Parser-Zustand
-und Sitzungen sind je Projekt getrennt.
+Jede Verbindung (je Port) hat einen eigenen `LineParser`; Parser-Zustand
+und Sitzungen sind je Verbindung getrennt ([[arch_verbindung_geraete]]).
 
 ## Zeilenbildung
 
@@ -35,10 +35,10 @@ und Sitzungen sind je Projekt getrennt.
   wird bei jedem `feed()` mit Rest neu gesetzt.
 - `tick()` schließt den Rest als Teilzeile (`partial: true`) ab, wenn der
   letzte Empfang länger als das Timeout zurückliegt. Der Link ruft nach
-  jedem Lese-Durchlauf `link_idle` auf (Lese-Timeout 50 ms); der Monitor
+  jedem Lese-Durchlauf `link_idle` auf (Lese-Timeout 50 ms); die Verbindung
   ruft `tick()` dann nur, wenn der Puffer nicht leer ist. Eine Teilzeile
   entsteht deshalb nach 200–250 ms.
-- `flush()` schließt den Rest sofort als Teilzeile ab; der Monitor ruft es,
+- `flush()` schließt den Rest sofort als Teilzeile ab; die Verbindung ruft es,
   wenn der Port geschlossen wird.
 
 ## Lib-Zeilen erkennen
@@ -84,34 +84,39 @@ nach dem Clear beginnt dann wie nach dem Öffnen eine eigene Sitzung.
 
 ## Sitzungen anlegen
 
-Der `Monitor` behandelt jede fertige Zeile unter seiner Sperre
-(`_handle_parsed`):
+Die `Connection` behandelt jede fertige Zeile unter ihrer Sperre
+(`_handle_parsed`) und schickt sie ans Routing-Ziel
+([[arch_verbindung_geraete#Routing]]):
 
-1. Hat die Zeile einen `session_start`, legt er die Sitzung des Projekts an
-   (`Store.start_session`), schreibt die `system`-Zeile
-   `Session <nr> started (<grund>[, reason=<boot_reason>])` und meldet den
-   neuen Status.
-2. Hat sie nur ein `boot_reason`, ergänzt er den Grund an der laufenden
-   Sitzung (`Store.set_boot_reason`).
-3. Er speichert die Zeile als `device`-Zeile.
+1. Hat die Zeile einen `session_start`, legt sie die Sitzung im Ziel-Projekt an
+   (`Monitor.start_session` → `Store.start_session`), schreibt die
+   `system`-Zeile `Session <nr> started (<grund>[, reason=<boot_reason>])` und
+   meldet den neuen Status.
+2. Hat sie nur ein `boot_reason`, ergänzt sie den Grund an der Sitzung der
+   Verbindung (`Store.set_boot_reason`).
+3. Sie speichert die Zeile als `device`-Zeile in dieser Sitzung.
 
-Die Sitzung `connect` legt der Monitor an, wenn der Link den Port geöffnet
+Die Sitzung `connect` legt die Verbindung an, wenn der Link den Port geöffnet
 hat (`link_opened`): zuerst `parser.reset()`, dann die Sitzung. Die
-Sitzungsnummer zählt je Projekt ab 1; der Store hält sie je Projekt.
+Sitzungsnummer zählt je Projekt ab 1; der Store hält sie je Projekt. Weitere
+Sitzungsgründe sind `assign` (die Verbindung wurde zugeordnet bzw. verlor ihre
+Zuordnung) und `clear` ([[arch_history#Sitzungen je Verbindung]]).
 
 ### Clear
 
-`Monitor.clear()` läuft komplett unter der Monitor-Sperre, damit keine Zeile
-und kein Sitzungswechsel dazwischenkommt:
+`ProjectManager.clear` läuft komplett unter den Sperren aller Verbindungen,
+damit keine Zeile und kein Sitzungswechsel dazwischenkommt:
 
 1. `Store.clear_project` löscht Zeilen und Sitzungen des Projekts.
-2. `parser.reset(REASON_CLEAR)` verwirft eine angefangene Zeile.
-3. Das Ereignis `cleared` geht an die Listener — **vor** allen Zeilen der
+2. Das Ereignis `cleared` geht an die Listener — **vor** allen Zeilen der
    neuen Sitzung.
-4. Ist der Port offen, beginnt sofort Sitzung 1 mit Grund `clear` und der
-   `system`-Zeile „History cleared“. Sonst meldet der Monitor nur den Status
-   (`session` leer); Sitzung 1 beginnt mit dem nächsten Verbindungsaufbau
-   (`connect`).
+3. Jede Verbindung vergisst ihre Sitzung im Projekt (`Connection.after_clear`);
+   ist das Projekt ihr Routing-Ziel, verwirft `parser.reset(REASON_CLEAR)` eine
+   angefangene Zeile.
+4. Ist der Port einer solchen Verbindung offen, beginnt sofort eine Sitzung
+   mit Grund `clear` und der `system`-Zeile „History cleared“. Sonst meldet der
+   Manager nur den Status (`session` leer); die erste Sitzung beginnt mit dem
+   nächsten Verbindungsaufbau (`connect`).
 
 ## Grenzen
 

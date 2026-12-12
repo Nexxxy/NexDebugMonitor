@@ -6,7 +6,18 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from dbgmon.parser import levels_at_least
-from dbgmon.store import KEEP, SCHEMA_VERSION, LineFilter, SchemaError, Store, default_db_path, epoch_of
+from dbgmon.store import (
+    KEEP,
+    SCHEMA_VERSION,
+    UNKNOWN_ID,
+    UNKNOWN_NAME,
+    LineFilter,
+    SchemaError,
+    Store,
+    SystemProjectError,
+    default_db_path,
+    epoch_of,
+)
 
 MAC_1 = "24:0a:c4:12:34:56"
 MAC_2 = "24:0a:c4:00:00:01"
@@ -168,8 +179,9 @@ def test_default_db_path(monkeypatch, tmp_path) -> None:
 # ---------------------------------------------------------------- Projekte
 
 
-def test_fresh_db_has_no_projects_and_schema_v4(store: Store) -> None:
-    assert store.list_projects() == []
+def test_fresh_db_has_only_unknown_and_schema_v4(store: Store) -> None:
+    [unknown] = store.list_projects()
+    assert (unknown["id"], unknown["name"], unknown["port"]) == (UNKNOWN_ID, UNKNOWN_NAME, None)
     assert store.list_devices() == []
     conn = sqlite3.connect(store.path)
     try:
@@ -183,7 +195,7 @@ def test_project_crud(store: Store) -> None:
     b = store.create_project("beta")
     assert a["baud"] == 921600 and b["port"] is None and b["baud"] == 115200
     assert a["id"] != b["id"] and len(a["id"]) == 36
-    assert [p["name"] for p in store.list_projects()] == ["alpha", "beta"]
+    assert [p["name"] for p in store.list_projects()] == ["Unknown", "alpha", "beta"]
     assert store.get_project(a["id"]) == a
     with pytest.raises(sqlite3.IntegrityError):
         store.create_project("ALPHA")  # Name ohne Beachtung der Schreibweise eindeutig
@@ -196,7 +208,7 @@ def test_project_crud(store: Store) -> None:
 
     assert store.delete_project(b["id"]) is True
     assert store.delete_project(b["id"]) is False
-    assert [p["name"] for p in store.list_projects()] == ["alpha"]
+    assert [p["name"] for p in store.list_projects()] == ["Unknown", "alpha"]
 
 
 def test_projects_are_separate_and_ids_global(store: Store) -> None:
@@ -265,27 +277,20 @@ def test_end_session_sets_end_reason(store: Store, pid: str) -> None:
     store.start_session(pid, "connect", "COM3")
     store.start_session(pid, "rom_reset", "COM3")
     assert store.get_session(pid, 1)["end_reason"] is None  # type: ignore[index]  # Nachfolgerin
-    assert store.end_session(pid, "port_taken") == 2
+    assert store.end_session(pid, "device_left") == 2
     s2 = store.get_session(pid, 2)
-    assert s2 is not None and s2["end"] is not None and s2["end_reason"] == "port_taken"
+    assert s2 is not None and s2["end"] is not None and s2["end_reason"] == "device_left"
     assert store.end_session(pid, "port_removed") is None  # schon beendet
-    assert store.get_session(pid, 2)["end_reason"] == "port_taken"  # type: ignore[index]
+    assert store.get_session(pid, 2)["end_reason"] == "device_left"  # type: ignore[index]
     assert store.current_session(pid) == 2
 
 
-def test_take_port_in_one_transaction(store: Store) -> None:
+def test_update_project_failure_changes_nothing(store: Store) -> None:
     a = store.create_project("a", "COM3")["id"]
-    c = store.create_project("c", "COM3", take_port_from=a)
-    assert store.get_project(a)["port"] is None and c["port"] == "COM3"  # type: ignore[index]
-    b = store.create_project("b", "COM4")["id"]
-    store.update_project(b, port="COM3", take_port_from=c["id"])
-    assert store.get_project(c["id"])["port"] is None  # type: ignore[index]
-    assert store.get_project(b)["port"] == "COM3"  # type: ignore[index]
-    # scheitert die Änderung, behält der Abgebende den Port
+    b = store.create_project("b", "COM3")["id"]  # mehrere Projekte dürfen denselben Port eintragen
     with pytest.raises(sqlite3.IntegrityError):
-        store.update_project(a, name="b", port="COM3", take_port_from=b)
-    assert store.get_project(b)["port"] == "COM3"  # type: ignore[index]
-    assert store.get_project(a)["port"] is None  # type: ignore[index]
+        store.update_project(a, name="b", port="COM4")
+    assert store.get_project(a)["port"] == "COM3" and store.get_project(a)["name"] == "a"  # type: ignore[index]
     store.update_project(b, clear_port=True, baud=9600)
     assert store.get_project(b)["port"] is None and store.get_project(b)["baud"] == 9600  # type: ignore[index]
 
@@ -332,7 +337,7 @@ def test_create_project_with_given_id(store: Store) -> None:
     assert p["id"] == ID_X and store.get_project(ID_X) == p
     with pytest.raises(sqlite3.IntegrityError):
         store.create_project("anders", project_id=ID_X)  # id vergeben
-    assert [x["name"] for x in store.list_projects()] == ["fw"]
+    assert [x["name"] for x in store.list_projects()] == ["Unknown", "fw"]
 
 
 def test_rekey_project_moves_lines_and_sessions(store: Store) -> None:
@@ -357,7 +362,7 @@ def test_rekey_project_moves_lines_and_sessions(store: Store) -> None:
     assert store.start_session(ID_X, "connect", "COM7") == 3
     assert store.add_line(ID_X, "system", "info", "weiter")["session"] == 3
     assert store.query_lines(LineFilter(project=b))[0] == [lb]  # anderes Projekt unberührt
-    assert [p["id"] for p in store.list_projects()] == [ID_X, b]  # Reihenfolge (created) bleibt
+    assert [p["id"] for p in store.list_projects()] == [UNKNOWN_ID, ID_X, b]  # Reihenfolge (created) bleibt
 
 
 def test_rekey_project_conflicts_change_nothing(store: Store) -> None:
@@ -561,3 +566,264 @@ def test_devices_survive_reopen(tmp_path) -> None:
         assert s.list_devices() == [dev]
     finally:
         s.close()
+
+
+# ---------------------------------------------------------------- System-Projekt Unknown
+
+
+def _raw(path, *statements: tuple[str, tuple]) -> None:
+    """SQL direkt auf der Datei (ohne Store), z. B. um einen Altbestand herzustellen."""
+    conn = sqlite3.connect(path)
+    try:
+        for sql, args in statements:
+            conn.execute(sql, args)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_unknown_is_created_once_and_listed_first(tmp_path) -> None:
+    path = tmp_path / "h.db"
+    s = Store(path)
+    a = s.create_project("a")["id"]
+    created = s.get_project(UNKNOWN_ID)["created"]  # type: ignore[index]
+    s.close()
+    s = Store(path)  # idempotent
+    try:
+        assert [p["id"] for p in s.list_projects()] == [UNKNOWN_ID, a]
+        assert s.get_project(UNKNOWN_ID)["created"] == created  # type: ignore[index]
+    finally:
+        s.close()
+
+
+def test_existing_projects_named_unknown_are_renamed(tmp_path) -> None:
+    path = tmp_path / "h.db"
+    s = Store(path)
+    a = s.create_project("a")["id"]
+    s.close()
+    # Altbestand: noch kein System-Projekt, dafür Projekte mit dem reservierten Namen
+    _raw(
+        path,
+        ("DELETE FROM projects WHERE id = ?", (UNKNOWN_ID,)),
+        ("UPDATE projects SET name = 'UNKNOWN' WHERE id = ?", (a,)),
+        ("INSERT INTO projects (id, name, baud, created) VALUES ('x1', 'unknown-1', 115200, 'z')", ()),
+    )
+    s = Store(path)
+    try:
+        names = {p["id"]: p["name"] for p in s.list_projects()}
+        assert names == {UNKNOWN_ID: "Unknown", a: "Unknown-2", "x1": "unknown-1"}
+    finally:
+        s.close()
+    s = Store(path)  # einmalig: erneutes Öffnen benennt nichts mehr um
+    try:
+        assert s.get_project(a)["name"] == "Unknown-2"  # type: ignore[index]
+    finally:
+        s.close()
+
+
+def test_project_with_nil_id_gets_new_id(tmp_path) -> None:
+    path = tmp_path / "h.db"
+    s = Store(path)
+    a = s.create_project("alt", "COM3")["id"]
+    s.start_session(a, "connect", "COM3")
+    line = s.add_line(a, "device", "raw", "x")
+    s.upsert_device(MAC_1, a)
+    s.close()
+    _raw(
+        path,
+        ("DELETE FROM projects WHERE id = ?", (UNKNOWN_ID,)),
+        ("UPDATE projects SET id = ? WHERE id = ?", (UNKNOWN_ID, a)),
+        ("UPDATE lines SET project = ? WHERE project = ?", (UNKNOWN_ID, a)),
+        ("UPDATE sessions SET project = ? WHERE project = ?", (UNKNOWN_ID, a)),
+        ("UPDATE devices SET project_id = ? WHERE project_id = ?", (UNKNOWN_ID, a)),
+    )
+    s = Store(path)
+    try:
+        unknown, alt = s.list_projects()
+        assert (unknown["id"], unknown["name"]) == (UNKNOWN_ID, UNKNOWN_NAME)
+        assert alt["name"] == "alt" and alt["id"] not in (UNKNOWN_ID, a) and alt["port"] == "COM3"
+        assert s.query_lines(LineFilter(project=alt["id"]))[0] == [line]
+        assert s.current_session(alt["id"]) == 1 and s.current_session(UNKNOWN_ID) is None
+        assert s.get_device(MAC_1)["project_id"] == alt["id"]  # type: ignore[index]
+        assert s.query_lines(LineFilter(project=UNKNOWN_ID))[0] == []
+    finally:
+        s.close()
+
+
+def test_unknown_name_and_id_are_reserved(store: Store, pid: str) -> None:
+    for call in (
+        lambda: store.create_project("unknown"),
+        lambda: store.create_project(" UNKNOWN "),
+        lambda: store.create_project("x", project_id=UNKNOWN_ID),
+        lambda: store.update_project(pid, name="Unknown"),
+        lambda: store.rekey_project(pid, UNKNOWN_ID),
+        lambda: store.rekey_project(pid, ID_X, name="unknown"),
+    ):
+        with pytest.raises(sqlite3.IntegrityError):
+            call()
+    assert store.get_project(pid)["name"] == "test"  # type: ignore[index]
+    assert store.get_project(ID_X) is None
+
+
+def test_unknown_cannot_be_changed_but_cleared(store: Store) -> None:
+    for call in (
+        lambda: store.update_project(UNKNOWN_ID, name="anders"),
+        lambda: store.update_project(UNKNOWN_ID, port="COM3"),
+        lambda: store.rekey_project(UNKNOWN_ID, ID_X),
+        lambda: store.delete_project(UNKNOWN_ID),
+    ):
+        with pytest.raises(SystemProjectError):
+            call()
+    assert store.get_project(UNKNOWN_ID)["name"] == UNKNOWN_NAME  # type: ignore[index]
+    store.start_session(UNKNOWN_ID, "connect", "COM3")
+    store.add_line(UNKNOWN_ID, "device", "raw", "x")
+    assert store.clear_project(UNKNOWN_ID) == (1, 1)
+    assert store.get_project(UNKNOWN_ID) is not None
+
+
+# ---------------------------------------------------------------- Sitzungen je Verbindung
+
+
+def _session(store: Store, project: str, nr: int) -> dict:
+    s = store.get_session(project, nr)
+    assert s is not None
+    return s
+
+
+def test_start_session_ends_only_same_port(store: Store, pid: str) -> None:
+    assert store.start_session(pid, "connect", "COM3") == 1
+    assert store.start_session(pid, "connect", "COM4") == 2
+    assert _session(store, pid, 1)["end"] is None  # anderer Port: läuft weiter
+    assert store.start_session(pid, "rom_reset", "com3") == 3  # Schreibweise egal
+    assert _session(store, pid, 1)["end"] is not None and _session(store, pid, 1)["end_reason"] is None
+    assert _session(store, pid, 2)["end"] is None
+    assert store.current_session(pid) == 3
+
+    # ausdrückliche Sitzung: Zeile und Zähler gehören zu ihr
+    on_2 = store.add_line(pid, "device", "warn", "von COM4", session=2)
+    on_3 = store.add_line(pid, "device", "error", "von COM3", session=3)
+    latest = store.add_line(pid, "host", "info", "mark")  # ohne: zuletzt begonnene
+    assert (on_2["session"], on_3["session"], latest["session"]) == (2, 3, 3)
+    s2 = _session(store, pid, 2)
+    assert (s2["first_id"], s2["last_id"], s2["counts"]["warn"]) == (on_2["id"], on_2["id"], 1)
+    s3 = _session(store, pid, 3)
+    assert (s3["first_id"], s3["last_id"], s3["counts"]["error"]) == (on_3["id"], latest["id"], 1)
+    assert [x["text"] for x in store.query_lines(LineFilter(project=pid, session=2))[0]] == ["von COM4"]
+
+
+def test_start_session_with_and_without_port(store: Store, pid: str) -> None:
+    store.start_session(pid, "connect", None)  # 1: ohne Port
+    store.start_session(pid, "connect", "COM4")  # 2: beendet die Sitzung ohne Port
+    assert _session(store, pid, 1)["end"] is not None
+    store.start_session(pid, "connect", "COM5")  # 3
+    assert _session(store, pid, 2)["end"] is None
+    assert store.start_session(pid, "clear", None) == 4  # ohne Port: beendet alle offenen
+    assert _session(store, pid, 2)["end"] is not None and _session(store, pid, 3)["end"] is not None
+    assert _session(store, pid, 4)["end"] is None
+
+
+def test_end_session_by_number_or_port(store: Store, pid: str) -> None:
+    store.start_session(pid, "connect", "COM3")  # 1
+    store.start_session(pid, "connect", "COM4")  # 2
+    assert store.end_session(pid, "device_left", port="com3") == 1
+    assert _session(store, pid, 1)["end_reason"] == "device_left"
+    assert _session(store, pid, 2)["end"] is None
+    assert store.end_session(pid, "device_left", port="COM3") is None  # schon beendet
+    assert store.end_session(pid, "port_removed", session=1) is None
+    assert store.end_session(pid, "port_removed", session=2) == 2
+    assert _session(store, pid, 2)["end_reason"] == "port_removed"
+    assert store.end_session(pid, "port_removed") is None  # zuletzt begonnene ist zu
+    assert store.current_session(pid) == 2
+
+
+def test_set_boot_reason_on_given_session(store: Store, pid: str) -> None:
+    store.start_session(pid, "connect", "COM3")
+    store.start_session(pid, "connect", "COM4")
+    store.set_boot_reason(pid, "ESP_RST_PANIC", session=1)
+    store.set_boot_reason(pid, "ESP_RST_POWERON")
+    assert _session(store, pid, 1)["boot_reason"] == "ESP_RST_PANIC"
+    assert _session(store, pid, 2)["boot_reason"] == "ESP_RST_POWERON"
+
+
+# ---------------------------------------------------------------- Zeilen verschieben
+
+
+def test_move_lines_from_unknown(store: Store, pid: str) -> None:
+    tz = timezone(timedelta(hours=1))
+    base = datetime(2026, 11, 13, 14, 0, 0, tzinfo=tz)
+    U = UNKNOWN_ID
+    # zwei unbekannte Boards gleichzeitig in Unknown: COM3 (Sitzungen 1, 3) und COM4 (2)
+    store.start_session(U, "connect", "COM3")
+    store.start_session(U, "connect", "COM4")
+    src = [
+        store.add_line(U, "system", "info", "Session 1 started (connect)", session=1, when=base),
+        store.add_line(U, "device", "raw", "rst:0x1", session=1, when=base + timedelta(seconds=1)),
+        store.add_line(U, "device", "info", "von COM4", session=2, when=base + timedelta(seconds=2)),
+    ]
+    store.start_session(U, "rom_reset", "COM3", boot_reason="ESP_RST_SW")
+    src += [
+        store.add_line(U, "device", "warn", "w", raw="\x1b[0;34m5 ] w", device_ms=5, session=3,
+                       when=base + timedelta(seconds=3)),
+        store.add_line(U, "device", "raw", "prompt> ", partial=True, session=3,
+                       when=base + timedelta(seconds=4)),
+    ]
+    # im Ziel läuft schon eine Sitzung an COM3 (endet) und eine an COM4 (läuft weiter)
+    store.start_session(pid, "connect", "COM3")  # 1
+    store.start_session(pid, "connect", "COM4")  # 2
+    last_before = store.last_id
+
+    moved, first_old, last_old, nr = store.move_lines(U, [3, 1], pid, port="COM3")
+
+    from_com3 = [src[0], src[1], src[3], src[4]]
+    assert (first_old, last_old, nr) == (src[0]["id"], src[4]["id"], 3)
+    assert [m["id"] for m in moved] == list(range(last_before + 1, last_before + 5))  # neue ids
+    keys = ("ts", "source", "level", "device_ms", "text", "raw", "partial")
+    assert [{k: m[k] for k in keys} for m in moved] == [{k: x[k] for k in keys} for x in from_com3]
+    assert all(m["session"] == 3 for m in moved)
+    assert store.last_id == moved[-1]["id"]
+    assert store.query_lines(LineFilter(project=pid, session=3))[0] == moved
+
+    sess = _session(store, pid, 3)
+    assert (sess["reason"], sess["port"], sess["boot_reason"]) == ("assign", "COM3", "ESP_RST_SW")
+    assert sess["start"] == src[0]["ts"] and sess["end"] is None
+    assert (sess["first_id"], sess["last_id"]) == (moved[0]["id"], moved[-1]["id"])
+    assert sess["counts"] == {"debug": 0, "info": 0, "warn": 1, "error": 0, "raw": 2}
+    assert _session(store, pid, 1)["end"] is not None  # gleicher Port: beendet
+    assert _session(store, pid, 2)["end"] is None  # COM4 läuft weiter
+    assert store.current_session(pid) == 3
+
+    # Unknown: nur noch COM4; die verschobenen Sitzungen sind weg
+    assert store.query_lines(LineFilter(project=U))[0] == [src[2]]
+    assert [s["session"] for s in store.list_sessions(U)] == [2]
+    assert store.current_session(U) == 2
+    assert store.add_line(U, "device", "raw", "weiter")["session"] == 2
+
+
+def test_move_lines_without_lines_starts_only_the_session(store: Store, pid: str) -> None:
+    assert store.move_lines(UNKNOWN_ID, [], pid, port="COM3") == ([], None, None, 1)
+    store.start_session(UNKNOWN_ID, "connect", "COM3")  # Sitzung ohne Zeilen
+    moved, first_old, last_old, nr = store.move_lines(UNKNOWN_ID, [1], pid, port="COM3")
+    assert (moved, first_old, last_old, nr) == ([], None, None, 2)
+    s = _session(store, pid, 2)
+    assert s["reason"] == "assign" and s["first_id"] is None and s["start"] is not None
+    assert _session(store, pid, 1)["end"] is not None
+    assert store.list_sessions(UNKNOWN_ID) == [] and store.current_session(UNKNOWN_ID) is None
+    with pytest.raises(ValueError):
+        store.move_lines(pid, [1], pid)
+
+
+def test_move_lines_is_one_transaction(store: Store, pid: str) -> None:
+    store.start_session(UNKNOWN_ID, "connect", "COM3")
+    before = [store.add_line(UNKNOWN_ID, "device", "raw", t)["id"] for t in ("ok", "boom")]
+    # das Einfügen der zweiten Zeile ins Ziel scheitert
+    _raw(store.path, (
+        f"CREATE TRIGGER fail BEFORE INSERT ON lines WHEN NEW.project <> '{UNKNOWN_ID}' AND NEW.text = 'boom'"
+        " BEGIN SELECT RAISE(ABORT, 'boom'); END", (),
+    ))
+    with pytest.raises(sqlite3.IntegrityError):
+        store.move_lines(UNKNOWN_ID, [1], pid, port="COM3")
+    assert _ids(store.query_lines(LineFilter(project=UNKNOWN_ID))[0]) == before
+    assert [s["session"] for s in store.list_sessions(UNKNOWN_ID)] == [1]
+    assert store.query_lines(LineFilter(project=pid))[0] == []
+    assert store.list_sessions(pid) == [] and store.current_session(pid) is None
+    assert store.last_id == before[-1]
