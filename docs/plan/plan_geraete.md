@@ -48,8 +48,8 @@ Künftig gilt:
 - **Die Identität gehört zur Verbindung**, nicht zum Boot: Ein Reset oder
   Absturz tauscht das Board nicht aus. Einmal ermittelt, gilt die MAC, bis
   der Port verschwindet (Abstecken); danach ist sie wieder unbekannt.
-- Flash-Werkzeuge auf `esptool`-Basis geben die MAC beim Verbinden ohnehin
-  aus (`MAC: …`); `dbgmon flash` liest sie dort mit.
+- Beim Flashen identifiziert der Daemon selbst: `release` mit `project`
+  ermittelt die MAC, wenn sie noch unbekannt ist.
 - Kein ESP (z. B. AVR) oder `esptool` scheitert: Die Identität bleibt
   unbekannt, es gibt keinen Schutz.
 
@@ -77,9 +77,25 @@ Künftig gilt:
     zugehörige Projekt wird zugeordnet und geladen; das Board startet neu.
   - **Abort** — nichts passiert, die Zeilen landen weiter in „Unknown".
   Für Skripte und Agenten gibt es dieselben Aktionen über die API (G7).
-- **Projekt „Unknown":** Ein festes System-Projekt nimmt alles auf, was
+- **Projekt „Unknown“:** Ein festes System-Projekt nimmt alles auf, was
   sich keinem Projekt zuordnen lässt (keine Identität, unbekannte MAC,
   Abort). Es lässt sich weder löschen noch umbenennen.
+- **O1 — Autodetect ohne Ergebnis.** Scheitert `esptool` (kein ESP, Board
+  reagiert nicht), bleibt die Verbindung bei „Unknown“. Das Popup meldet das
+  („no ESP32 ID“) und bietet nur noch **Select** und **Abort** an.
+- **O2 — Unbekannte MAC nach Autodetect.** Das Popup fragt, zu welchem
+  Projekt das Board gehört; **Select** trägt die MAC dort ein.
+- **O3 — Wie ein Board in die Liste kommt.** Automatisch durch den Flash
+  (das flashende Projekt bekommt ein unbekanntes Board), zusätzlich von Hand
+  per `dbgmon device set` oder Popup. Ein bekanntes Board wechselt nur per
+  `--force-flash` oder von Hand.
+- **O4 — Wann das Popup kommt.** Einmal je Verbindung, sobald bei unbekannter
+  Identität Ausgaben eintreffen; nach **Abort** erst wieder nach Umstecken.
+  Ist keine Web-UI offen, landen die Zeilen in „Unknown“, bis jemand
+  zuordnet.
+- **O5 — Grenzen des RAM-Puffers.** Ab Verbindungsbeginn höchstens 5 s oder
+  500 Zeilen; danach Zuordnung zu „Unknown“. Wird später zugeordnet, wandern
+  die Zeilen dieser Verbindung aus „Unknown“ mit.
 
 ## Tasks
 
@@ -87,12 +103,12 @@ Künftig gilt:
 |---|---|---|---|
 | G0 | Zu große Notes schneiden, bevor dieser Plan Doku ergänzt: `arch_api` (z. B. `### Projektverwaltung` nach `arch_api_projekte`) und `howto_esp32` (z. B. Abschnitte 1–3 Einrichtung) — beide stehen an der 400-Zeilen-Grenze | offen | |
 | G1a | **Loopback-Test der Lib:** Kern + ESP32-Adapter mit g++ (msys2) gegen Ersatz-Header als Host-Programm bauen, Ausgabe über `loop://` in einen Monitor speisen, Level/Zeitstempel/Boot-Marker über die API prüfen; ohne Compiler wird der Test übersprungen. Dazu `dbgmon lib check`, `docs.lib` im Handshake, Test für `CORE.sha256` ([[spec_lib]]) | erledigt | Release `0.3.0` |
-| G2 | **Spec zuerst:** [[spec_rest]] (Datenobjekt `Device`, `Project.devices`, Identität einer Verbindung, Zeilen-Zuordnung, Projekt „Unknown", Wegfall `take_over`/`port_in_use`/`port_released`); [[spec_rest_port]] (`release` mit `project`, `device_owned`, `force_flash`, Identifizieren vor dem Flash); [[spec_rest_projekte]]; [[spec_cli]] (`devices`, `device …`, `identify`, `flash --force-flash`, Wegfall `--take-over`) | offen | |
-| G3 | **`esptool` anbinden:** Abhängigkeit in `pyproject.toml`; Modul, das für einen Port die MAC liest (Port freigeben → `read_mac` → Port zurückholen), mit Zeitlimit und klarer Fehlermeldung (kein ESP, Port belegt, kein Download-Modus). Tests ohne Hardware über einen austauschbaren Leser | offen | |
-| G4 | **Store:** Tabelle `devices` (`mac` PK, `project_id`, `label`, `first_seen`, `last_seen`) mit Migration; Löschen eines Projekts gibt seine Geräte frei | offen | |
+| G2 | **Spec zuerst:** [[spec_rest]] (Datenobjekt `Device`, `Project.devices`, Identität einer Verbindung, Zeilen-Zuordnung, Projekt „Unknown", Wegfall `take_over`/`port_in_use`/`port_released`); [[spec_rest_port]] (`release` mit `project`, `device_owned`, `force_flash`, Identifizieren vor dem Flash); [[spec_rest_projekte]]; [[spec_cli]] (`devices`, `device …`, `identify`, `flash --force-flash`, Wegfall `--take-over`) | erledigt | Spec (Commit folgt) |
+| G3 | **`esptool` anbinden:** Abhängigkeit in `pyproject.toml`; Modul, das für einen Port die MAC liest (Port freigeben → `read_mac` → Port zurückholen), mit Zeitlimit und klarer Fehlermeldung (kein ESP, Port belegt, kein Download-Modus). Tests ohne Hardware über einen austauschbaren Leser. Live-Check an echter Hardware gelungen (COM3, ESP32-D0WD-V3, MAC in etwa 3 s; Port vorher per `release` freigegeben, danach zurückgeholt, Board startete normal) | erledigt | Commit folgt |
+| G4 | **Store:** Tabelle `devices` (`mac` PK, `project_id`, `label`, `first_seen`, `last_seen`) mit Migration; Löschen eines Projekts gibt seine Geräte frei | erledigt | Commit folgt |
 | G5 | **Verbindung je Port:** `link`/`monitor`/`projects` so umbauen, dass jeder eingetragene Port genau einmal geöffnet wird. Identität je Verbindung: `unknown` → `known(mac)` (Autodetect, Flash, Select), zurück auf `unknown` bei Verbindungsverlust. Zeilen ab Verbindungsbeginn im RAM puffern (Grenzen s. O5), dann dem Projekt zuordnen; sonst an „Unknown". System-Projekt „Unknown" anlegen (fest, nicht lösch-/umbenennbar) | offen | |
 | G6 | **Flash-Schutz:** `POST /api/port/release` mit `project`: Ist die Identität unbekannt, liest der Daemon die MAC zuerst per `esptool` (das Board wird ohnehin geflasht). Gehört das Board einem anderen Projekt → 409 `device_owned` mit `held_by`; `force_flash: true` gibt frei und hängt die MAC zum anfragenden Projekt um. Unbekanntes Board → freigeben und dem flashenden Projekt zuordnen (O3). Keine Identität ermittelbar (kein ESP) → freigeben ohne Schutz | offen | |
-| G7 | **API + CLI:** `GET /api/devices`, `PATCH`/`DELETE /api/devices/{mac}` (Label, Umhängen, Freigeben); Port-Status mit `device` (`mac`, Besitzer); Handshake/`init`/`acquire` melden, ob das eigene Board steckt; Aktionen des Popups für Skripte: Verbindung eines Ports einem Projekt zuordnen, Autodetect (`dbgmon identify`); CLI `dbgmon devices`, `dbgmon device set|remove`, `dbgmon flash --force-flash`; `--take-over` entfällt | offen | |
+| G7 | **API + CLI:** `GET /api/devices`, `PUT`/`DELETE /api/devices/{mac}` (Label, Umhängen, Freigeben); Port-Status mit `device` (`mac`, Besitzer); Handshake/`init`/`acquire` melden, ob das eigene Board steckt; Aktionen des Popups für Skripte: Verbindung eines Ports einem Projekt zuordnen, Autodetect (`dbgmon identify`); CLI `dbgmon devices`, `dbgmon device set|remove`, `dbgmon flash --force-flash`; `--take-over` entfällt | offen | |
 | G8 | **Web-UI:** Popup „Running ESP32 detected" (Dropdown aller Projekte; Select / Autodetect (ESP32 reset) / Abort, s. o.); Gerät/MAC je Projekt und am Port anzeigen, Besitzer, unbekanntes Board; Umhängen nur mit Bestätigung | offen | |
 | G9 | **Doku:** [[howto_api]], Baustein in [[howto_esp32]] (Handshake-Antwort zum Board auswerten; `--force-flash` nur nach Rückfrage beim Nutzer, nie Standard), [[howto_betrieb]] (Port-Übernahme entfällt), arch, [[decisions]] | offen | |
 | G10 | **Release `0.4.0`** über `release-agent` | offen | |
@@ -100,25 +116,6 @@ Künftig gilt:
 
 Reihenfolge: G0 → G1a → G2 → G3/G4 parallel → G5 → G6/G7 → G8 → G9 → G10;
 G11 folgt [[plan_mvp]] M10.
-
-## Offene Entscheidungen
-
-- **O1 — Autodetect ohne Ergebnis.** Scheitert `esptool` (kein ESP, Board
-  reagiert nicht), bleibt die Verbindung bei „Unknown". Empfehlung: Das Popup
-  meldet das („no ESP32 ID") und bietet nur noch **Select** und **Abort** an.
-- **O2 — Unbekannte MAC nach Autodetect.** Empfehlung: Das Popup fragt, zu
-  welchem Projekt das Board gehört; **Select** trägt die MAC dort ein.
-- **O3 — Wie ein Board in die Liste kommt.** Empfehlung: automatisch durch
-  den Flash (das flashende Projekt bekommt ein unbekanntes Board), zusätzlich
-  von Hand per `dbgmon device set` oder Popup. Ein bekanntes Board wechselt
-  nur per `--force-flash` oder von Hand.
-- **O4 — Wann das Popup kommt.** Empfehlung: einmal je Verbindung, sobald
-  bei unbekannter Identität Ausgaben eintreffen; nach **Abort** erst wieder
-  nach Umstecken. Ist keine Web-UI offen, landen die Zeilen in „Unknown",
-  bis jemand zuordnet.
-- **O5 — Grenzen des RAM-Puffers.** Empfehlung: ab Verbindungsbeginn,
-  höchstens 5 s oder 500 Zeilen; danach Zuordnung zu „Unknown". Wird später
-  zugeordnet, wandern die Zeilen dieser Verbindung aus „Unknown" mit.
 
 ## Backlog
 

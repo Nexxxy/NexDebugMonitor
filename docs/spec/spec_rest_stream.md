@@ -55,7 +55,7 @@ Der Server sendet JSON-Nachrichten, eine je Frame:
 { "type": "cleared" }
 { "type": "project_deleted" }
 { "type": "project_deleted", "moved_to": "<neue id>" }
-{ "type": "port_taken", "port": "COM3", "by": { "id": "<id>", "name": "<name>" } }
+{ "type": "lines_moved", "port": "COM3", "to": { "id": "<id>", "name": "<name>" }, "first_id": 4502, "last_id": 4711 }
 { "type": "error",  "error":  { "code": "invalid_param", "message": "…" } }
 { "type": "shutdown" }
 ```
@@ -64,8 +64,9 @@ Der Server sendet JSON-Nachrichten, eine je Frame:
   wird, nach den noch ausstehenden `line`- und `status`-Nachrichten;
   danach schließt der Server die Verbindung mit Close-Code 1001.
 - Direkt nach dem Verbindungsaufbau kommt eine `status`-Nachricht (das
-  `Project`-Objekt im Feld `status`), danach bei jedem Zustandswechsel und
-  jedem Sitzungsbeginn.
+  `Project`-Objekt im Feld `status`), danach bei jedem Zustandswechsel,
+  jedem Sitzungsbeginn und jeder Änderung von `board`, `board_owner` oder
+  `devices`.
 - `cleared` kommt nach `POST /api/projects/{p}/clear`; danach folgen die
   Zeilen der neuen Sitzung. Der Client verwirft seine angezeigten Zeilen.
 - `project_deleted` kommt, wenn das Projekt gelöscht wird; danach schließt
@@ -74,15 +75,11 @@ Der Server sendet JSON-Nachrichten, eine je Frame:
   `moved_to` mit der neuen `id`; das Projekt besteht unter ihr weiter, der
   Client verbindet sich mit `project=<moved_to>` neu. Beim Löschen fehlt
   `moved_to`.
-- `port_taken` kommt, wenn ein anderes Projekt den Port dieses Projekts per
-  `take_over` übernimmt ([[spec_rest_projekte#Port-Übernahme (take_over)]]):
-  `port` ist der abgegebene Port (in der Schreibweise, in der dieses Projekt
-  ihn konfiguriert hatte), `by` das übernehmende Projekt mit seiner `id` und seinem
-  `name` (beim Umschlüsseln die neue `id`). Die Nachricht folgt auf die
-  `system`-Zeile „Port COM3 handed over to project …“ und die
-  `status`-Nachricht mit Zustand `no_port`, sobald die Übernahme gespeichert
-  ist; die Verbindung bleibt offen. Bloßes Entfernen des Ports
-  (`"port": null`) und eine gescheiterte Übernahme senden kein `port_taken`.
+- `lines_moved` kommt nur auf dem Strom des System-Projekts `Unknown`: Die
+  Zeilen mit den `id`s `first_id` bis `last_id` sind in das Projekt `to`
+  gewandert ([[spec_rest_geraete#Nachträgliche Zuordnung]]), `port` ist der
+  Port der Verbindung. Der Client entfernt diese Zeilen aus seiner Anzeige.
+  Im Ziel-Projekt kommen sie als normale `line`-Nachrichten mit neuen `id`s.
 - Clients ignorieren Nachrichten mit unbekanntem `type`.
 - Bei ungültigen Parametern (fehlendes oder unbekanntes `project`, `after`
   keine Ganzzahl, ungültige Regex, unbekanntes Level oder unbekannte

@@ -21,8 +21,9 @@ debugMonitor ist die **PC-Gegenseite zum Debuggen von Arduino- und
 ESP32-Programmen**. Ein Hintergrunddienst (Daemon) hält als einziger
 Prozess die Verbindungen zu den Boards, zerlegt jede eingehende Zeile,
 speichert sie dauerhaft und stellt sie zwei Abnehmern bereit. Die Verbindungen
-sind in **Projekten** organisiert (je Projekt ein Board an einem COM-Port,
-eigene History); mehrere Projekte laufen gleichzeitig:
+sind in **Projekten** organisiert (je Projekt ein eingetragener COM-Port und
+eine Liste von Geräten, eigene History); mehrere Projekte laufen
+gleichzeitig:
 
 - **Menschen** über eine Web-UI im Browser (Live-Ansicht, Filter, Suche,
   Senden, Port-Steuerung, Projektwechsel, Verlauf löschen).
@@ -35,8 +36,12 @@ eigene History); mehrere Projekte laufen gleichzeitig:
 Zum Scope gehören:
 
 - Serielle Verbindungen (COM-Ports) zu **mehreren Boards gleichzeitig**: je
-  **Projekt** genau eine Verbindung mit eigenen Zeilen und Sitzungen, alle
-  Projekte in einer Datenbank.
+  **Port** genau eine Verbindung, ihre Zeilen landen im zugeordneten
+  Projekt (eigene Zeilen und Sitzungen je Projekt), alle Projekte in einer
+  Datenbank.
+- Boards per MAC (`esptool`) erkennen, Geräte je Projekt führen und das
+  falsche Board nicht flashen (Flash-Schutz); Zeilen unbekannter Boards
+  sammelt das System-Projekt `Unknown` ([[spec_rest_geraete]]).
 - Löschen des Verlaufs je Projekt (Clear) sowie Anlegen, Umbenennen und
   Löschen von Projekten.
 - Dasselbe Firmware-Projekt auf **mehreren Rechnern** (je eigener Daemon,
@@ -54,7 +59,7 @@ Ausdrücklich **nicht** im Scope:
 
 - LAN/Telnet-Verbindungen (Backlog in [[plan]]); mehrere Projekte und
   COM-Ports gleichzeitig sind dagegen Scope.
-- Mehrere Verbindungen je Projekt.
+- Mehrere eingetragene Ports je Projekt.
 - Flashen selbst — debugMonitor gibt nur den Port frei, der Flash-Befehl
   kommt vom Aufrufer.
 - Zugriff von anderen Rechnern: API und UI lauschen nur auf `127.0.0.1`.
@@ -67,7 +72,8 @@ ist [[howto_api]]):
 - [[spec_protokoll]] — Zeilenformat, Level-Erkennung, Sitzungen
 - [[spec_rest]] — **vollständige REST-API-Referenz** (Hub mit Allgemeinem,
   Datenobjekten, Fehlercodes; die Endpunkte stehen in [[spec_rest_projekte]],
-  [[spec_rest_zeilen]], [[spec_rest_port]] und [[spec_rest_stream]])
+  [[spec_rest_geraete]], [[spec_rest_zeilen]], [[spec_rest_port]] und
+  [[spec_rest_stream]])
 - [[spec_cli]] — Kommandozeile `dbgmon` und ihre Exit-Codes
 - [[spec_lib]] — Firmware-Lib NexLogMonitor: Referenz-Kopie, Kern und
   Abgleichspflicht der Firmware-Projekte

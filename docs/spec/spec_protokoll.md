@@ -13,9 +13,10 @@ fremde Projekte: [[howto_api]].
 
 ## Geltungsbereich
 
-Jeder Byte-Strom, der über die serielle Verbindung eines Projekts ankommt;
-jedes Projekt hat eine eigene Verbindung mit eigenem Parser (s. [[spec_rest]]).
-Der Parser
+Jeder Byte-Strom, der über eine serielle Verbindung ankommt; jede Verbindung
+(je Port) hat einen eigenen Parser (s. [[spec_rest]]). Die Zeilen landen im
+Projekt, dem die Verbindung zugeordnet ist, sonst im System-Projekt
+`Unknown`; Zuordnung und Routing stehen in [[spec_rest_geraete]]. Der Parser
 setzt kein bestimmtes Format voraus: Was er nicht erkennt, wird als
 Rohtext ohne Level gespeichert, nie verworfen. Das Zeilenformat gehört zum
 über die App-Version versionierten Vertrag ([[spec_rest#Versionierung]]).
@@ -92,7 +93,10 @@ Sitzung beginnt (Grund in Klammern, Feld `reason` der Sitzung), wenn
 4. `device_ms` gegenüber der vorigen Lib-Zeile um **mehr als 1000 ms**
    zurückspringt (`millis_jump`), oder
 5. der Verlauf des Projekts bei offener Verbindung gelöscht wird (`clear`,
-   s. `POST /api/projects/{p}/clear` in [[spec_rest]]).
+   s. `POST /api/projects/{p}/clear` in [[spec_rest]]), oder
+6. die Verbindung dem Projekt zugeordnet wird (`assign`): Die Sitzung beginnt
+   mit den Zeilen, die dabei aus `Unknown` ins Projekt wandern
+   ([[spec_rest_geraete#Nachträgliche Zuordnung]]).
 
 Besonderheiten:
 
@@ -124,11 +128,13 @@ Zeile der neuen Sitzung.
 - `end` einer Sitzung wird gesetzt, wenn die nächste Sitzung beginnt; die
   laufende (höchste) hat `end: null`.
 - Ohne Nachfolgerin endet eine Sitzung, wenn der Port des Projekts entfernt
-  oder von einem anderen Projekt übernommen wird (`end_reason`
-  `port_removed` bzw. `port_taken`, s. [[spec_rest#Datenobjekte]]). Sie
+  oder die Verbindung einem anderen Projekt zugeordnet wird (`end_reason`
+  `port_removed` bzw. `device_left`, s. [[spec_rest#Datenobjekte]]). Sie
   bleibt die höchste Sitzung (`current`); Zeilen, die danach noch im Projekt
   entstehen (z. B. Marker), gehören weiter zu ihr. Mit dem nächsten
   Verbindungsaufbau beginnt eine neue Sitzung (`connect`).
+- Abstecken des Boards beendet keine Sitzung vorzeitig; die nächste Sitzung
+  des Projekts beendet sie.
 - Die `counts` der Sitzung zählen nur `device`-Zeilen, je Level (einschließlich
   `raw`) — keine `host`- und `system`-Zeilen.
 

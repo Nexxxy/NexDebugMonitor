@@ -60,11 +60,14 @@ Spec durch.
 
 ### Projekte und Projektangabe
 
-Der Daemon verwaltet beliebig viele **Projekte**. Jedes Projekt hat genau
-**eine** serielle Verbindung (eigener Zustand, eigene Freigabe, eigener
-Sitzungszähler) sowie eigene Zeilen und Sitzungen; alle Projekte teilen sich
-eine Datenbank. Mehrere COM-Ports können so gleichzeitig an verschiedenen
-Projekten hängen.
+Der Daemon verwaltet beliebig viele **Projekte**. Ein Projekt trägt einen
+Port ein, hat eine Liste von **Geräten** (MACs) und eigene Zeilen, Sitzungen
+und einen eigenen Sitzungszähler; alle Projekte teilen sich eine Datenbank.
+Der Daemon hält **eine Verbindung je Port** (eigener Zustand, eigene
+Freigabe); mehrere Projekte dürfen denselben Port eintragen. Welchem Projekt
+die Zeilen einer Verbindung gehören, entscheidet die Zuordnung der
+Verbindung ([[spec_rest_geraete]]). Zeilen, die sich keinem Projekt
+zuordnen lassen, landen im System-Projekt `Unknown`.
 
 - Ein Projekt ist über seine `id` (UUID) **oder** seinen `name` ansprechbar;
   der Parameter `project` akzeptiert beides. Die `id` lässt sich beim Anlegen
@@ -74,23 +77,22 @@ Projekten hängen.
 - Die Projektangabe ist an allen projektbezogenen Endpunkten **Pflicht**
   (Query-Parameter `project`, auch bei `POST`); es gibt kein
   Standardprojekt. Fehlt sie: 400 `invalid_param`; ist das Projekt unbekannt:
-  404 `not_found`. Die einzige Ausnahme ist `POST /api/port/release`, das statt
-  `project` ein `port` entgegennimmt ([[spec_rest_port]]).
+  404 `not_found`. Die Ausnahmen sind `POST /api/port/release` und
+  `POST /api/port/acquire`, die statt `project` auch ein `port` entgegennehmen
+  ([[spec_rest_port]]).
 - Projektbezogen sind `lines`, `wait`, `sessions`, `sessions/{nr}`, `send`,
   `mark`, `port/acquire`, `port/release`, `reset` und `WS /api/stream`.
   Daemonweit, ohne Projektangabe, sind `handshake`, `status`, `ports`,
-  `projects*` und `shutdown`.
+  `connections*`, `devices*`, `projects*` und `shutdown`.
 - Die Zeilen-`id` ist **global**: eine einzige steigende Folge über alle
   Projekte. Ein Cursor (`after`, `before`, `last_id`) gilt immer zusammen mit
   dem Projekt-Filter; `last_id` ist die höchste vergebene Zeilen-`id` des
   Daemons (projektübergreifend) und nur als Cursor zu verwenden.
 - Sitzungsnummern und `session=current` beziehen sich auf das Projekt; jedes
   Projekt zählt ab 1.
-- Zwei Projekte können nicht denselben Port (Vergleich ohne Beachtung der
-  Schreibweise) konfigurieren: 409 `port_in_use`. Mit `take_over: true`
-  übernimmt ein Projekt den Port stattdessen vom haltenden Projekt
-  ([[spec_rest_projekte#Port-Übernahme (take_over)]]). URL-Ports (`loop://…`,
-  enthalten `://`) sind von der Prüfung ausgenommen.
+- Mehrere Projekte dürfen denselben Port eintragen (Vergleich ohne
+  Beachtung der Schreibweise; URL-Ports wie `loop://…` ebenso). Der Daemon
+  öffnet ihn genau einmal ([[spec_rest_geraete#Eine Verbindung je Port]]).
 
 ### Fehlerformat
 
@@ -104,11 +106,11 @@ Jeder Fehler (HTTP-Status ≥ 400) hat denselben Body:
 **nicht** Teil des Vertrags und kann sich ändern. Clients entscheiden anhand
 von HTTP-Status und `code` (und `held_by`), nie anhand der Meldung.
 
-Bei `port_in_use` und `port_released` trägt `error` zusätzlich `held_by`
-mit `id` und `name` des Projekts, das den Port konfiguriert hat:
+Bei `device_owned` trägt `error` zusätzlich `held_by` mit `id` und `name`
+des Projekts, dem das Board bzw. die Verbindung gehört, und `mac`:
 
 ```json
-{ "error": { "code": "port_in_use", "message": "Port COM3 is already configured in project PV-EINK — take it over with \"take_over\": true", "held_by": { "id": "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33", "name": "PV-EINK" } } }
+{ "error": { "code": "device_owned", "message": "Board 24:0a:c4:12:34:56 belongs to project PV-EINK", "held_by": { "id": "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33", "name": "PV-EINK" }, "mac": "24:0a:c4:12:34:56" } }
 ```
 
 Alle anderen Fehler haben nur `code` und `message`.
@@ -118,12 +120,13 @@ Alle anderen Fehler haben nur `code` und `message`.
 | 400 | `invalid_param` | Parameter fehlt (auch `project`), falscher Typ (z. B. `session=abc`), ungültige Regex, Wert außerhalb des Bereichs, ungültiger Projektname, ungültige Projekt-`id` |
 | 404 | `not_found` | unbekanntes Projekt, unbekannte Sitzung oder unbekannter Pfad |
 | 4xx | `invalid_param` | weitere Client-Fehler der Web-Schicht (z. B. 405 bei falscher Methode) behalten ihren HTTP-Status |
-| 409 | `port_not_connected` | `send`/`reset` ohne verbundenen Port |
+| 409 | `port_not_connected` | `send`/`reset` ohne verbundenen Port (auch im Zustand `identifying`) |
 | 409 | `no_port_configured` | `acquire` bzw. `release` (mit `project`, ohne `port`), solange das Projekt keinen Port hat |
-| 409 | `port_in_use` | ein anderes Projekt hat denselben Port konfiguriert (ohne `take_over`) |
-| 409 | `port_released` | `take_over`, während das haltende Projekt den Port freigegeben hat (Zustand `released`) |
-| 409 | `name_taken` | ein Projekt mit diesem Namen existiert schon |
-| 409 | `id_taken` | `PATCH` mit einer `id`, die ein anderes Projekt hat |
+| 409 | `port_released` | `identify` bzw. `assign` mit Neu-Öffnen, während die Verbindung freigegeben ist (Zustand `released`) |
+| 409 | `device_owned` | die MAC bzw. die Verbindung gehört einem anderen Projekt: `release` mit `project` ohne `force_flash`, `assign` bzw. `PUT /api/devices/{mac}` ohne `force`, `send`/`reset` auf eine Verbindung, die einem anderen Projekt zugeordnet ist ([[spec_rest_geraete]]) |
+| 409 | `system_project` | `PATCH` oder `DELETE` des System-Projekts `Unknown` |
+| 409 | `name_taken` | ein Projekt mit diesem Namen existiert schon (auch der reservierte Name `Unknown`) |
+| 409 | `id_taken` | `PATCH` mit einer `id`, die ein anderes Projekt hat; `POST` oder `PATCH` mit der Null-UUID des System-Projekts |
 | 500 | `internal` | unerwarteter Fehler im Daemon |
 
 ## Vertrag
@@ -164,7 +167,11 @@ Verbindungsverlust `warn`.
   "last_id": 4711,
   "lease_remaining_s": null,
   "last_error": null,
-  "created": "<datum>T09:30:00.000+01:00"
+  "created": "<datum>T09:30:00.000+01:00",
+  "system": false,
+  "devices": [ { "mac": "24:0a:c4:12:34:56", "label": "Küche", "port": "COM3" } ],
+  "board": "own",
+  "board_owner": null
 }
 ```
 
@@ -172,7 +179,7 @@ Verbindungsverlust `warn`.
 |---|---|
 | `id` | UUID (String) in kanonischer Form mit Bindestrichen (36 Zeichen), kleingeschrieben; beim Anlegen optional vorgebbar, sonst erzeugt der Daemon eine zufällige UUID (Version 4); per `PATCH` änderbar |
 | `name` | 1–40 Zeichen (nach dem Entfernen von Leerraum am Anfang und Ende), ohne Beachtung von Groß-/Kleinschreibung eindeutig, ohne Steuerzeichen, sieht nicht wie eine UUID aus |
-| `state` | `connected`, `connecting`, `released` oder `no_port` (s. [[#Port-Zustände]]) |
+| `state` | `connected`, `connecting`, `identifying`, `released` oder `no_port` (s. [[#Port-Zustände]]) |
 | `state_since` | Zeitpunkt des letzten Zustandswechsels |
 | `port`, `baud` | aktuelle Konfiguration des Projekts; `port` ist `null`, solange keiner gesetzt ist; `baud` Standard `115200` |
 | `session` | Nummer der laufenden Sitzung des Projekts, `null` vor der ersten |
@@ -180,6 +187,17 @@ Verbindungsverlust `warn`.
 | `lease_remaining_s` | Restsekunden der Freigabe als Kommazahl (auf 0,1 gerundet), nur im Zustand `released`, sonst `null` |
 | `last_error` | letzter Fehler beim Öffnen des Ports (Text des Betriebssystems, z. B. „Access is denied“), `null` wenn keiner; im Zustand `no_port` immer `null` |
 | `created` | Anlegezeitpunkt des Projekts |
+| `system` | `true` nur beim System-Projekt `Unknown` ([[spec_rest_geraete#Das Projekt „Unknown“]]) |
+| `devices` | Liste `{ "mac", "label", "port" }` der Geräte des Projekts; `port` ist der Port, an dem das Gerät gerade identifiziert steckt, sonst `null` |
+| `board` | was an der Verbindung des eingetragenen Ports hängt, aus Sicht dieses Projekts: `own` (Verbindung diesem Projekt zugeordnet), `other` (einem anderen Projekt zugeordnet), `unknown` (niemandem zugeordnet), `null` (kein Port, Zustand `no_port`) |
+| `board_owner` | bei `other`: `{ "id", "name" }` des Projekts, dem die Verbindung zugeordnet ist; sonst `null` |
+
+`state`, `state_since`, `lease_remaining_s` und `last_error` beschreiben die
+Verbindung des eingetragenen Ports; Projekte mit demselben Port zeigen
+dieselben Werte. `session` ist projekteigen.
+
+**Verbindung** (`Connection`, eine je Port) und **Gerät** (`Device`) — die
+Objekte und ihre Regeln stehen in [[spec_rest_geraete#Datenobjekte]].
 
 **Sitzung** (`Session`):
 
@@ -201,24 +219,30 @@ Verbindungsverlust `warn`.
 `reason` ist einer von `connect` (Port geöffnet), `rom_reset`
 (Bootloader-Meldung `rst:0x…`), `millis_jump` (Board-Zeit zurückgesprungen),
 `boot_marker` (Boot-Marker der Lib), `clear` (Verlauf des Projekts bei
-offener Verbindung gelöscht, s. `POST /api/projects/{p}/clear` in [[spec_rest_projekte]]). `boot_reason` ist der Reset-Grund aus
+offener Verbindung gelöscht, s. `POST /api/projects/{p}/clear` in [[spec_rest_projekte]]),
+`assign` (die Verbindung wurde dem Projekt zugeordnet, s.
+[[spec_rest_geraete#Nachträgliche Zuordnung]]). `boot_reason` ist der Reset-Grund aus
 dem Boot-Marker der Lib, `null` solange kein Marker kam. `end` ist `null`
 für die laufende Sitzung. `end_reason` sagt, warum eine Sitzung **ohne**
 Nachfolgerin endete: `port_removed` (Port per `PATCH` entfernt) oder
-`port_taken` (Port von einem anderen Projekt übernommen); sonst ist es
-`null` — bei der laufenden Sitzung und bei einer Sitzung, die mit dem Beginn
-der nächsten endete (deren `reason` nennt den Grund). Die `counts` zählen nur
+`device_left` (die Verbindung wurde einem anderen Projekt zugeordnet);
+sonst ist es `null` — bei der laufenden Sitzung und bei einer Sitzung, die
+mit dem Beginn der nächsten endete (deren `reason` nennt den Grund). Abstecken
+des Boards beendet keine Sitzung vorzeitig; die nächste Sitzung des Projekts
+beendet sie. Die `counts` zählen nur
 `device`-Zeilen; Regeln der Sitzungsbildung in
 [[spec_protokoll#Sitzungen und Boot-Erkennung]].
 
 ### Port-Zustände
 
-Jedes Projekt hat seinen eigenen Zustand.
+Jede Verbindung (je Port) hat ihren eigenen Zustand; ein Projekt zeigt den
+Zustand der Verbindung seines eingetragenen Ports.
 
 | Zustand | Bedeutung |
 |---|---|
 | `connected` | Port offen, Daten fließen |
 | `connecting` | Port soll offen sein, ist es nicht (Board fehlt, Port belegt); der Daemon versucht es jede Sekunde erneut |
+| `identifying` | Port kurz geschlossen, `esptool` liest die MAC; das Board startet danach neu. Danach `connected` (bzw. `connecting`). `send`/`reset` sind 409 `port_not_connected` |
 | `released` | Port auf Anfrage freigegeben, der Daemon fasst ihn nicht an |
 | `no_port` | kein Port konfiguriert; der Daemon öffnet nichts und versucht nichts erneut |
 
@@ -227,26 +251,27 @@ Jedes Projekt hat seinen eigenen Zustand.
 - Beim Öffnen setzt der Daemon DTR und RTS **nicht** — das Verbinden setzt
   das Board nicht zurück.
 - `no_port` gilt für Projekte, die ohne Port angelegt werden oder ohne Port
-  aus der Datenbank starten, und nach dem Entfernen bzw. der Übernahme des
+  aus der Datenbank starten, und nach dem Entfernen des
   Ports ([[spec_rest_projekte]]). `last_error` ist dann `null`, es entstehen
   keine Wiederholungs-Zeilen. Das Projekt wartet auf
   `PATCH /api/projects/{p}` mit `port`; `send` und `reset` sind 409
   `port_not_connected`, `acquire` und `release` (ohne `port`) 409
   `no_port_configured`.
 - Jeder Zustandswechsel erzeugt eine Zeile mit `source: "system"` im
-  Verlauf des Projekts.
+  Verlauf des zugeordneten Projekts, ohne Zuordnung in `Unknown`.
 
 ---
 
 ### `GET /api/handshake`
 
-Erster Aufruf eines fremden Projekts (daemonweit, ohne `project`): liefert
-die Version des Daemons, vergleicht optional mit der Version, die der Client
-kennt, und nennt die Doku-Pfade.
+Erster Aufruf eines fremden Projekts (daemonweit): liefert die Version des
+Daemons, vergleicht optional mit der Version, die der Client kennt, nennt die
+Doku-Pfade und sagt auf Wunsch, wie es um das Board des Projekts steht.
 
 | Parameter | Typ | Bedeutung |
 |---|---|---|
 | `version` | `MAJOR.MINOR.PATCH` | optional; die Version, die der Client kennt |
+| `project` | `id` oder `name` | optional; das Projekt, dessen Board-Stand die Antwort mitliefert |
 
 **Response 200:**
 
@@ -257,6 +282,7 @@ kennt, und nennt die Doku-Pfade.
   "client_version": "0.3.0",
   "spec_changed": false,
   "breaking": false,
+  "project": null,
   "docs": {
     "root": "D:\\projekte\\arduino\\debugMonitor",
     "entry": "D:\\projekte\\arduino\\debugMonitor\\docs\\howto\\howto_api.md",
@@ -276,6 +302,7 @@ kennt, und nennt die Doku-Pfade.
 | `client_version` | der übergebene Wert, sonst `null` |
 | `spec_changed` | `null` ohne `version`, sonst `true`, wenn sich die Versionen unterscheiden |
 | `breaking` | `null` ohne `version`, sonst `true`, wenn sich `MAJOR` unterscheidet oder beide `MAJOR` `0` sind und sich `MINOR` unterscheidet; unterscheidet sich nur `PATCH`, `false` |
+| `project` | ohne `project` im Request `null`, sonst das `Project` mit `board`, `board_owner` und `devices` — so erfährt ein fremdes Projekt beim Start „dein Board steckt“ (`own`), „Board von X“ (`other`) oder „unbekannt“ |
 | `docs` | absolute Pfade im debugMonitor-Checkout, aus dem der Daemon läuft; `root` ist `null`, wenn es dort kein `docs/` gibt, jeder Datei-Eintrag `null`, wenn die Datei fehlt; `openapi` ist immer `/openapi.json` |
 | `docs.lib` | Pfad der Referenz-Kopie der Firmware-Lib (`lib/NexLogMonitor`, Verzeichnis); `null`, wenn sie fehlt. Daraus sind Kern-Dateien zu übernehmen, [[spec_lib]] |
 | `docs.lib_spec` | Pfad von `docs/spec/spec_lib.md` (Kern und Abgleichspflicht); `null`, wenn die Datei fehlt |
@@ -287,7 +314,8 @@ Lib-Kopie gegen die Referenz in `docs.lib` prüfen (`dbgmon lib check`,
 enthält keinen Changelog — was sich geändert hat, steht in der Spec (Ist-Stand)
 und im git-Log von debugMonitor.
 
-**Fehler:** 400 `invalid_param`, wenn `version` nicht `MAJOR.MINOR.PATCH` ist.
+**Fehler:** 400 `invalid_param`, wenn `version` nicht `MAJOR.MINOR.PATCH`
+ist; 404 `not_found`, wenn `project` unbekannt ist.
 
 ```sh
 curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.3.0"
@@ -297,17 +325,18 @@ curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.3.0"
 
 ### `GET /api/status`
 
-Zustand des Daemons und aller Projekte (daemonweit, Liveness-Check für
-Start-/Stopp-Skripte und Web-UI). Keine Parameter.
+Zustand des Daemons, aller Projekte und aller Verbindungen (daemonweit,
+Liveness-Check für Start-/Stopp-Skripte und Web-UI). Keine Parameter.
 
 **Response 200:**
 
 ```json
-{ "version": "0.3.0", "projects": [ /* Project … */ ] }
+{ "version": "0.3.0", "projects": [ /* Project … */ ], "connections": [ /* Connection … */ ] }
 ```
 
 `version` ist die App-Version, zugleich die Vertragsversion
-([[#Versionierung]]). `projects` ist nach `created` sortiert.
+([[#Versionierung]]). `projects` steht mit dem System-Projekt `Unknown`
+zuerst, danach nach `created` sortiert; `connections` ist nach Port sortiert.
 
 ```sh
 curl http://127.0.0.1:3333/api/status
@@ -323,12 +352,13 @@ Verfügbare serielle Ports des Rechners.
 
 ```json
 { "ports": [
-  { "port": "COM3", "description": "Silicon Labs CP210x USB to UART Bridge", "hwid": "USB VID:PID=10C4:EA60 SER=0001", "in_use": true, "used_by": "wetterstation" }
+  { "port": "COM3", "description": "Silicon Labs CP210x USB to UART Bridge", "hwid": "USB VID:PID=10C4:EA60 SER=0001", "in_use": true, "used_by": "wetterstation", "mac": "24:0a:c4:12:34:56" }
 ] }
 ```
 
-`used_by` ist der Name des Projekts, das den Port gerade geöffnet hat, sonst
-`null`; `in_use` ist `true` genau dann, wenn `used_by` nicht `null` ist.
+`in_use` ist `true`, wenn der Daemon den Port offen hält. `used_by` ist der
+Name des Projekts, dem die Verbindung zugeordnet ist, sonst `null`; `mac` ist
+die MAC der Verbindung, `null` ohne Identität `known`.
 
 Alle weiteren Endpunkte stehen in den Teil-Notes ([[#Endpunkte nach Teil-Note]]).
 
@@ -339,21 +369,25 @@ Alle weiteren Endpunkte stehen in den Teil-Notes ([[#Endpunkte nach Teil-Note]])
 - Keine Schreib- oder Löschzugriffe auf die History über die API — außer
   `send` und `mark`, die Zeilen anfügen, und dem Löschen über
   `POST /api/projects/{p}/clear` und `DELETE /api/projects/{p}`. Einzelne
-  Zeilen oder Sitzungen lassen sich nicht löschen.
+  Zeilen oder Sitzungen lassen sich nicht löschen. Das Zuordnen einer
+  Verbindung verschiebt Zeilen aus `Unknown` ins Projekt
+  ([[spec_rest_geraete#Nachträgliche Zuordnung]]).
 - Kein Standardprojekt: Projektbezogene Endpunkte ohne `project` (außer
-  `release` mit `port`) sind ein Fehler, kein Fallback.
-- Keine mehreren Verbindungen je Projekt; keine anderen Transporte als
+  `release` und `acquire` mit `port`) sind ein Fehler, kein Fallback.
+- Kein zweiter eingetragener Port je Projekt; keine anderen Transporte als
   seriell (kein Telnet/LAN).
 
 ## Endpunkte nach Teil-Note
 
 Diese Note trägt, was für alle Endpunkte gilt: Allgemeines, Projektangabe,
 Fehlerformat, die Datenobjekte, die Port-Zustände, die Versionierung sowie
-`GET /api/handshake`, `GET /api/status` und `GET /api/ports`. Die übrigen Endpunkte stehen in vier Teil-Notes:
+`GET /api/handshake`, `GET /api/status` und `GET /api/ports`. Die übrigen
+Endpunkte stehen in fünf Teil-Notes:
 
 | Note | Endpunkte |
 |---|---|
-| [[spec_rest_projekte]] | `GET`/`POST /api/projects`, `GET`/`PATCH`/`DELETE /api/projects/{p}` (Projekt-`id` vorgeben, umschlüsseln, Port entfernen, Port übernehmen), `POST /api/projects/{p}/clear` |
+| [[spec_rest_projekte]] | `GET`/`POST /api/projects`, `GET`/`PATCH`/`DELETE /api/projects/{p}` (Projekt-`id` vorgeben, umschlüsseln, Port entfernen), `POST /api/projects/{p}/clear` |
+| [[spec_rest_geraete]] | Identität, Zuordnung, Zeilen-Routing, RAM-Puffer, System-Projekt `Unknown`; `GET /api/connections`, `POST /api/connections/identify\|assign\|dismiss`, `GET /api/devices`, `PUT`/`DELETE /api/devices/{mac}` |
 | [[spec_rest_zeilen]] | `GET /api/lines`, `GET /api/wait`, `GET /api/sessions`, `GET /api/sessions/{nr}`, `POST /api/send`, `POST /api/mark` |
 | [[spec_rest_port]] | `POST /api/port/release`, `POST /api/port/acquire`, Flash-Hook (Vertrag für Flash-Werkzeuge), `POST /api/reset` |
 | [[spec_rest_stream]] | `POST /api/shutdown`, `WS /api/stream` |

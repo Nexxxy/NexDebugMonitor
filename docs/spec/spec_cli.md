@@ -26,9 +26,9 @@ Projekte: [[howto_api]].
   Fehlermeldung, die `-p`, `DBGMON_PROJECT` und `dbgmon init` nennt und die
   vorhandenen Projekte auflistet. Projektbezogen sind `lines`, `tail`,
   `wait`, `sessions`, `session`, `send`, `mark`, `release`, `acquire`,
-  `reset`, `clear` und `flash`; bei `release` und `flash` genügt `--port`
-  statt Projekt. Bei `status` ist die Projektangabe optional (s. u.). `-p`
-  steht vor oder nach dem Befehl.
+  `reset`, `clear`, `flash`, `device`, `identify` und `assign`; bei `release`
+  und `flash` genügt `--port` statt Projekt. Bei `status` und `devices` ist
+  die Projektangabe optional (s. u.). `-p` steht vor oder nach dem Befehl.
 - Ausgabe standardmäßig als lesbarer Text, mit `--json` als JSON (eine
   Zeile je Datensatz, Felder wie in [[spec_rest#Datenobjekte]]). `--json`
   steht vor oder nach dem Befehl (`dbgmon --json status`,
@@ -65,9 +65,10 @@ mit eigenem Daemon führt das Projekt so unter derselben `id`.
   `uv run --project <pfad-zu-debugMonitor> dbgmon …` aus dem
   Firmware-Projekt heraus.
 - Die Datei wird nur gelesen, wenn weder `-p` noch `DBGMON_PROJECT` ein
-  Projekt liefern (bei `release`/`flash` außerdem nur ohne `--port`). Ist sie
-  dann kein gültiges JSON-Objekt mit gültiger `id` und gültigem `name`, endet
-  der Befehl mit Exit 4 und einer Meldung samt Pfad der Datei.
+  Projekt liefern. Ist sie dann kein gültiges JSON-Objekt mit gültiger `id`
+  und gültigem `name`, endet der Befehl mit Exit 4 und einer Meldung samt
+  Pfad der Datei. Bei `release` und `flash` mit `--port` ist ein fehlendes
+  Projekt kein Fehler (s. u.).
 - Kennt der Daemon die `id` aus der Datei nicht (404 `not_found`), nennt die
   Fehlermeldung `dbgmon init` als Abhilfe.
 
@@ -91,7 +92,7 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
   `sessions` zeigen Zeitraum, Grund, Port, Zeilen-IDs und Zähler je Sitzung,
   bei einer Sitzung mit `end_reason` diesen in Klammern hinter dem Ende.
   Zustände erscheinen unter ihrem API-Namen (`connected`, `connecting`,
-  `released`, `no_port`).
+  `identifying`, `released`, `no_port`).
 
 ## Vertrag
 
@@ -100,13 +101,18 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 | Befehl | Endpunkt |
 |---|---|
 | `dbgmon serve [--project NAME] [--port COM3] [--baud 115200] [--http-port 3333] [--db PATH]` | startet Daemon und Web-UI |
-| `dbgmon handshake [--known X.Y.Z]` | `GET /api/handshake` (daemonweit, ohne Projekt) |
+| `dbgmon handshake [--known X.Y.Z]` | `GET /api/handshake` (daemonweit; mit Projekt aus der Projektauswahl zusätzlich `project`) |
 | `dbgmon status` | ohne Projekt `GET /api/status` (alle Projekte tabellarisch), mit Projekt `GET /api/projects/{p}` |
 | `dbgmon ports` | `GET /api/ports` |
 | `dbgmon projects` | `GET /api/projects` |
-| `dbgmon project add NAME [--id UUID] [--port COM3] [--baud B] [--take-over]` | `POST /api/projects` |
-| `dbgmon project set PROJECT [--id UUID] [--name N] [--port COM5 \| --no-port] [--baud B] [--take-over]` | `PATCH /api/projects/{p}` |
-| `dbgmon init [NAME] [--port COM3] [--baud B] [--take-over]` | Projekt-Datei suchen bzw. anlegen, dann `POST /api/projects` mit ihrer `id` (ggf. danach `PATCH /api/projects/{p}`) |
+| `dbgmon project add NAME [--id UUID] [--port COM3] [--baud B]` | `POST /api/projects` |
+| `dbgmon project set PROJECT [--id UUID] [--name N] [--port COM5 \| --no-port] [--baud B]` | `PATCH /api/projects/{p}` |
+| `dbgmon init [NAME] [--port COM3] [--baud B]` | Projekt-Datei suchen bzw. anlegen, dann `POST /api/projects` mit ihrer `id` (ggf. danach `PATCH /api/projects/{p}`) |
+| `dbgmon devices [--all]` | `GET /api/devices` |
+| `dbgmon device set MAC [--label L] [--force]` | `PUT /api/devices/{mac}` |
+| `dbgmon device rm MAC` | `DELETE /api/devices/{mac}` |
+| `dbgmon identify [--port COMn]` | `POST /api/connections/identify` |
+| `dbgmon assign [--port COMn] [--force]` | `POST /api/connections/assign` |
 | `dbgmon project rm PROJECT [--yes]` | `DELETE /api/projects/{p}` |
 | `dbgmon clear [--yes]` | `POST /api/projects/{p}/clear` |
 | `dbgmon lines [--last N] [--after ID] [--before ID] [--since T] [--until T] [--session S] [--level L] [--source S] [--grep RE]` | `GET /api/lines` |
@@ -116,11 +122,11 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 | `dbgmon session NR\|current` | `GET /api/sessions/{nr}` |
 | `dbgmon send TEXT [--no-eol]` | `POST /api/send` |
 | `dbgmon mark TEXT` | `POST /api/mark` |
-| `dbgmon release [--timeout S] [--port COMn]` | `POST /api/port/release` |
+| `dbgmon release [--timeout S] [--port COMn] [--force-flash]` | `POST /api/port/release` |
 | `dbgmon acquire` | `POST /api/port/acquire` |
 | `dbgmon reset` | `POST /api/reset` |
 | `dbgmon shutdown` | `POST /api/shutdown` mit Anlass `CLI` |
-| `dbgmon flash [--timeout S] [--port COMn] -- COMMAND …` | Flash-Hook nach [[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]] um COMMAND |
+| `dbgmon flash [--timeout S] [--port COMn] [--force-flash] -- COMMAND …` | Flash-Hook nach [[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]] um COMMAND |
 | `dbgmon lib check PATH` | kein Endpunkt, rein lokal: vergleicht den Lib-Kern unter `PATH` mit der Referenz ([[#Lib-Kern prüfen]]) |
 
 `dbgmon serve` startet den Daemon im Vordergrund und lauscht auf
@@ -139,13 +145,18 @@ Projekte unverändert. Die History-Datenbank liegt unter `--db`, sonst unter
 
 `dbgmon status` ohne Projekt (weder `-p` noch `DBGMON_PROJECT` noch
 Projekt-Datei) zeigt alle Projekte als Tabelle (Spalten `PROJECT`, `STATE`,
-`PORT`, `BAUD`, `SESSION`, `NOTE`) und als letzte Zeile
-`dbgmon <version>`; mit Projekt
-zeigt es die Felder dieses Projekts (`Project`, `State`, `Port`, `Session`,
-`Last ID`, `Lease`, `Last error`).
+`PORT`, `BAUD`, `SESSION`, `NOTE`), danach eine Tabelle der Verbindungen
+(Port, Zustand, MAC, Projekt) und als letzte Zeile `dbgmon <version>`; mit
+Projekt zeigt es die Felder dieses Projekts (`Project`, `State`, `Port`,
+`Session`, `Last ID`, `Lease`, `Last error`) und eine Zeile `board:` —
+`board: own (24:0a:…)`, `board: belongs to project X`, `board: unknown`
+oder `board: -` (nach `board`/`board_owner`, [[spec_rest#Datenobjekte]]).
 
 `dbgmon handshake` ist der erste Aufruf eines fremden Projekts
-([[spec_rest#Versionierung]]); es braucht kein Projekt. Text: Zeile 1
+([[spec_rest#Versionierung]]); es braucht kein Projekt. Liefert die
+Projektauswahl (`-p`, `DBGMON_PROJECT`, Projekt-Datei) ein Projekt, schickt
+es dieses als `project` mit und gibt am Ende zusätzlich die `board:`-Zeile
+aus (wie bei `status`); fehlt ein Projekt, entfallen beide. Text: Zeile 1
 `debugMonitor <version>`. Mit `--known X.Y.Z` (die Version, die der Aufrufer
 kennt) folgt eine Zeile `Version unchanged (<version>)`, sonst
 `Version changed: <known> -> <server> (compatible)` bzw. `(BREAKING)` (nach der
@@ -178,19 +189,9 @@ Parameterfehler (Exit 4). Lehnt der Daemon eine neue `id` bei `add` mit
 409 `name_taken` ab, nennt die Meldung
 `dbgmon project set NAME --id UUID` als Abhilfe.
 
-**Port eines anderen Projekts** (`project add`, `project set`, `init`):
-Hat ein anderes Projekt den Port konfiguriert (409 `port_in_use`), endet der
-Befehl mit Exit 4; die Meldung nennt das haltende Projekt und den fertigen
-Befehl mit `--take-over`. Mit `--take-over` schickt die CLI
-`"take_over": true` mit und übernimmt den Port
-([[spec_rest_projekte#Port-Übernahme (take_over)]]); hat sie ihn
-übernommen, steht auf stderr ein Hinweis (etwa „Port COM3 taken over from
-project PV-EINK“), und die `--json`-Ausgabe enthält `taken_from` (im
-Projekt-Objekt, wie in der API-Antwort). Hat das haltende Projekt den Port
-gerade freigegeben (409 `port_released`, z. B. während eines Flash-Vorgangs),
-endet der Befehl mit Exit 4 und einer Meldung, die das Projekt nennt.
-`--take-over` ohne `--port` wirkt nicht. Die CLI schickt `port` nur mit, wenn
-`--port` angegeben ist, und `"port": null` nur bei `--no-port`.
+Die CLI schickt `port` nur mit, wenn `--port` angegeben ist, und
+`"port": null` nur bei `--no-port`. Mehrere Projekte dürfen denselben Port
+eintragen ([[spec_rest_geraete#Eine Verbindung je Port]]).
 
 `dbgmon init` richtet ein Firmware-Projekt ein; es läuft im Verzeichnis des
 Firmware-Projekts (`-p` und `DBGMON_PROJECT` gelten hier nicht):
@@ -205,16 +206,15 @@ Firmware-Projekts (`-p` und `DBGMON_PROJECT` gelten hier nicht):
      des aktuellen Verzeichnisses). Ist der Name kein gültiger Projektname
      (Regeln in [[spec_rest#Datenobjekte]]), endet `init` mit Exit 4, ohne
      die Datei zu schreiben.
-2. `POST /api/projects` mit `id`, `name` und, falls angegeben, `port`/`baud`
-   (mit `--take-over` zusätzlich `"take_over": true`). Gab es das Projekt
-   schon (200) und sind `--port` oder `--baud` angegeben, folgt
-   `PATCH /api/projects/{p}` mit genau diesen Werten (und `take_over`) —
-   die Port-Übernahme klappt so auch für ein Projekt, das der Daemon schon
-   kennt.
+2. `POST /api/projects` mit `id`, `name` und, falls angegeben, `port`/`baud`.
+   Gab es das Projekt schon (200) und sind `--port` oder `--baud` angegeben,
+   folgt `PATCH /api/projects/{p}` mit genau diesen Werten — der Port eines
+   Projekts, das der Daemon schon kennt, lässt sich so setzen.
 3. Ausgabe auf stdout: der Pfad der Datei mit dem Zusatz `created` bzw.
    `found` (Zeile `Project file:`), ob das Projekt im Daemon neu angelegt
    wurde oder es schon gab (Zeile `Daemon:` mit `project created` bzw.
-   `project already existed`), und die Felder des Projekts wie bei `status`. Mit `--json` eine
+   `project already existed`), und die Felder des Projekts wie bei `status`,
+   einschließlich der `board`-Zeile. Mit `--json` eine
    Zeile `{"file": "<pfad>", "file_created": true|false, "project_created": true|false, "project": { /* Project */ }}`.
    Heißt das Projekt im Daemon anders als in der Datei, folgt ein Hinweis
    auf stderr.
@@ -239,11 +239,11 @@ liest es danach live weiter, bis Strg+C (Exit 0) oder der Daemon wegfällt
 (Exit 3). Beendet der Daemon sich über `POST /api/shutdown` (Nachricht
 `shutdown`), endet `tail -f` mit Exit 3 und der Meldung „daemon was shut
 down“. Wird der Verlauf des Projekts gelöscht (Nachricht `cleared`),
-gibt `tail -f` einen Hinweis auf stderr aus und liest weiter; wird das
+gibt `tail -f` einen Hinweis auf stderr aus und liest weiter; ebenso bei
+`lines_moved` (nur im Projekt `Unknown`: „N lines moved to project X“), die
+schon ausgegebenen Zeilen bleiben stehen; wird das
 Projekt gelöscht (Nachricht `project_deleted`), endet es mit Exit 4 und der
-Meldung „project was deleted“. Übernimmt ein anderes Projekt den Port
-(Nachricht `port_taken`), liest `tail -f` ohne eigene Meldung weiter — die
-`system`-Zeile „Port … handed over to project …“ zeigt es.
+Meldung „project was deleted“.
 
 `dbgmon shutdown` beendet den Daemon und endet mit Exit 0, sobald er die
 Anforderung angenommen hat; ist er nicht erreichbar, mit Exit 3.
@@ -254,21 +254,26 @@ Prozess danach länger als 15 s, beendet ihn eine Notbremse hart mit Exit 4.
 Fehlschlag und Timeout melden sich als Hinweis auf stderr. `--timeout` ist
 eine positive Zahl; der Wertebereich 0,1–600 gilt serverseitig.
 
-`dbgmon release` gibt das Projekt per `-p` oder, über `--port`, per Port an
-(Endpunkt `POST /api/port/release` in [[spec_rest_port]]). **`--port` gewinnt:** Ist
-es gegeben, wird ein Projekt aus `-p` bzw. `DBGMON_PROJECT` nicht mitgeschickt.
-Es meldet bei `released: false` (kein Projekt hat diesen Port) einen Hinweis
-und endet mit Exit 0.
+`dbgmon release` gibt die Verbindung eines Ports frei (Endpunkt
+`POST /api/port/release` in [[spec_rest_port]]). Ohne `--port` schickt es
+Projekt und eingetragenen Port; mit `--port` und bekanntem Projekt (`-p`,
+`DBGMON_PROJECT` oder Projekt-Datei) **ebenfalls Projekt und Port**, damit der
+Flash-Schutz greift; ohne bekanntes Projekt nur den Port (kein Schutz). Es
+meldet bei `released: false` (kein Projekt hat diesen Port) einen Hinweis und
+endet mit Exit 0. Antwortet der Daemon mit 409 `device_owned`, endet `release`
+mit Exit 5 ([[#Board eines anderen Projekts]]).
 
 `dbgmon flash` folgt dem Flash-Hook-Vertrag. Der Flash-Port ist `--port`;
-fehlt er, ist es der konfigurierte Port des Projekts aus der Projektauswahl
+fehlt er, ist es der eingetragene Port des Projekts aus der Projektauswahl
 (`-p`, `DBGMON_PROJECT`, Projekt-Datei; das Projekt wird per
 `GET /api/projects/{p}` gelesen, hat es keinen Port, läuft COMMAND ohne
-Monitor weiter). Mit `--port` schickt `flash` nur den Port (ein Projekt gilt
-dann nicht); ohne `--port` schickt es Projekt und Port. Fehlen beide, endet
+Monitor weiter). Wie bei `release` schickt `flash` Projekt und Port, sobald
+das Projekt bekannt ist, sonst nur den Port. Fehlen beide, endet
 `flash` mit Exit 4. Den Port holt
 `flash` über die Projekt-`id` aus der `release`-Antwort zurück. Ist der Daemon
-nicht erreichbar, läuft COMMAND trotzdem (mit Hinweiszeile). Hat der Daemon
+nicht erreichbar, läuft COMMAND trotzdem (mit Hinweiszeile). Antwortet er mit
+409 `device_owned`, startet `flash` COMMAND **nicht** (Exit 5,
+[[#Board eines anderen Projekts]]). Hat der Daemon
 freigegeben, holt `flash` den Port **immer** zurück — auch wenn COMMAND
 fehlschlägt oder abgebrochen wird. Marker schreibt es nur, wenn der Daemon
 freigegeben hat: `flash start` nach der erfolgreichen Freigabe und
@@ -284,6 +289,36 @@ unbekannt) entstehen keine Marker.
   er sich nicht starten, 126.
 - Strg+C erreicht auch COMMAND; `flash` wartet kurz auf dessen Ende, beendet
   ihn sonst, schreibt den Marker und holt den Port zurück.
+
+### Geräte und Zuordnung
+
+Alle Befehle sind dünne Clients der Endpunkte aus [[spec_rest_geraete]]; MACs
+dürfen in jedem dort erlaubten Format stehen.
+
+- `dbgmon devices [--all]` listet Geräte. Ohne `--all` nur die des Projekts aus
+  der Projektauswahl, mit `--all` alle. Text: MAC, Label, Projekt, Port,
+  Chip, `last_seen`; `--json` gibt die API-Antwort aus.
+- `dbgmon device set MAC [--label L] [--force]` trägt das Gerät beim Projekt
+  aus der Projektauswahl ein bzw. ändert es (`PUT /api/devices/{mac}`).
+- `dbgmon device rm MAC` gibt das Gerät frei (`DELETE /api/devices/{mac}`).
+- `dbgmon identify [--port COMn]` ermittelt die MAC des Boards am Port; der
+  Port ist standardmäßig der des Projekts. Text: MAC, Chip und Besitzer
+  bzw. `unknown board` oder `no ESP32 ID: <message>`. Exit 0, wenn das
+  Board identifiziert wurde, sonst 1. Das Lese-Timeout beträgt mindestens 30 s.
+- `dbgmon assign [--port COMn] [--force]` ordnet die Verbindung des Ports dem
+  Projekt aus der Projektauswahl zu (`POST /api/connections/assign`).
+
+### Board eines anderen Projekts
+
+Antwortet der Daemon mit 409 `device_owned` (bei `release`, `flash`,
+`assign`, `device set`, `send`, `reset`), endet der Befehl mit Exit 5. Die
+Meldung nennt das besitzende Projekt und die MAC; bei `flash` startet COMMAND
+nicht, und die Meldung sagt: „Ask the user before using --force-flash“.
+
+**`--force-flash` (`release`, `flash`) und `--force` (`assign`,
+`device set`) gelten nie als Standard.** Sie hängen ein fremdes Board um und
+dürfen nur nach ausdrücklicher Rückfrage beim Nutzer gesetzt werden. Das
+Lese-Timeout von `release`, `flash` und `identify` beträgt mindestens 30 s.
 
 ### Lib-Kern prüfen
 
@@ -314,10 +349,11 @@ Projekt und liest nur — Exit 3 kommt hier nicht vor.
 | Code | Bedeutung |
 |---|---|
 | `0` | Erfolg; bei `wait`: Treffer |
-| `1` | bei `wait`: Timeout; bei `lib check`: Kern weicht ab |
+| `1` | bei `wait`: Timeout; bei `lib check`: Kern weicht ab; bei `identify`: Board nicht identifiziert |
 | `2` | bei `wait`: Fehlschlag (`--fail` oder `--fail-on-error`) |
 | `3` | Daemon nicht erreichbar (nicht bei `flash` und `lib check`) |
 | `4` | sonstiger Fehler (ungültige Parameter, kaputte Projekt-Datei, Port nicht verbunden, Abbruch mit Strg+C) |
+| `5` | das Board bzw. die Verbindung gehört einem anderen Projekt (409 `device_owned`): `release`, `flash` (COMMAND läuft nicht), `assign`, `device set`, `send`, `reset` |
 | andere | bei `flash`: Exit-Code von COMMAND (`126` nicht startbar, `127` nicht gefunden) |
 
 - Ungültige Kommandozeilen-Parameter enden immer mit `4`, nie mit `2` — `2`
