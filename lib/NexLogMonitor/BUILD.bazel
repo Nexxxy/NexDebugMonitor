@@ -1,0 +1,44 @@
+# NexLogMonitor: Logger mit den Kanaelen debug/info/warn/error (Log::Logger), Ausgabe
+# ueber HardwareSerial. Quellen im Lib-Root, Header in Log/. Diese Datei stammt von uns.
+#
+#   :headers        Header in Log/, Include-Pfad Lib-Root als -I (Regel idf_headers,
+#                   kein -isystem): #include <Log/Log.h>
+#   :NexLogMonitor  (Label //libs/NexLogMonitor) cc_library, Archiv libNexLogMonitor.a.
+#                   defines __ESP32__ gilt auch fuer Abhaengige (Log.h braucht es fuer
+#                   setGlobalOutputDev(HardwareSerial*)); __LOG_LEVEL_DEBUG nur beim
+#                   Bauen der Lib (local_defines, schaltet alle vier Kanaele frei).
+#                   Log.h bindet <SoftwareSerial.h> ein, daher //libs/SoftwareSerial.
+#
+# Compile-Flags unveraendert aus der Toolchain (C++ mit -std=gnu++11 wie der Core).
+
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("//tools/idf:idf.bzl", "idf_headers")
+
+_ESP32_ONLY = ["//platforms:mcu_esp32"]
+
+idf_headers(
+    name = "headers",
+    hdrs = glob(["Log/*.h"]),
+    include_dirs = [""],
+    missing_hint = "NexLogMonitor-Header fehlen (libs/NexLogMonitor/Log/*.h):",
+    target_compatible_with = _ESP32_ONLY,
+)
+
+cc_library(
+    name = "NexLogMonitor",
+    srcs = [
+        "Log.cpp",
+        "LogOutInterface.cpp",
+        "LogOut_ArduinoRS232.cpp",
+        "LogOut_ESP32.cpp",
+    ],
+    defines = ["__ESP32__"],
+    local_defines = ["__LOG_LEVEL_DEBUG"],
+    target_compatible_with = _ESP32_ONLY,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":headers",
+        "//libs/SoftwareSerial",
+        "//libs/arduino_esp32",
+    ],
+)
