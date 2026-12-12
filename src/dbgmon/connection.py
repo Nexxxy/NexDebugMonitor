@@ -279,7 +279,7 @@ class Connection:
 
     def assign(
         self, project_id: str, by: str = BY_SELECT, force: bool = False, check_released: bool = True
-    ) -> None:
+    ) -> str | None:
         """Verbindung dem Projekt zuordnen (Auswahl, Flash).
 
         Identität ``known``: Gehört die MAC niemandem, wird das Gerät beim Projekt
@@ -288,38 +288,96 @@ class Connection:
         Weicht die Baudrate ab, öffnet der Link neu; während einer Freigabe ist das
         ``port_released`` (nichts ändert sich) — ohne ``check_released`` (Freigabe zum
         Flashen) gilt die Zuordnung trotzdem, die Baudrate folgt beim ``acquire``.
+
+        Ergebnis: ``id`` des Projekts, dem das Gerät per ``force`` genommen wurde, sonst ``None``.
         """
+        with self._lock:
+            before, taken = self._assign_locked(project_id, by, force, check_released)
+        self._after_assignment(before, [taken] if taken is not None else [])
+        return taken
+
+    def _assign_locked(
+        self, project_id: str, by: str, force: bool, check_released: bool
+    ) -> tuple[str | None, str | None]:
+        """Kern von ``assign`` (unter ``_lock``): ``(vorher zugeordnet, Gerät genommen von)``."""
         if project_id == UNKNOWN_ID:
             raise ProjectError("invalid_param", "A connection cannot be assigned to the system project")
         mon = self._manager.monitor(project_id)
         if mon is None:
             raise ProjectError("not_found", f"Project {project_id} does not exist")
         before = self._assigned
-        extra: list[str] = []
+        taken: str | None = None
+        st = self.link.status()
+        if check_released and before != project_id and mon.baud != st.baud and st.state == RELEASED:
+            raise ProjectError(
+                "port_released",
+                f"Port {self.port} is currently released — the baud rate cannot change now",
+            )
+        if self._identity == ID_KNOWN and self._mac is not None:
+            device = self._store.get_device(self._mac)
+            if device is not None and device["project_id"] != project_id:
+                owner = device["project_id"]
+                if not force:
+                    ref = self._manager.project_ref(owner) or {"id": owner, "name": owner}
+                    raise ProjectError(
+                        "device_owned",
+                        f"Board {self._mac} belongs to project {ref['name']}",
+                        {"held_by": ref, "mac": self._mac},
+                    )
+                taken = owner
+            if device is None or device["project_id"] != project_id:
+                self._store.upsert_device(self._mac, project_id, chip=self._chip)
+            by = BY_DEVICE
+        self._set_assignment(project_id, by)
+        return before, taken
+
+    # ------------------------------------------------------------------ Freigabe zum Flashen
+
+    def prepare_flash(self, timeout_s: float = IDENTIFY_TIMEOUT_S) -> None:
+        """Vor der Freigabe zum Flashen (außerhalb aller Sperren): Ist die Identität
+        ``unknown``, wird sie ermittelt; läuft gerade ein Ermitteln, wartet der Aufruf darauf.
+
+        ``known`` und ``failed`` bleiben (``failed`` wird nicht wiederholt). Während einer
+        Freigabe lässt sich nichts lesen — dann bleibt ``unknown``. Fehler des Ermittelns
+        (z. B. Freigabe dazwischen, Timeout) lassen die Identität, wie sie ist: Die Freigabe
+        folgt dann ohne Schutz.
+        """
         with self._lock:
-            st = self.link.status()
-            if check_released and before != project_id and mon.baud != st.baud and st.state == RELEASED:
-                raise ProjectError(
-                    "port_released",
-                    f"Port {self.port} is currently released — the baud rate cannot change now",
-                )
-            if self._identity == ID_KNOWN and self._mac is not None:
-                device = self._store.get_device(self._mac)
-                if device is not None and device["project_id"] != project_id:
-                    owner = device["project_id"]
-                    if not force:
-                        ref = self._manager.project_ref(owner) or {"id": owner, "name": owner}
-                        raise ProjectError(
-                            "device_owned",
-                            f"Board {self._mac} belongs to project {ref['name']}",
-                            {"held_by": ref, "mac": self._mac},
-                        )
-                    extra.append(owner)
-                if device is None or device["project_id"] != project_id:
-                    self._store.upsert_device(self._mac, project_id, chip=self._chip)
-                by = BY_DEVICE
-            self._set_assignment(project_id, by)
-        self._after_assignment(before, extra)
+            running = self._identify_future
+            unknown = self._identity == ID_UNKNOWN
+        try:
+            if running is not None:
+                running.result(COMMAND_TIMEOUT_S + 5)
+            elif unknown and self.link.status().state != RELEASED:
+                self.identify(timeout_s)
+        except Exception as exc:  # die Freigabe darf daran nicht scheitern
+            log.warning("Identifying %s before flashing failed: %s", self.port, exc)
+
+    def release_for_flash(
+        self, project_id: str, force: bool, timeout_s: float, final: bool = False
+    ) -> tuple[str | None, str | None] | None:
+        """Flash-Schutz und Freigabe (der Aufrufer hält die Manager-Sperre).
+
+        Unter ``_lock`` atomar: Zuordnung zum Projekt wie ``assign`` mit ``flash``
+        (``device_owned`` ohne ``force``, sonst wandert das Gerät; eine unbekannte MAC wird
+        eingetragen) und das Freigabe-Kommando an den Link. Gewartet wird außerhalb von
+        ``_lock``; die Baudrate folgt beim ``acquire``.
+
+        Läuft gerade ein Ermitteln der Identität, ist das Ergebnis ``None`` (der Aufrufer
+        wartet es ab und versucht es erneut) — außer mit ``final``. Sonst
+        ``(mac, Gerät genommen von)``; ``mac`` ist die Identität zum Zeitpunkt der Freigabe.
+        """
+        with self._lock:
+            if self._identity == ID_IDENTIFYING and not final:
+                return None
+            before, taken = self._assign_locked(project_id, BY_FLASH, force, check_released=False)
+            mac = self._mac if self._identity == ID_KNOWN else None
+            fut = self.link.release(timeout_s)
+        try:
+            fut.result(COMMAND_TIMEOUT_S)
+        finally:
+            self._after_assignment(before, [taken] if taken is not None else [])
+        return mac, taken
 
     def dismiss(self) -> None:
         """Popup verwerfen: ``needs_assignment`` bleibt ``false``, bis der Port verschwindet."""

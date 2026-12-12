@@ -28,8 +28,10 @@ beendet ([[#Beenden]]).
   Projekts auf. Fehlt er, ist das ein 400 `invalid_param`, ein unbekanntes
   Projekt ein 404 `not_found`. `POST /api/port/release` und
   `POST /api/port/acquire` nehmen stattdessen ein `project` oder einen `port`
-  im Body; beides fehlt: 400 `invalid_param`. Die Auflösung auf die
-  `Connection` übernimmt der `ProjectManager` ([[arch_api_projekte#Port-Operationen]]).
+  im Body; beides fehlt: 400 `invalid_param`. Bei `acquire` mit beiden gilt
+  der `port`. `ReleaseBody` trägt `timeout_s`, `port` und `force_flash`; der
+  Server reicht alle drei an `ProjectManager.release` durch. Die Auflösung auf
+  die `Connection` übernimmt der `ProjectManager` ([[arch_api_projekte#Port-Operationen]]).
 - **Endpunkte:** synchrone Funktionen (`def`) laufen im Threadpool;
   `GET /api/wait` und `WS /api/stream` sind `async` und lesen den Store über
   `run_in_threadpool`. Operationen, die den Port betreffen, gehen über die
@@ -212,7 +214,8 @@ nachdem uvicorn zurückgekehrt ist. Der Prozess endet dann mit Exit 0.
   (200). Die Adresse kommt aus `DBGMON_URL`
   (Standard `http://127.0.0.1:3333`); `off` schaltet den Client ab.
 - **Getrennte Timeouts:** Das Verbinden hat ein eigenes Timeout (Standard
-  5 s, beim Flash-Hook 0,5 s), das Lesen ein anderes (Standard 30 s). Dafür
+  5 s, beim Flash-Hook 0,5 s), das Lesen ein anderes (Standard 30 s, bei
+  `release` 45 s). Dafür
   gibt es eine eigene `HTTPConnection`-Unterklasse, die für den
   Socket-Aufbau das Verbindungs-Timeout nutzt und danach auf das
   Lese-Timeout umstellt.
@@ -230,7 +233,9 @@ nachdem uvicorn zurückgekehrt ist. Der Prozess endet dann mit Exit 0.
 Handler `cmd_<name>`, der den Exit-Code liefert. Außer `serve` ist jeder
 Befehl ein dünner Client.
 
-- **Exit-Codes:** `main` bildet `Unreachable` auf 3, `ApiError` auf 4,
+- **Exit-Codes:** `main` bildet `Unreachable` auf 3, `ApiError` auf 4 (ein
+  `ApiError` mit Code `device_owned` auf 5, `EXIT_DEVICE_OWNED`, mit einer
+  Meldung, die besitzendes Projekt und MAC nennt),
   Strg+C auf 4 und `BrokenPipeError` auf 0 ab (stdout wird dann auf
   `devnull` gelegt, damit beim Beenden keine Folgefehler entstehen). Der
   eigene Parser (`CliParser`) beendet Parameterfehler mit 4 statt mit
@@ -252,7 +257,9 @@ Befehl ein dünner Client.
   `dbgmon init` nennt und die Projekte des Daemons tabellarisch auflistet (ist
   der Daemon nicht erreichbar, nur die Meldung). Das Projekt geht als
   Query-Parameter `project` an die API. `status` und `release`/`flash` (mit
-  `--port`) brauchen es nicht zwingend.
+  `--port`) brauchen es nicht zwingend: Mit `--port` wertet `_release_project`
+  die Projektauswahl über `_given_project` aus (eine kaputte Projekt-Datei
+  bleibt Exit 4) und schickt ein gefundenes Projekt mit, sonst nur den Port.
 - **Projektbefehle:** `projects` listet, `project add`/`set`/`rm` rufen
   `POST`/`PATCH`/`DELETE /api/projects`; `project set` ohne Feld ist ein
   `UsageError`. `--id` ist ein Argumenttyp (`_uuid_arg`), der die kanonische
@@ -290,13 +297,21 @@ Befehl ein dünner Client.
 - **`wait`:** Der HTTP-Lese-Timeout ist `--timeout` plus 15 s Reserve.
 - **`flash`:** Ablauf nach dem Flash-Hook ([[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]]):
   Der Flash-Port ist `--port`, sonst der per `GET` gelesene Port des Projekts
-  aus der Projektangabe (`-p`, `DBGMON_PROJECT`, Projekt-Datei). `release` mit 0,5 s Verbindungs- und 15 s
-  Lese-Timeout — mit `--port` nur mit Port, mit `-p` mit Projekt und Port;
-  Fehler heißen „kein Monitor“ und werden nur gemeldet. Hat der Daemon
-  freigegeben (Antwort mit Projekt-`id`), folgt Marker `flash start`; COMMAND
-  (`subprocess.Popen` ohne Shell, aufgelöst mit `shutil.which`) läuft in
-  jedem Fall. Im `finally`-Block stehen — nur nach erfolgreicher Freigabe —
-  Marker `flash end rc=<code>` und `acquire` per Projekt-`id`. Bei Strg+C
+  aus der Projektangabe (`-p`, `DBGMON_PROJECT`, Projekt-Datei). `_flash_release` schickt `release` mit 0,5 s
+  Verbindungs- und 45 s Lese-Timeout (`RELEASE_READ_TIMEOUT_S`) mit Projekt und
+  Port, sobald ein Projekt bekannt ist, sonst nur mit dem Port; `--force-flash`
+  setzt `force_flash` (nur mit Projekt). 409 `device_owned` reicht es als
+  `ApiError` weiter: `cmd_flash` startet COMMAND dann nicht und endet mit
+  Exit 5. Antwortet der Daemon mit 404 `not_found` auf das Projekt und ist ein
+  Port bekannt (`--port`), wiederholt es die Freigabe einmal nur mit dem Port
+  und meldet das als Hinweis; jeder andere Fehler heißt „kein Monitor“ und
+  wird nur gemeldet. `cmd_release` verhält sich ebenso (Fallback, Exit 5,
+  Meldung zu einem umgehängten Board auf stdout, bei `flash` als Hinweis auf
+  stderr). Hat der Daemon freigegeben (Antwort mit Projekt-`id` und Port),
+  folgt Marker `flash start`; COMMAND (`subprocess.Popen` ohne Shell, aufgelöst
+  mit `shutil.which`) läuft in jedem Fall. Im `finally`-Block stehen — nur nach
+  erfolgreicher Freigabe — Marker `flash end rc=<code>` (an die Projekt-`id`)
+  und `acquire` mit dem Port der Antwort im Body. Bei Strg+C
   bekommt COMMAND 5 s Zeit, sich zu beenden, dann wird er beendet.
 - **`serve`:** öffnet den Store, richtet die Projekte nach `--project`,
   `--port` und `--baud` ein (`_prepare_projects`: Projekt bei Bedarf anlegen,

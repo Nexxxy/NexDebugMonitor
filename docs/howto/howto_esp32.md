@@ -211,32 +211,49 @@ dbgmon flash --port COM3 -- <Flash-Befehl mit Argumenten>
 dbgmon flash -- <Flash-Befehl mit Argumenten>             # Port des Projekts (Projekt-Datei, -p, DBGMON_PROJECT)
 ```
 
-- `--port` gibt das Projekt frei, das genau diesen Port konfiguriert hat — so
-  trennt ein Flash auf einem anderen Port nie die Verbindung eines
-  Projekts. Mit `--port` brauchst du kein Projekt; ein `-p`, `DBGMON_PROJECT`
-  bzw. die Projekt-Datei wird dann ignoriert.
+- `--port` nennt den Flash-Port — so trennt ein Flash auf einem anderen Port
+  nie die Verbindung eines Projekts. Liefert die Projektauswahl (`-p`,
+  `DBGMON_PROJECT`, `.dbgmon.json`) ein Projekt, schickt `flash` es mit, und der
+  **Flash-Schutz** greift: Der Daemon erkennt das Board am Port (das Board
+  startet dafür kurz neu) und lässt nur ein Board frei, das diesem Projekt
+  gehört oder noch niemandem; ein neues Board trägt er beim flashenden
+  Projekt ein. Ohne Projekt geht nur der Port mit, dann gibt es keinen Schutz.
 - Ohne `--port` nimmt `flash` den konfigurierten Port des Projekts aus der
-  Projektauswahl (`-p`, `DBGMON_PROJECT`, `.dbgmon.json`). Fehlt jede Quelle,
-  endet es mit Exit 4.
+  Projektauswahl. Fehlt jede Quelle, endet es mit Exit 4.
+- **Gehört das Board einem anderen Projekt**, startet der Flash-Befehl nicht
+  (Exit 5, Meldung mit besitzendem Projekt und MAC). Das ist kein Fehler,
+  sondern der Schutz vor dem falschen Board: Frag den Nutzer. **`--force-flash`
+  setzt du nur nach ausdrücklicher Rückfrage beim Nutzer, nie als Standardweg
+  und nie, um eine Meldung loszuwerden** — es hängt das Board dem flashenden
+  Projekt um, und alle künftigen Zeilen landen dort.
+- Kennt der Daemon das Projekt nicht (404, etwa auf einem neuen Rechner),
+  gibt `flash` mit `--port` den Port ohne Schutz frei und weist auf
+  `dbgmon init` hin.
 - Läuft kein Monitor oder hat kein Projekt den Port, wird der Befehl trotzdem
   ausgeführt (mit Hinweis).
 - Der Exit-Code ist der des Flash-Befehls; hat der Daemon freigegeben, stehen
   vor und nach dem Befehl die Marker `flash start` und `flash end rc=<code>`
   in der History des freigegebenen Projekts.
 - Ein Flash-Skript, das den Monitor selbst einbindet, folgt dem
-  [[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]]. Die Anpassung des
+  [[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]]: `release` mit
+  `?project=<id aus .dbgmon.json>`, bei 409 `device_owned` nicht flashen, danach
+  `acquire` mit dem Port aus der `release`-Antwort. Die Anpassung des
   Flash-Skripts im ESP32-Projekt ist ein eigener Task (M10 in
   [[plan_mvp]]).
 
 Von Hand gehen dieselben Schritte so:
 
 ```sh
-curl.exe -s -X POST http://127.0.0.1:3333/api/port/release -H "Content-Type: application/json" -d "{\"port\":\"COM3\",\"timeout_s\":120}"
+curl.exe -s -X POST "http://127.0.0.1:3333/api/port/release?project=<id aus .dbgmon.json>" -H "Content-Type: application/json" -d "{\"port\":\"COM3\",\"timeout_s\":120}"
 # … flashen …
-curl.exe -s -X POST "http://127.0.0.1:3333/api/port/acquire?project=<id aus der release-Antwort>"
+curl.exe -s -X POST http://127.0.0.1:3333/api/port/acquire -H "Content-Type: application/json" -d "{\"port\":\"COM3\"}"
 ```
 
-Die `release`-Antwort nennt in `project` die `id` des freigegebenen Projekts
+Mit `project` greift der Flash-Schutz; bei 409 `device_owned` flashe nicht
+(`held_by` nennt das besitzende Projekt). `"force_flash": true` im Body
+gibt das Board trotzdem frei und hängt es um — nur nach Rückfrage beim Nutzer.
+Die Antwort nennt in `port` den freigegebenen Port (den gibst du an `acquire`
+zurück) und in `project` die `id` des betroffenen Projekts (für Marker)
 (`released: false`: kein Projekt hat diesen Port, dann entfällt `acquire`).
 Bricht das Flashen ab, holt der Daemon den Port nach Ablauf der Freigabe
 selbst zurück.
@@ -297,7 +314,14 @@ als `--after` brauchbar.
 - Auf Ausgaben warten: `dbgmon wait "<Regex>" --timeout 20 --fail-on-error`
   (Exit 0 Treffer, 1 Timeout, 2 Fehlschlag).
 - Flashen: `dbgmon flash --port COMx -- <Flash-Befehl>` gibt den Port frei und
-  holt ihn zurück.
+  holt ihn zurück; das Projekt aus `.dbgmon.json` geht mit (Flash-Schutz).
+  Ein eigenes Flash-Skript ruft `POST /api/port/release?project=<id aus
+  .dbgmon.json>` und holt den Port per `POST /api/port/acquire` mit
+  `{"port": "<port aus der release-Antwort>"}` zurück. Bei 409
+  `device_owned` (Exit 5 bei `dbgmon flash`) **nicht flashen**: Das Board
+  gehört einem anderen Projekt — dem Nutzer melden und fragen.
+  `--force-flash` bzw. `force_flash: true` nur nach ausdrücklicher Rückfrage
+  beim Nutzer, nie als Standardweg.
 - Verlauf löschen (`dbgmon clear --yes`) nur auf Wunsch des Nutzers.
 - `dbgmon` = `uv run --project D:\projekte\arduino\debugMonitor dbgmon`
   (behält das Verzeichnis des Repos, sonst wird `.dbgmon.json` nicht gefunden).
@@ -339,6 +363,11 @@ als `--after` brauchbar.
 - **`send`/`reset` melden 409 `device_owned`:** Das Board am Port ist einem
   anderen Projekt zugeordnet (`held_by` nennt es); ein anderes Projekt darf
   darauf nicht senden ([[spec_rest_geraete]]).
+- **`release`/`flash` melden 409 `device_owned` (Exit 5):** Das Board am Port
+  gehört einem anderen Projekt; geflasht wird nicht. Melde es dem Nutzer —
+  vielleicht steckt das falsche Board, oder `.dbgmon.json` gehört zum
+  falschen Projekt. `--force-flash` nur nach seiner ausdrücklichen Rückfrage
+  ([[spec_cli#Board eines anderen Projekts]]).
 - **`acquire`/`release` melden 409 `no_port_configured`:** Das Projekt hat
   keinen Port (Zustand `no_port`). Setze ihn mit `dbgmon init --port COMx`
   bzw. `dbgmon project set <name> --port COMx`.

@@ -316,6 +316,7 @@ class MarkBody(BaseModel):
 class ReleaseBody(BaseModel):
     timeout_s: Annotated[float, Field(ge=1, le=3600)] = 120
     port: str | None = None
+    force_flash: bool = False  # nur mit project: fremdes Board umhängen (nur nach Rückfrage)
 
 
 class AcquireBody(BaseModel):
@@ -679,7 +680,7 @@ def create_app(
         body = body or ReleaseBody()
         if not project and not body.port:
             raise ApiError(400, "invalid_param", "project (query) or port (body) is missing")
-        return manager.release(project or None, body.port or None, body.timeout_s)
+        return manager.release(project or None, body.port or None, body.timeout_s, body.force_flash)
 
     @app.post("/api/port/acquire")
     def post_acquire(project: str | None = None, body: AcquireBody | None = None) -> dict[str, Any]:

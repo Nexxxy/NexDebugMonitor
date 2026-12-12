@@ -29,6 +29,9 @@ können Link-Threads in ihren Callbacks Monitore und Verbindungen finden, ohne j
 Reihenfolge der Sperren: Manager → Verbindung(en, nach Port sortiert) → Monitor → Store.
 Clear, Umschlüsseln und Löschen halten die Sperren aller Verbindungen, damit keine
 Zeile in einen gelöschten bzw. umgehängten Verlauf fällt.
+Die Freigabe mit Flash-Schutz identifiziert das Board ohne Sperre (das dauert Sekunden)
+und prüft, ordnet zu und gibt danach unter ``_lock`` und der Verbindungs-Sperre frei
+(``_release_protected``).
 """
 
 from __future__ import annotations
@@ -46,8 +49,6 @@ from typing import Any
 from .connection import (
     BUFFER_LINES,
     BUFFER_SECONDS,
-    BY_DEVICE,
-    BY_FLASH,
     BY_SELECT,
     COMMAND_TIMEOUT_S,
     ID_KNOWN,
@@ -66,6 +67,13 @@ log = logging.getLogger(__name__)
 ProjectListener = Callable[[str, str, dict[str, Any]], None]
 
 NAME_MAX = 40
+
+# Antwort von release, wenn kein Projekt den Port einträgt
+_NOT_RELEASED: dict[str, Any] = {
+    "released": False, "project": None, "port": None, "mac": None, "forced": False, "status": None,
+}
+# Runden der Freigabe mit Flash-Schutz (neu, wenn dazwischen ein anderes Identifizieren begann)
+_RELEASE_ROUNDS = 3
 
 
 # ---------------------------------------------------------------------- Prüfungen
@@ -327,16 +335,15 @@ class ProjectManager:
         conn.dismiss()
         return conn.status()
 
-    def release(self, project: str | None, port: str | None, timeout_s: float) -> dict[str, Any]:
-        """``POST /api/port/release``: Verbindung freigeben (ohne Flash-Schutz).
+    def release(
+        self, project: str | None, port: str | None, timeout_s: float, force_flash: bool = False
+    ) -> dict[str, Any]:
+        """``POST /api/port/release``: Verbindung freigeben (spec_rest_port).
 
-        Mit Projekt (nicht ``Unknown``) wird die Verbindung ihm zugeordnet (Regel 7:
-        ``device``, wenn die MAC ihm gehört, sonst ``flash``); gehört die MAC einem
-        anderen Projekt, bleibt die Zuordnung (der Flash-Schutz folgt mit G6).
+        Mit Projekt (nicht ``Unknown``) greift der Flash-Schutz (``_release_protected``);
+        nur mit Port (bzw. mit ``Unknown``) wird ohne Schutz freigegeben, und ``force_flash``
+        hat keine Wirkung.
         """
-        not_released = {
-            "released": False, "project": None, "port": None, "mac": None, "forced": False, "status": None,
-        }
         with self._lock:
             mon = self.get(project) if project else None
             if mon is not None and port is None:
@@ -347,37 +354,85 @@ class ProjectManager:
                     )
             if port is None:
                 raise ProjectError("invalid_param", "project (query) or port (body) is missing")
+            if mon is None or mon.system:
+                return self._release_unprotected(port, timeout_s)
+        return self._release_protected(mon.project_id, port, timeout_s, force_flash)
+
+    def _release_unprotected(self, port: str, timeout_s: float) -> dict[str, Any]:
+        """Freigabe nur per Port (unter ``_lock``): keine Zuordnung, kein Schutz."""
+        conn = self.connection(port)
+        if conn is None:
+            return dict(_NOT_RELEASED)
+        mac = conn.mac if conn.identity == ID_KNOWN else None
+        conn.link.release(timeout_s).result(COMMAND_TIMEOUT_S)
+        affected = self.port_owner(conn)
+        assert affected is not None
+        return {
+            "released": True, "project": affected.project_id, "port": conn.port, "mac": mac,
+            "forced": False, "status": affected.status(),
+        }
+
+    def _release_protected(
+        self, project_id: str, port: str, timeout_s: float, force_flash: bool
+    ) -> dict[str, Any]:
+        """Freigabe mit Flash-Schutz (Schritte 2–7 in spec_rest_port).
+
+        Reihenfolge und Sperren:
+
+        1. Ohne Sperre: Identität ermitteln, wenn sie ``unknown`` ist, bzw. ein laufendes
+           Ermitteln abwarten (``Connection.prepare_flash``; dauert Sekunden, das Board
+           startet neu). Der Link-Thread braucht dafür die Verbindungs-Sperre, und andere
+           Verwaltungsoperationen sollen solange nicht an ``_lock`` hängen.
+        2. Unter ``_lock`` (kein ``assign`` dazwischen) prüft und ordnet
+           ``Connection.release_for_flash`` unter der Verbindungs-Sperre atomar zu
+           (``device_owned``, ``force_flash``, unbekannte MAC eintragen) und schickt das
+           Freigabe-Kommando an den Link, bevor ein anderes Kommando (etwa ein neues
+           Identifizieren) dazwischenkommt. Gewartet wird außerhalb der Verbindungs-Sperre.
+
+        Hat in der Zwischenzeit ein anderes Ermitteln begonnen oder wurde die Verbindung des
+        Ports ersetzt, beginnt die Runde neu (höchstens ``_RELEASE_ROUNDS``).
+        """
+        for round_nr in range(_RELEASE_ROUNDS):
             conn = self.connection(port)
             if conn is None:
-                return not_released
-            if mon is not None and not mon.system:
-                device = self.store.get_device(conn.mac) if conn.identity == ID_KNOWN and conn.mac else None
-                if device is None or device["project_id"] == mon.project_id:
-                    by = BY_DEVICE if device is not None else BY_FLASH
-                    conn.assign(mon.project_id, by, check_released=False)
-            mac = conn.mac if conn.identity == ID_KNOWN else None
-            conn.link.release(timeout_s).result(COMMAND_TIMEOUT_S)
-            affected = mon if mon is not None and not mon.system else self.port_owner(conn)
-            assert affected is not None
-            return {
-                "released": True, "project": affected.project_id, "port": conn.port, "mac": mac,
-                "forced": False, "status": affected.status(),
-            }
+                self.get(project_id)  # Projekt inzwischen gelöscht: not_found
+                return dict(_NOT_RELEASED)
+            conn.prepare_flash()
+            with self._lock:
+                mon = self.get(project_id)
+                if self.connection(port) is not conn:
+                    continue
+                result = conn.release_for_flash(
+                    project_id, force_flash, timeout_s, final=round_nr == _RELEASE_ROUNDS - 1
+                )
+                if result is None:
+                    continue
+                mac, taken = result
+                return {
+                    "released": True, "project": mon.project_id, "port": conn.port, "mac": mac,
+                    "forced": taken is not None, "status": mon.status(),
+                }
+        return dict(_NOT_RELEASED)  # Verbindung des Ports wurde ständig ersetzt
 
     def acquire(self, project: str | None, port: str | None) -> dict[str, Any]:
-        """``POST /api/port/acquire``: Freigabe beenden; Ergebnis ``Project``."""
+        """``POST /api/port/acquire``: Freigabe beenden; Ergebnis ``Project``.
+
+        Mit Port (Body) gilt dieser Port — auch wenn zusätzlich ``project`` angegeben ist; das
+        Ergebnis ist dann das angegebene Projekt, sonst das Projekt der Verbindung
+        (``port_owner``). Nur mit ``project``: dessen eingetragener Port.
+        """
         with self._lock:
-            if project:
-                mon: Monitor | None = self.get(project)
-                assert mon is not None
-                if mon.port is None:
-                    raise ProjectError("no_port_configured", f"Project {mon.name} has no port")
-                conn = self.connection(mon.port)
-            elif port:
+            mon: Monitor | None = self.get(project) if project else None
+            if port:
                 conn = self.connection(port)
                 if conn is None:
                     raise ProjectError("not_found", f"No project has port {port}")
-                mon = self.port_owner(conn)
+                if mon is None:
+                    mon = self.port_owner(conn)
+            elif mon is not None:
+                if mon.port is None:
+                    raise ProjectError("no_port_configured", f"Project {mon.name} has no port")
+                conn = self.connection(mon.port)
             else:
                 raise ProjectError("invalid_param", "project (query) or port (body) is missing")
             if conn is not None:

@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 import uvicorn
 
-from conftest import FakeFactory, assign, wait_until
+from conftest import FakeFactory, FakeMacReader, assign, wait_until
 from dbgmon import __version__, cli, projectfile
 from dbgmon import server as server_mod
 from dbgmon.apiinfo import parse_version
@@ -50,8 +50,10 @@ def _no_project_env(monkeypatch, tmp_path) -> None:
 
 
 @pytest.fixture
-def daemon(store: Store, factory: FakeFactory, manager: ProjectManager, monkeypatch):
-    """Daemon mit den Projekten ``a`` (COM3) und ``b`` (COM4); ``DBGMON_PROJECT=a``."""
+def daemon(store: Store, factory: FakeFactory, macs: FakeMacReader, manager: ProjectManager, monkeypatch):
+    """Daemon mit den Projekten ``a`` (COM3) und ``b`` (COM4); ``DBGMON_PROJECT=a``.
+
+    ``macs`` ist der MAC-Leser des Daemons (ohne Eintrag: kein ESP32, Identität ``failed``)."""
     a = manager.create("a", "COM3")
     b = manager.create("b", "COM4")
     sock = socket.socket()
@@ -70,7 +72,7 @@ def daemon(store: Store, factory: FakeFactory, manager: ProjectManager, monkeypa
         monkeypatch.setenv("DBGMON_URL", url)
         monkeypatch.setenv("DBGMON_PROJECT", "a")
         yield SimpleNamespace(
-            url=url, manager=manager, store=store, factory=factory, a=a["id"], b=b["id"]
+            url=url, manager=manager, store=store, factory=factory, macs=macs, a=a["id"], b=b["id"]
         )
     finally:
         server.should_exit = True
@@ -1234,10 +1236,12 @@ def test_reset(capsys, daemon) -> None:
 # ---------------------------------------------------------------- release, acquire
 
 
-def test_release_by_port_and_acquire(capsys, daemon, monkeypatch) -> None:
-    monkeypatch.setenv("DBGMON_PROJECT", "b")  # --port genügt; das Projekt aus der Umgebung zählt nicht
+def test_release_by_port_and_acquire(capsys, daemon, monkeypatch, requests_log) -> None:
+    monkeypatch.delenv("DBGMON_PROJECT")  # --port genügt; ohne Projekt nur der Port (kein Schutz)
     rc, out, _ = _run(capsys, "release", "--port", "com3", "--timeout", "60")
     assert rc == 0 and out.strip() == "Port COM3 of project a released (lease 60 s)"
+    assert requests_log[0] == ("POST", "/api/port/release", {})
+    assert daemon.macs.calls == []  # ohne Projekt kein Identifizieren
     assert _state(daemon.manager, "a") == "released"
     assert _state(daemon.manager, "b") == "connected"
     rc, out, _ = _run(capsys, "-p", "a", "status")
@@ -1264,6 +1268,75 @@ def test_release_unknown_port_changes_nothing(capsys, daemon) -> None:
         "released": False, "project": None, "port": None, "mac": None, "forced": False, "status": None,
     }
     assert _state(daemon.manager, "a") == "connected"
+
+
+def test_release_by_port_sends_known_project(capsys, daemon, monkeypatch, requests_log) -> None:
+    """Mit ``--port`` und bekanntem Projekt gehen Projekt und Port mit (Flash-Schutz)."""
+    monkeypatch.setenv("DBGMON_PROJECT", "b")
+    rc, out, _ = _run(capsys, "release", "--port", "com3", "--timeout", "60")
+    assert rc == 0 and out.strip() == "Port COM3 of project b released (lease 60 s)"
+    assert requests_log[0] == ("POST", "/api/port/release", {"project": "b"})
+    assert daemon.macs.calls == ["COM3"]  # vor der Freigabe identifiziert (hier: kein ESP32)
+    conn = daemon.manager.connection("COM3")
+    assert conn.assigned == daemon.b and conn.assigned_by == "flash" and conn.identity == "failed"
+    assert conn.link.status().state == "released"
+
+
+def test_release_unknown_project_falls_back_to_port(capsys, daemon, monkeypatch, requests_log) -> None:
+    unknown = str(uuid.uuid4())
+    monkeypatch.setenv("DBGMON_PROJECT", unknown)
+    rc, out, err = _run(capsys, "release", "--port", "com3", "--timeout", "60")
+    assert rc == 0 and out.strip() == "Port COM3 of project a released (lease 60 s)"
+    assert (
+        f"project {unknown} is unknown to the daemon — releasing by port without flash protection"
+        " (run dbgmon init)"
+    ) in err
+    assert requests_log == [
+        ("POST", "/api/port/release", {"project": unknown}),
+        ("POST", "/api/port/release", {}),
+    ]
+    assert daemon.macs.calls == [] and _state(daemon.manager, "a") == "released"
+    # ohne --port kein zweiter Versuch: das unbekannte Projekt ist ein Fehler (Exit 4)
+    rc, _, err = _run(capsys, "release")
+    assert rc == cli.EXIT_ERROR and "not_found" in err
+    assert len(requests_log) == 3
+
+
+MAC1 = "24:0a:c4:12:34:56"
+
+
+def _board_of(daemon, owner: str) -> None:
+    """Am Port COM3 steckt das Board MAC1; es gehört dem Projekt ``owner``."""
+    daemon.store.upsert_device(MAC1, owner)
+    daemon.macs.macs["COM3"] = MAC1
+
+
+def test_release_device_owned_exits_5_and_force_flash(capsys, daemon) -> None:
+    _board_of(daemon, daemon.b)
+    rc, out, err = _run(capsys, "release")  # DBGMON_PROJECT=a, Port COM3
+    assert rc == cli.EXIT_DEVICE_OWNED == 5
+    assert out == ""
+    assert f"board {MAC1} belongs to project b" in err and "Ask the user before using --force-flash" in err
+    conn = daemon.manager.connection("COM3")
+    assert conn.link.status().state != "released" and conn.assigned == daemon.b
+    assert daemon.store.get_device(MAC1)["project_id"] == daemon.b
+
+    rc, out, _ = _run(capsys, "release", "--force-flash", "--json")
+    assert rc == 0
+    resp = _json_lines(out)[0]
+    assert resp["released"] is True and resp["forced"] is True
+    assert resp["project"] == daemon.a and resp["mac"] == MAC1 and resp["port"] == "COM3"
+    assert daemon.store.get_device(MAC1)["project_id"] == daemon.a
+    assert conn.assigned == daemon.a and conn.assigned_by == "device"
+    assert daemon.macs.calls == ["COM3"]  # einmal identifiziert, danach bekannt
+
+
+def test_device_owned_exits_5_for_other_commands(capsys, daemon) -> None:
+    """``send`` auf eine Verbindung eines anderen Projekts: Exit 5 (zentral in ``main``)."""
+    daemon.manager.assign("COM4", "a")  # COM4 gehört jetzt a, b trägt ihn ein
+    rc, _, err = _run(capsys, "-p", "b", "send", "x")
+    assert rc == cli.EXIT_DEVICE_OWNED
+    assert "belongs to project a" in err and "device_owned" in err
 
 
 def test_acquire_without_port_exits_4(capsys, daemon) -> None:
@@ -1363,31 +1436,127 @@ def _host_texts(d, project: str = "a") -> list[str]:
     return [x["text"] for x in _all_lines(d, project) if x["source"] == "host"]
 
 
+class _RequestLog(list):
+    """(Methode, Pfad, Query) je Anfrage; ``bodies`` parallel dazu die JSON-Bodies."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.bodies: list[dict | None] = []
+
+
 @pytest.fixture
-def requests_log(monkeypatch) -> list[tuple[str, str, dict]]:
-    """Protokolliert alle Anfragen des CLI-Clients als (Methode, Pfad, Query)."""
-    log: list[tuple[str, str, dict]] = []
+def requests_log(monkeypatch) -> _RequestLog:
+    """Protokolliert alle Anfragen des CLI-Clients als (Methode, Pfad, Query) und ihre Bodies."""
+    log = _RequestLog()
     original = cli.Client.request
 
     def request(self, method, path, query=None, body=None, timeout=30.0):
         log.append((method, path, dict(query or {})))
+        log.bodies.append(body)
         return original(self, method, path, query=query, body=body, timeout=timeout)
 
     monkeypatch.setattr(cli.Client, "request", request)
     return log
 
 
+ACQUIRE = ("POST", "/api/port/acquire", {})  # Schritt 4 per Port im Body, ohne project
+
+
 def test_flash_by_port_releases_runs_and_acquires_by_id(capsys, daemon, monkeypatch, requests_log) -> None:
-    monkeypatch.setenv("DBGMON_PROJECT", "b")  # --port gewinnt
+    monkeypatch.delenv("DBGMON_PROJECT")  # ohne bekanntes Projekt: nur der Port, kein Schutz
     rc, _, _ = _run(
         capsys, "flash", "--port", "COM3", "--timeout", "60", "--", sys.executable, "-c", _CHILD, "a"
     )
     assert rc == 3  # Exit-Code des Befehls; während des Laufs war der Port freigegeben
-    assert _host_texts(daemon) == ["flash start", "flash end rc=3"]
+    assert _host_texts(daemon) == ["flash start", "flash end rc=3"]  # Marker ins Projekt der Antwort
     assert _host_texts(daemon, "b") == []
     wait_until(lambda: _state(daemon.manager, "a") == "connected")
     assert requests_log[0] == ("POST", "/api/port/release", {})
-    assert ("POST", "/api/port/acquire", {"project": daemon.a}) == requests_log[-1]
+    assert requests_log[-1] == ACQUIRE and requests_log.bodies[-1] == {"port": "COM3"}
+    assert daemon.macs.calls == []
+
+
+def test_flash_port_differs_from_project_port(capsys, daemon, monkeypatch, requests_log) -> None:
+    """``flash --port COM3`` für Projekt b (eingetragen: COM4): ``acquire`` holt COM3 zurück."""
+    monkeypatch.setenv("DBGMON_PROJECT", "b")
+    rc, _, _ = _run(capsys, "flash", "--port", "com3", "--", sys.executable, "-c", _CHILD, "a")
+    assert rc == 3  # COM3 war während des Laufs freigegeben
+    assert requests_log[0] == ("POST", "/api/port/release", {"project": "b"})
+    assert _host_texts(daemon, "b") == ["flash start", "flash end rc=3"]
+    assert requests_log[-1] == ACQUIRE and requests_log.bodies[-1] == {"port": "COM3"}
+    assert daemon.manager.connection("COM3").link.status().state != "released"
+    assert daemon.manager.connection("COM4").link.status().state == "connected"
+
+
+def test_flash_unknown_project_falls_back_to_port(capsys, daemon, monkeypatch, requests_log) -> None:
+    unknown = str(uuid.uuid4())
+    monkeypatch.setenv("DBGMON_PROJECT", unknown)
+    rc, _, err = _run(capsys, "flash", "--port", "COM3", "--", sys.executable, "-c", _CHILD, "a")
+    assert rc == 3  # trotzdem freigegeben, nur per Port
+    assert (
+        f"project {unknown} is unknown to the daemon — releasing by port without flash protection"
+        " (run dbgmon init)"
+    ) in err
+    assert requests_log[:2] == [
+        ("POST", "/api/port/release", {"project": unknown}),
+        ("POST", "/api/port/release", {}),
+    ]
+    assert _host_texts(daemon) == ["flash start", "flash end rc=3"]
+    assert requests_log[-1] == ACQUIRE and requests_log.bodies[-1] == {"port": "COM3"}
+    assert daemon.macs.calls == []  # ohne Projekt kein Identifizieren
+    wait_until(lambda: _state(daemon.manager, "a") == "connected")
+
+
+def test_flash_by_port_sends_known_project(capsys, daemon, monkeypatch, requests_log) -> None:
+    monkeypatch.setenv("DBGMON_PROJECT", "b")  # --port und bekanntes Projekt: beides geht mit
+    rc, _, _ = _run(
+        capsys, "flash", "--port", "com4", "--timeout", "60", "--", sys.executable, "-c", _CHILD, "b"
+    )
+    assert rc == 3
+    assert _host_texts(daemon, "b") == ["flash start", "flash end rc=3"]
+    assert _host_texts(daemon) == []
+    assert requests_log[0] == ("POST", "/api/port/release", {"project": "b"})
+    assert requests_log.bodies[0] == {"timeout_s": 60.0, "port": "com4"}
+    assert requests_log[-1] == ACQUIRE and requests_log.bodies[-1] == {"port": "COM4"}
+    assert daemon.macs.calls == ["COM4"]  # vor dem Flashen identifiziert
+    wait_until(lambda: _state(daemon.manager, "b") == "connected")
+
+
+def test_flash_device_owned_does_not_run_command(capsys, daemon, tmp_path) -> None:
+    _board_of(daemon, daemon.b)
+    marker = tmp_path / "lief"
+    code = f"open({str(marker)!r}, 'w').close()"
+    rc, out, err = _run(capsys, "flash", "--", sys.executable, "-c", code)  # DBGMON_PROJECT=a
+    assert rc == cli.EXIT_DEVICE_OWNED
+    assert not marker.exists()  # COMMAND lief nicht
+    assert out == ""
+    assert f"board {MAC1} belongs to project b" in err and "Ask the user before using --force-flash" in err
+    assert _host_texts(daemon) == [] and _host_texts(daemon, "b") == []  # keine Marker
+    assert daemon.manager.connection("COM3").link.status().state != "released"
+
+    # nur nach Rückfrage beim Nutzer: --force-flash hängt das Board um und flasht
+    rc, _, err = _run(capsys, "flash", "--force-flash", "--", sys.executable, "-c", _CHILD, "a")
+    assert rc == 3
+    assert f"board {MAC1} moved to project a" in err
+    assert _host_texts(daemon) == ["flash start", "flash end rc=3"]
+    assert daemon.store.get_device(MAC1)["project_id"] == daemon.a
+    wait_until(lambda: _state(daemon.manager, "a") == "connected")
+
+
+def test_release_read_timeout_covers_identify(daemon, monkeypatch) -> None:
+    """Lese-Timeout von release/flash mindestens 30 s (das Identifizieren dauert)."""
+    timeouts: list[float] = []
+    original = cli.Client.request
+
+    def request(self, method, path, query=None, body=None, timeout=30.0):
+        if path == "/api/port/release":
+            timeouts.append(timeout)
+        return original(self, method, path, query=query, body=body, timeout=timeout)
+
+    monkeypatch.setattr(cli.Client, "request", request)
+    assert cli.main(["release"]) == 0
+    assert cli.main(["flash", "--", sys.executable, "-c", "pass"]) == 0
+    assert len(timeouts) == 2 and min(timeouts) >= 30
 
 
 def test_flash_by_project_uses_its_port(capsys, daemon, requests_log) -> None:
@@ -1398,7 +1567,7 @@ def test_flash_by_project_uses_its_port(capsys, daemon, requests_log) -> None:
     wait_until(lambda: _state(daemon.manager, "b") == "connected")
     assert _state(daemon.manager, "a") == "connected"
     assert ("GET", "/api/projects/b", {}) in requests_log
-    assert ("POST", "/api/port/acquire", {"project": daemon.b}) == requests_log[-1]
+    assert requests_log[-1] == ACQUIRE and requests_log.bodies[-1] == {"port": "COM4"}
 
 
 def test_flash_project_from_env(capsys, daemon) -> None:

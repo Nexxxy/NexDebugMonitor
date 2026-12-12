@@ -36,7 +36,7 @@ den Port, nicht das Projekt; kennt ein Werkzeug das Projekt (z. B. aus
 |---|---|---|
 | `timeout_s` | Dauer des Lease, 1–3600 | `120` |
 | `port` | der freizugebende Port (Vergleich ohne Beachtung der Schreibweise) | mit `project`: der eingetragene Port des Projekts |
-| `force_flash` | nur mit `project`: ein Board, das einem anderen Projekt gehört, trotzdem dem anfragenden Projekt zuordnen und freigeben. **Nur nach Rückfrage beim Nutzer, nie als Standardweg.** | `false` |
+| `force_flash` | nur mit `project`: ein Board, das einem anderen Projekt gehört, trotzdem dem anfragenden Projekt zuordnen und freigeben. Ohne `project` hat das Feld keine Wirkung. **Nur nach Rückfrage beim Nutzer, nie als Standardweg.** | `false` |
 
 ### Mit `project` (Flash-Schutz)
 
@@ -45,7 +45,13 @@ den Port, nicht das Projekt; kennt ein Werkzeug das Projekt (z. B. aus
 2. Ist die Identität der Verbindung `unknown`, ermittelt der Daemon sie
    zuerst (Zustand `identifying`; das Board startet neu, es wird ohnehin
    geflasht). `failed` wiederholt er nicht
-   ([[spec_rest_geraete#Identität]]).
+   ([[spec_rest_geraete#Identität]]). Eine Verbindung, die schon `released`
+   ist, wird nicht identifiziert (der Port ist nicht lesbar): Der Lease
+   wird verlängert, und ein Schutz greift nur, wenn die Identität schon
+   bekannt ist. Scheitert das Identifizieren mit einem internen Fehler (nicht
+   nur „kein ESP32“), gibt der Daemon **ohne Schutz** frei, statt mit 500 zu
+   antworten — ein 500 ließe den Flash-Hook den Monitor als „nicht da“
+   behandeln und in einen offenen Port flashen.
 3. Gehört die MAC einem anderen Projekt: 409 `device_owned` mit `held_by`
    und `mac`; nichts wird freigegeben.
 4. Mit `force_flash: true` wandert das Gerät zum anfragenden Projekt
@@ -71,8 +77,9 @@ System-Projekt), das den Port einträgt. Trägt kein Projekt den Port ein, ist
 ```
 
 - `released: true` — der Port ist geschlossen (die Antwort kommt erst
-  danach), `status.state` ist `released`; `project` ist die `id` des
-  betroffenen Projekts, damit der Flash-Hook danach `acquire` aufrufen kann.
+  danach), `status.state` ist `released`; `port` ist der freigegebene Port,
+  mit dem der Flash-Hook danach `acquire` aufruft, `project` die `id` des
+  betroffenen Projekts, an die er seine Marker schickt.
 - `released: false` — kein Projekt hat diesen Port eingetragen; der Daemon
   ändert nichts, `project`, `port`, `mac` und `status` sind `null`,
   `forced` ist `false`.
@@ -80,8 +87,8 @@ System-Projekt), das den Port einträgt. Trägt kein Projekt den Port ein, ist
   `null`.
 - `forced` ist `true`, wenn ein Gerät per `force_flash` umgehängt wurde.
 
-Das Lese-Timeout der Clients beträgt mindestens 30 s, weil das Identifizieren
-einige Sekunden dauert.
+Das Lese-Timeout der Clients beträgt 45 s, weil das Identifizieren (bis
+20 s) und das Schließen des Ports zusammen länger dauern können.
 
 **Fehler:** 400 `invalid_param`, 404 `not_found` (unbekanntes `project`),
 409 `no_port_configured` (`project` ohne `port`, Projekt ohne Port),
@@ -89,19 +96,23 @@ einige Sekunden dauert.
 
 ## `POST /api/port/acquire`
 
-Freigabe beenden, Port wieder öffnen. Angegeben wird **entweder** das
-Projekt (Query-Parameter `project`, dessen eingetragener Port) **oder** der
-Port im Body `{ "port": "…" }`. Im Zustand `connected` oder `connecting` ohne
-Wirkung; ohne eingetragenen Port 409 `no_port_configured`.
+Freigabe beenden, Port wieder öffnen. Angegeben wird das Projekt
+(Query-Parameter `project`, dessen eingetragener Port) oder der Port im Body
+`{ "port": "…" }`. Sind beide angegeben, gilt `port`: So bekommt ein Flash
+auf einen anderen als den im Projekt eingetragenen Port den richtigen Port
+zurück. Im Zustand `connected` oder `connecting` ohne Wirkung; mit nur
+`project` und ohne eingetragenen Port 409 `no_port_configured`.
 
-**Response 200:** `Project` — der Zustand ist danach `connected` oder, wenn
-der Port noch belegt ist, `connecting`.
+**Response 200:** `Project` — bei `project` das angegebene Projekt, nur mit
+`port` das Projekt der Verbindung ([[spec_rest_geraete#Zuordnung]]). Der
+Zustand ist danach `connected` oder, wenn der Port noch belegt ist,
+`connecting`.
 **Fehler:** 400 `invalid_param`, 404 `not_found`, 409 `no_port_configured`
 
 ```sh
 curl -X POST http://127.0.0.1:3333/api/port/release -H "Content-Type: application/json" -d "{\"timeout_s\":60,\"port\":\"COM3\"}"
 # … flashen …
-curl -X POST "http://127.0.0.1:3333/api/port/acquire?project=6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33"
+curl -X POST http://127.0.0.1:3333/api/port/acquire -H "Content-Type: application/json" -d "{\"port\":\"COM3\"}"
 ```
 
 ## Flash-Hook (Vertrag für Flash-Werkzeuge)
@@ -115,18 +126,22 @@ sich das Skript wie ohne Hook.
 2. Vor dem Flashen `POST /api/port/release?project=<id>` (die Projekt-`id`,
    wenn bekannt, z. B. aus `.dbgmon.json`) mit
    `{"port": "<Flash-Port>", "timeout_s": 120}` und **0,5 s
-   Verbindungs-Timeout**; das Lese-Timeout beträgt mindestens 30 s. Nur mit
-   `project` greift der Flash-Schutz. Antwortet der Daemon mit 409
-   `device_owned`, gehört das Board einem anderen Projekt: **nicht flashen**,
-   eine Meldung ausgeben (Board gehört Projekt X) und abbrechen;
-   `force_flash` nur nach Rückfrage beim Nutzer. Jeder andere Fehler (keine
-   Verbindung, Timeout, HTTP-Fehler) heißt „kein Monitor“: eine Hinweiszeile
-   ausgeben, weitermachen.
+   Verbindungs-Timeout**; das Lese-Timeout beträgt mindestens 45 s. Nur mit
+   `project` greift der Flash-Schutz.
+   - Antwortet der Daemon mit 409 `device_owned`, gehört das Board einem
+     anderen Projekt: **nicht flashen**, eine Meldung ausgeben (Board gehört
+     Projekt X) und abbrechen; `force_flash` nur nach Rückfrage beim Nutzer.
+   - Antwortet er mit 404 `not_found` (er kennt das Projekt nicht), wiederholt
+     der Hook das `release` **einmal ohne `project`**, nur mit dem Port, und
+     gibt dazu einen Hinweis aus (ohne Flash-Schutz; das Projekt ist dem
+     Daemon mit `dbgmon init` bekannt zu machen).
+   - Jeder andere Fehler (keine Verbindung, Timeout, HTTP-Fehler) heißt „kein
+     Monitor“: eine Hinweiszeile ausgeben, weitermachen.
 3. Flashen.
 4. Nur wenn Schritt 2 `released: true` lieferte:
-   `POST /api/port/acquire?project=<project aus der release-Antwort>` —
-   **immer**, auch wenn das Flashen fehlschlug oder abgebrochen wurde.
-   Fehler werden ignoriert.
+   `POST /api/port/acquire` mit dem Body
+   `{"port": "<port aus der release-Antwort>"}` — **immer**, auch wenn das
+   Flashen fehlschlug oder abgebrochen wurde. Fehler werden ignoriert.
 
 Bricht das Skript zwischen 2 und 4 ab, holt der Daemon den Port nach
 Ablauf des Lease selbst zurück. Der Hook braucht nur HTTP — keine
@@ -134,13 +149,15 @@ installierte CLI.
 
 Ergänzungen für Flash-Werkzeuge:
 
-- **Projekt-`id` aus Schritt 2 merken.** Auch wenn `release` mit `port`
-  allein auskommt: Jeder weitere Aufruf des Hooks — `acquire`, aber auch
-  Marker — braucht `?project=<id>` (die `id` aus der `release`-Antwort);
-  ohne sie antwortet der Daemon mit 400 `invalid_param`. Ein `acquire` ohne
-  `project` und ohne `port` scheitert also, und der Port bleibt bis zum
-  Ablauf des Lease freigegeben (Startzeilen des Boards nach dem Flashen
-  fehlen dann in der History).
+- **Port und Projekt-`id` aus Schritt 2 merken.** `acquire` braucht den Port
+  (Body `{"port": …}`, der `port` der `release`-Antwort), die Marker brauchen
+  die Projekt-`id` (`?project=<id>`, die `id` aus der `release`-Antwort). Der
+  Port der Antwort ist der Port der Verbindung, nicht zwingend der im Projekt
+  eingetragene — so holt der Hook auch bei einem Flash auf einen anderen Port
+  den richtigen zurück. Ein `acquire` ohne `project` und ohne `port`
+  scheitert mit 400 `invalid_param`, und der Port bliebe bis zum Ablauf des
+  Lease freigegeben (Startzeilen des Boards nach dem Flashen fehlen dann in
+  der History).
 - **Marker (optional):** `POST /api/mark?project=<id>` mit
   `{"text": "flash start"}` vor und `{"text": "flash end rc=<n>"}` nach dem
   Flashen, Fehler ignorieren. Die `id` der Marker-Zeile taugt als `after`,

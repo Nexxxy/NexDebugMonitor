@@ -146,7 +146,8 @@ def test_clear_while_released_waits_for_connect(
 ) -> None:
     manager.release("wetter", None, 30)
     result = manager.clear("wetter")
-    assert result["cleared"]["sessions"] == 1 and result["cleared"]["lines"] > 0
+    # zwei Sitzungen: connect und das Wiederöffnen nach dem Identifizieren vor der Freigabe
+    assert result["cleared"]["sessions"] == 2 and result["cleared"]["lines"] > 0
     assert monitor.status()["session"] is None
     assert _texts(monitor) == []
     manager.acquire("wetter", None)

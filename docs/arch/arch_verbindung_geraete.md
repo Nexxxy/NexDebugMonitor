@@ -48,6 +48,13 @@ Die Felder `identity` (`unknown`, `identifying`, `known`, `failed`), `mac` und
   von `_lock`, denn der Link-Thread braucht die Sperre für seine Rückrufe. Läuft
   schon ein Identifizieren, wartet der Aufruf auf dessen Ergebnis (gemeinsames
   `Future`). Ergebnis `(identified, message)`.
+- **`prepare_flash(timeout_s)`:** die Vorbereitung der Freigabe zum Flashen,
+  ebenfalls ohne Sperre. Bei Identität `unknown` und nicht freigegebenem Link
+  ruft sie `identify`; läuft schon ein Identifizieren, wartet sie auf dessen
+  Ergebnis. `known`, `failed` und eine freigegebene Verbindung bleiben, wie
+  sie sind. Jede Ausnahme (Link-Fehler, Zeitlimit) wird nur protokolliert: Die
+  Freigabe folgt dann ohne Schutz, damit sie nie an einem Fehler beim
+  Identifizieren scheitert.
 - **Lesen scheitert** (`IdentifyError`): Identität `failed`, MAC leer; eine
   bestehende Zuordnung bleibt unverändert. Scheitert der Link-Befehl selbst
   (`port_released`, `no_port_configured`), setzt die Verbindung die Identität auf
@@ -86,6 +93,9 @@ Projekt zu (`by`: `select`, `flash`; `device` entsteht aus der MAC):
   Projekt, ist das `device_owned` (mit `held_by`, `mac`), außer mit `force` —
   dann wandert das Gerät, und das abgebende Projekt bekommt sein Statusereignis.
   Sonst trägt sie das Gerät beim Projekt ein; `assigned_by` ist dann `device`.
+- Ergebnis ist die `id` des Projekts, dem das Gerät per `force` genommen wurde
+  (`taken`), sonst `None`. Der Kern läuft als `_assign_locked` unter `_lock`;
+  `assign` ruft danach `_after_assignment`.
 - `_set_assignment` wechselt unter `_lock`: Das alte Projekt bekommt eine
   `system`-Zeile, und die Sitzung dieser Verbindung dort endet mit
   `device_left`. Wird zugeordnet, wandert die Strecke ([[#Strecke und Puffer]]),
@@ -103,6 +113,24 @@ die Sitzung im geleerten Projekt und beginnt, wenn das Projekt Routing-Ziel
 und der Port offen ist, sofort eine Sitzung `clear`. Der `ProjectManager` bietet
 `identify`, `assign` und `dismiss` je Port an; der Server ruft sie noch nicht
 auf ([[plan_geraete]]).
+
+### Freigabe zum Flashen
+
+`release_for_flash(project_id, force, timeout_s, final)` ist der Teil der
+Freigabe mit Flash-Schutz, der unter der Sperre der Verbindung laufen muss. Der
+Aufrufer hält die Sperre des Managers.
+
+- Läuft gerade ein Identifizieren und ist `final` nicht gesetzt, ist das
+  Ergebnis `None`: Der Aufrufer wartet es ab und beginnt eine neue Runde.
+- Sonst ordnet es unter `_lock` mit `_assign_locked` (Art `flash`, ohne
+  `check_released`) zu — `device_owned` ohne `force`, mit `force` wandert das
+  Gerät, eine unbekannte MAC wird beim Projekt eingetragen — und reiht das
+  Freigabe-Kommando beim Link ein, **bevor** die Sperre fällt, damit kein
+  neues Identifizieren dazwischenkommt. Gewartet wird danach außerhalb von
+  `_lock`; `_after_assignment` verteilt die Statusereignisse. Die Baudrate
+  folgt beim `acquire`.
+- Ergebnis `(mac, taken)`: `mac` ist die Identität zum Zeitpunkt der Freigabe
+  (nur bei `known`), `taken` das abgebende Projekt bei `force`.
 
 ## Routing
 
@@ -161,22 +189,38 @@ als Tupel mit ihrer Originalzeit durch `_emit` und erreichen über `_apply` das
   `Link.configure(baud=…)` um — nicht während einer Freigabe, außer eine
   Konfigurationsänderung beendet sie (`end_release`); `wait=False` aus dem
   Link-Thread.
-- **`release`:** Mit Projekt (nicht `Unknown`) ordnet der Manager die Verbindung
-  ihm zu (`assign` ohne `check_released`): Bei Identität `known` und einer MAC,
-  die ihm gehört oder niemandem, ist die Art `device` (im zweiten Fall trägt
-  `assign` das Gerät bei ihm ein), sonst `flash`; gehört die MAC einem anderen
-  Projekt, bleibt die Zuordnung unverändert und der Port wird trotzdem
-  freigegeben (der Flash-Schutz und das Identifizieren vor dem Flash fehlen
-  noch, [[plan_geraete]]). Dann gibt der Link den Port frei. Die Antwort nennt das Projekt (das angefragte,
-  sonst das zugeordnete bzw. älteste auf dem Port), den Port, die MAC und den
-  `Project`-Status. `acquire` ruft `Link.acquire` und danach `sync_baud`, damit
-  eine während der Freigabe aufgeschobene Baudrate gilt.
+- **`release` ohne Schutz:** Ohne Projekt (nur `port`) oder mit dem
+  System-Projekt gibt `_release_unprotected` unter `_lock` die Verbindung des
+  Ports frei, ohne zuzuordnen; `force_flash` hat keine Wirkung. Ohne Verbindung
+  ist die Antwort `released: false`. Die Antwort nennt das zugeordnete bzw.
+  älteste Projekt auf dem Port.
+- **`release` mit Flash-Schutz:** Mit Projekt (nicht `Unknown`) läuft `_release_protected` in
+  höchstens `_RELEASE_ROUNDS` (3) Runden:
+  1. Ohne Sperre `Connection.prepare_flash` — das Identifizieren dauert
+     Sekunden, der Link-Thread braucht dafür die Sperre der Verbindung, und
+     andere Verwaltungsoperationen sollen solange nicht an `_lock` hängen.
+  2. Unter `_lock` (so kann kein `assign` des Managers dazwischenkommen) das
+     Projekt neu lesen (gelöscht: `not_found`) und prüfen, dass der
+     Port noch dieselbe Verbindung hat, dann `release_for_flash`
+     ([[#Freigabe zum Flashen]]). Hat der Port eine neue Verbindung oder
+     begann zwischen den Schritten ein anderes Identifizieren, beginnt die Runde neu; in
+     der letzten Runde geht die Freigabe mit `final` durch. Wird die
+     Verbindung in allen Runden ersetzt, ist die Antwort `released: false`.
+  Die Antwort nennt das Projekt, den Port, die MAC, `forced` (Gerät per
+  `force_flash` umgehängt) und den `Project`-Status.
+- **`acquire`:** Mit Port gilt dieser Port auch dann, wenn zusätzlich ein
+  Projekt angegeben ist (das Ergebnis ist dann das angegebene Projekt, sonst
+  das der Verbindung); nur mit Projekt gilt dessen eingetragener Port. Auf
+  `Link.acquire` folgt `sync_baud`, damit eine während der Freigabe
+  aufgeschobene Baudrate gilt.
 - **Sperren:** Reihenfolge Manager (`_lock`) → Verbindungen (nach Port sortiert,
   `_all_connections_locked`) → `Monitor` → `Store`. Clear, Umschlüsseln und
   Löschen halten die Sperren aller Verbindungen, damit keine Zeile in einen
   gelöschten oder umgehängten Verlauf fällt. `Connection._info` ist eine
   Blatt-Sperre nur für die Statusfelder und wird nie zusammen mit einer anderen
-  angefordert. Unter `Connection._lock` wartet niemand auf ein Link-Future.
+  angefordert. Unter `Connection._lock` wartet niemand auf ein Link-Future;
+  die Freigabe zum Flashen reiht ihr Kommando unter der Sperre ein und wartet
+  erst danach darauf.
 - **Copy-on-write:** Die Tabellen `_monitors` und `_connections` ersetzt der
   Manager nur unter `_lock` als Ganzes; gelesen werden sie ohne Sperre. So finden
   Link-Threads in ihren Rückrufen Monitore und Verbindungen, ohne je `_lock` zu

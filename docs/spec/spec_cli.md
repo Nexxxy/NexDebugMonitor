@@ -68,7 +68,7 @@ mit eigenem Daemon führt das Projekt so unter derselben `id`.
   Projekt liefern. Ist sie dann kein gültiges JSON-Objekt mit gültiger `id`
   und gültigem `name`, endet der Befehl mit Exit 4 und einer Meldung samt
   Pfad der Datei. Bei `release` und `flash` mit `--port` ist ein fehlendes
-  Projekt kein Fehler (s. u.).
+  Projekt kein Fehler (s. u.), eine kaputte Datei aber auch dort Exit 4.
 - Kennt der Daemon die `id` aus der Datei nicht (404 `not_found`), nennt die
   Fehlermeldung `dbgmon init` als Abhilfe.
 
@@ -260,8 +260,15 @@ Projekt und eingetragenen Port; mit `--port` und bekanntem Projekt (`-p`,
 `DBGMON_PROJECT` oder Projekt-Datei) **ebenfalls Projekt und Port**, damit der
 Flash-Schutz greift; ohne bekanntes Projekt nur den Port (kein Schutz). Es
 meldet bei `released: false` (kein Projekt hat diesen Port) einen Hinweis und
-endet mit Exit 0. Antwortet der Daemon mit 409 `device_owned`, endet `release`
-mit Exit 5 ([[#Board eines anderen Projekts]]).
+endet mit Exit 0. Das Lese-Timeout beträgt 45 s. Antwortet der Daemon mit 409
+`device_owned`, endet `release` mit Exit 5 ([[#Board eines anderen Projekts]]).
+Antwortet er mit 404 `not_found` auf das Projekt und ist ein Port bekannt
+(`--port`), gibt `release` den Port ein zweites Mal **ohne Projekt**, also
+ohne Flash-Schutz, frei und meldet das zuerst auf stderr
+`project <ref> is unknown to the daemon — releasing by port without flash protection (run dbgmon init)`.
+Mit `--force-flash` schickt es `force_flash` mit (nur zusammen mit einem
+Projekt wirksam); wanderte dadurch ein Board, steht danach auf stdout
+`board <mac> moved to project <name> (--force-flash)`.
 
 `dbgmon flash` folgt dem Flash-Hook-Vertrag. Der Flash-Port ist `--port`;
 fehlt er, ist es der eingetragene Port des Projekts aus der Projektauswahl
@@ -269,11 +276,15 @@ fehlt er, ist es der eingetragene Port des Projekts aus der Projektauswahl
 `GET /api/projects/{p}` gelesen, hat es keinen Port, läuft COMMAND ohne
 Monitor weiter). Wie bei `release` schickt `flash` Projekt und Port, sobald
 das Projekt bekannt ist, sonst nur den Port. Fehlen beide, endet
-`flash` mit Exit 4. Den Port holt
-`flash` über die Projekt-`id` aus der `release`-Antwort zurück. Ist der Daemon
+`flash` mit Exit 4. Das Lese-Timeout von `release` beträgt 45 s. Den Port holt
+`flash` per `acquire` mit dem `port` aus der `release`-Antwort zurück, die
+Marker gehen an die Projekt-`id` der Antwort. Ist der Daemon
 nicht erreichbar, läuft COMMAND trotzdem (mit Hinweiszeile). Antwortet er mit
 409 `device_owned`, startet `flash` COMMAND **nicht** (Exit 5,
-[[#Board eines anderen Projekts]]). Hat der Daemon
+[[#Board eines anderen Projekts]]). Antwortet er mit 404 `not_found` auf das
+Projekt und ist ein Port bekannt (`--port`), wiederholt `flash` das `release`
+einmal nur mit dem Port, mit demselben Hinweis wie `release`; wanderte ein
+Board per `--force-flash`, meldet `flash` das als Hinweis auf stderr. Hat der Daemon
 freigegeben, holt `flash` den Port **immer** zurück — auch wenn COMMAND
 fehlschlägt oder abgebrochen wird. Marker schreibt es nur, wenn der Daemon
 freigegeben hat: `flash start` nach der erfolgreichen Freigabe und
@@ -310,15 +321,17 @@ dürfen in jedem dort erlaubten Format stehen.
 
 ### Board eines anderen Projekts
 
-Antwortet der Daemon mit 409 `device_owned` (bei `release`, `flash`,
-`assign`, `device set`, `send`, `reset`), endet der Befehl mit Exit 5. Die
-Meldung nennt das besitzende Projekt und die MAC; bei `flash` startet COMMAND
-nicht, und die Meldung sagt: „Ask the user before using --force-flash“.
+Antwortet der Daemon mit 409 `device_owned` (bei jedem Befehl, z. B.
+`release`, `flash`, `assign`, `device set`, `send`, `reset`), endet der Befehl
+mit Exit 5. Die Meldung nennt das besitzende Projekt und die MAC; bei
+`release` und `flash` (dort startet COMMAND nicht) sagt sie zusätzlich:
+„Ask the user before using --force-flash“.
 
 **`--force-flash` (`release`, `flash`) und `--force` (`assign`,
 `device set`) gelten nie als Standard.** Sie hängen ein fremdes Board um und
 dürfen nur nach ausdrücklicher Rückfrage beim Nutzer gesetzt werden. Das
-Lese-Timeout von `release`, `flash` und `identify` beträgt mindestens 30 s.
+Lese-Timeout von `release` und `flash` beträgt 45 s, das von `identify`
+mindestens 30 s.
 
 ### Lib-Kern prüfen
 
@@ -353,7 +366,7 @@ Projekt und liest nur — Exit 3 kommt hier nicht vor.
 | `2` | bei `wait`: Fehlschlag (`--fail` oder `--fail-on-error`) |
 | `3` | Daemon nicht erreichbar (nicht bei `flash` und `lib check`) |
 | `4` | sonstiger Fehler (ungültige Parameter, kaputte Projekt-Datei, Port nicht verbunden, Abbruch mit Strg+C) |
-| `5` | das Board bzw. die Verbindung gehört einem anderen Projekt (409 `device_owned`): `release`, `flash` (COMMAND läuft nicht), `assign`, `device set`, `send`, `reset` |
+| `5` | das Board bzw. die Verbindung gehört einem anderen Projekt (409 `device_owned`), bei jedem Befehl: u. a. `release`, `flash` (COMMAND läuft nicht), `assign`, `device set`, `send`, `reset` |
 | andere | bei `flash`: Exit-Code von COMMAND (`126` nicht startbar, `127` nicht gefunden) |
 
 - Ungültige Kommandozeilen-Parameter enden immer mit `4`, nie mit `2` — `2`

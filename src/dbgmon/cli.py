@@ -5,8 +5,9 @@ Client der REST-API (``client.py``).
 Ein Befehl besteht aus einer ``_add_<name>``-Funktion für die Argumente und einem
 Handler ``cmd_<name>``, der den Exit-Code liefert. Fehler des Clients werden in
 ``main`` auf die Exit-Codes abgebildet (3 = Daemon nicht erreichbar, 4 = sonstiger
-Fehler); argparse-Fehler enden ebenfalls mit 4 (nicht mit argparse' 2, das bei
-``wait`` „Fehlschlag“ bedeutet).
+Fehler, 5 = Board bzw. Verbindung gehört einem anderen Projekt, ``device_owned``);
+argparse-Fehler enden ebenfalls mit 4 (nicht mit argparse' 2, das bei ``wait``
+„Fehlschlag“ bedeutet).
 
 Projektbezogene Befehle brauchen ein Projekt: ``-p/--project`` (vor oder nach dem
 Befehl), sonst ``DBGMON_PROJECT``, sonst die ``id`` aus der Projekt-Datei
@@ -68,6 +69,7 @@ EXIT_WAIT_TIMEOUT = 1
 EXIT_WAIT_FAIL = 2
 EXIT_UNREACHABLE = 3
 EXIT_ERROR = 4
+EXIT_DEVICE_OWNED = 5  # 409 device_owned: Board/Verbindung gehört einem anderen Projekt
 
 DEFAULT_BAUD = 115200
 DEFAULT_HTTP_PORT = 3333
@@ -82,10 +84,17 @@ INIT_HINT = f"dbgmon init (creates {PROJECT_FILE} and the project in the daemon)
 YES_HELP = "delete without asking"
 YES_ANSWERS = ("y", "yes")
 
-# Flash-Hook (spec_rest): 0,5 s Verbindungs-Timeout; die Antwort auf release kommt
-# erst nach dem Schließen des Ports, dafür reicht die Kommando-Frist des Daemons.
+# Flash-Hook (spec_rest_port): 0,5 s Verbindungs-Timeout. Die Antwort auf release kommt
+# erst nach dem Schließen des Ports, davor ermittelt der Daemon ggf. die Identität des
+# Boards (esptool, bis etwa 20 s) — Lese-Timeout daher mindestens 30 s.
 FLASH_CONNECT_TIMEOUT_S = 0.5
 FLASH_READ_TIMEOUT_S = 15.0
+RELEASE_READ_TIMEOUT_S = 45.0
+FORCE_FLASH_HINT = "Ask the user before using --force-flash."
+FORCE_FLASH_HELP = (
+    "release even if the board belongs to another project and move it to this project"
+    " — only after asking the user, never by default"
+)
 WAIT_HTTP_MARGIN_S = 15.0
 FLASH_GRACE_S = 5.0
 
@@ -1119,34 +1128,101 @@ def cmd_mark(args: argparse.Namespace) -> int:
 PORT_ALTERNATIVE = " (or --port COMn)"
 
 
-def _release_request(timeout_s: float, port: str | None, project: str | None) -> tuple[dict, dict | None]:
-    """Body und Query für ``POST /api/port/release``: per Projekt (Query) und/oder per Port (Body)."""
+def _release_request(
+    timeout_s: float, port: str | None, project: str | None, force_flash: bool = False
+) -> tuple[dict, dict | None]:
+    """Body und Query für ``POST /api/port/release``: per Projekt (Query) und/oder per Port (Body).
+
+    Mit Projekt greift der Flash-Schutz des Daemons; ``force_flash`` geht nur mit Projekt mit.
+    """
     body: dict[str, Any] = {"timeout_s": timeout_s}
     if port:
         body["port"] = port
+    if force_flash and project:
+        body["force_flash"] = True
     return body, (_pq(project) if project else None)
+
+
+def _release_project(args: argparse.Namespace) -> str | None:
+    """Projekt für ``release``/``flash``: Pflicht ohne ``--port``; mit ``--port`` das Projekt
+    der Projektauswahl, wenn sie eins liefert (dann greift der Flash-Schutz), sonst ``None``."""
+    if args.port:
+        return _given_project(args)
+    return _require_project(args, PORT_ALTERNATIVE)
+
+
+def _device_owned_text(exc: ApiError) -> str:
+    """Meldung zu 409 ``device_owned``: besitzendes Projekt und MAC."""
+    held = exc.details.get("held_by")
+    owner = (held.get("name") or held.get("id")) if isinstance(held, dict) else None
+    mac = exc.details.get("mac")
+    what = f"board {mac}" if mac else "the board on this port"
+    return f"{what} belongs to project {owner or '?'} (device_owned)"
+
+
+def _post_release(
+    client: Client,
+    timeout_s: float,
+    port: str | None,
+    project: str | None,
+    force_flash: bool,
+    note: Callable[[str], None],
+) -> dict[str, Any]:
+    """``POST /api/port/release`` (Lese-Timeout ≥ 30 s, der Daemon identifiziert ggf. zuerst).
+
+    Kennt der Daemon das Projekt nicht (404 ``not_found``) und ist der Port bekannt, folgt
+    genau ein zweiter Versuch nur mit dem Port — ohne Flash-Schutz, mit Hinweis über ``note``.
+    """
+    body, query = _release_request(timeout_s, port, project, force_flash)
+    try:
+        return client.post("/api/port/release", body, query, timeout=RELEASE_READ_TIMEOUT_S)
+    except ApiError as exc:
+        if not (project and port and exc.status == 404 and exc.code == "not_found"):
+            raise
+    note(
+        f"project {project} is unknown to the daemon — releasing by port without flash protection"
+        " (run dbgmon init)"
+    )
+    body, query = _release_request(timeout_s, port, None)
+    return client.post("/api/port/release", body, query, timeout=RELEASE_READ_TIMEOUT_S)
+
+
+def _forced_text(resp: dict[str, Any]) -> str:
+    st = resp.get("status") or {}
+    return f"board {resp.get('mac') or '?'} moved to project {st.get('name')} (--force-flash)"
 
 
 def _add_release(sub: SubParsers) -> None:
     p = _add(sub, "release", "release a project's port (lease)", cmd_release, project_flag=True)
     p.add_argument("--timeout", type=_lease, default=DEFAULT_LEASE_S, metavar="S", help=LEASE_HELP)
     p.add_argument(
-        "--port", metavar="COMn", help="release the project with exactly this port (instead of -p)"
+        "--port",
+        metavar="COMn",
+        help="port to release; a project from -p, DBGMON_PROJECT or .dbgmon.json is sent along"
+        " (flash protection), without one only the port",
     )
+    p.add_argument("--force-flash", action="store_true", help=FORCE_FLASH_HELP)
 
 
 def cmd_release(args: argparse.Namespace) -> int:
     out = _output(args)
-    # --port genügt: der Daemon sucht das Projekt mit diesem Port (ein -p bzw.
-    # DBGMON_PROJECT wird dann nicht mitgeschickt)
-    project = None if args.port else _require_project(args, PORT_ALTERNATIVE)
-    body, query = _release_request(args.timeout, args.port, project)
-    resp = Client().post("/api/port/release", body, query)
+    # --port genügt; liefert die Projektauswahl ein Projekt, geht es mit (Flash-Schutz)
+    project = _release_project(args)
+    try:
+        resp = _post_release(Client(), args.timeout, args.port, project, args.force_flash, _err)
+    except ApiError as exc:
+        if exc.code != "device_owned":
+            raise
+        _err(f"error: {_device_owned_text(exc)} — port not released. {FORCE_FLASH_HINT}")
+        return EXIT_DEVICE_OWNED
     if out.as_json:
         out.json(resp)
     elif resp.get("released"):
         st = resp.get("status") or {}
-        out.text(f"Port {st.get('port')} of project {st.get('name')} released (lease {args.timeout:g} s)")
+        port = resp.get("port") or st.get("port")
+        out.text(f"Port {port} of project {st.get('name')} released (lease {args.timeout:g} s)")
+        if resp.get("forced"):
+            out.text(_forced_text(resp))
     else:
         out.text(f"not released: no project has port {args.port} configured")
     return EXIT_OK
@@ -1202,8 +1278,12 @@ def _add_flash(sub: SubParsers) -> None:
     )
     p.add_argument("--timeout", type=_lease, default=DEFAULT_LEASE_S, metavar="S", help=LEASE_HELP)
     p.add_argument(
-        "--port", metavar="COMn", help="flash port; releases the project with this port (instead of -p)"
+        "--port",
+        metavar="COMn",
+        help="flash port (default: the project's port); a project from -p, DBGMON_PROJECT or"
+        " .dbgmon.json is sent along (flash protection), without one only the port",
     )
+    p.add_argument("--force-flash", action="store_true", help=FORCE_FLASH_HELP)
     p.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND …", help="command to run")
 
 
@@ -1218,36 +1298,42 @@ def cmd_flash(args: argparse.Namespace) -> int:
     if not command:
         _err("flash: COMMAND missing (dbgmon flash [--timeout S] [--port COMn | -p PROJECT] -- COMMAND …)")
         return EXIT_ERROR
-    # Flash-Port: --port, sonst der Port des Projekts (-p bzw. DBGMON_PROJECT)
-    project = None if args.port else _require_project(args, PORT_ALTERNATIVE)
+    # Flash-Port: --port, sonst der Port des Projekts; das Projekt der Projektauswahl geht
+    # in beiden Fällen mit, wenn es eins gibt (Flash-Schutz)
+    project = _release_project(args)
 
     url = daemon_url()
     client: Client | None = None
-    released_project: str | None = None  # id des freigegebenen Projekts
+    released: tuple[str, str] | None = None  # (id des Projekts, Port) aus der release-Antwort
     if is_off(url):
         _hint("DBGMON_URL=off — without monitor")
     else:
         client = Client(url, connect_timeout=FLASH_CONNECT_TIMEOUT_S)
-        released_project = _flash_release(client, args.timeout, args.port, project, args)
+        try:
+            released = _flash_release(client, args.timeout, args.port, project, args, args.force_flash)
+        except ApiError as exc:  # nur device_owned: COMMAND läuft nicht
+            _err(f"error: {_device_owned_text(exc)} — not flashing. {FORCE_FLASH_HINT}")
+            return EXIT_DEVICE_OWNED
 
     rc: int | None = None
     try:
-        if client is not None and released_project is not None:
-            _try_mark(client, released_project, "flash start")
+        if client is not None and released is not None:
+            _try_mark(client, released[0], "flash start")
         rc = _run(command)
     finally:
-        if client is not None and released_project is not None:
+        if client is not None and released is not None:
             try:
-                _try_mark(client, released_project, f"flash end rc={'?' if rc is None else rc}")
+                _try_mark(client, released[0], f"flash end rc={'?' if rc is None else rc}")
             finally:
-                _flash_acquire(client, released_project)
+                _flash_acquire(client, released[1])
     return EXIT_ERROR if rc is None else rc
 
 
-def _flash_acquire(client: Client, project_id: str) -> None:
-    """Flash-Hook Schritt 4: Port per Projekt-``id`` aus der release-Antwort zurückholen."""
+def _flash_acquire(client: Client, port: str) -> None:
+    """Flash-Hook Schritt 4: den Port aus der release-Antwort zurückholen (per Port, nicht per
+    Projekt — der geflashte Port muss nicht der eingetragene Port des Projekts sein)."""
     try:
-        client.post("/api/port/acquire", query=_pq(project_id), timeout=FLASH_READ_TIMEOUT_S)
+        client.post("/api/port/acquire", {"port": port}, timeout=FLASH_READ_TIMEOUT_S)
     except ClientError as exc:
         _hint(f"reacquiring the port failed ({exc}); the lease will expire")
 
@@ -1258,11 +1344,17 @@ def _flash_release(
     port: str | None,
     project: str | None,
     args: argparse.Namespace | None = None,
-) -> str | None:
-    """Flash-Hook Schritt 2: Port freigeben; liefert die ``id`` des freigegebenen Projekts.
+    force_flash: bool = False,
+) -> tuple[str, str] | None:
+    """Flash-Hook Schritt 2: Port freigeben; liefert ``(id des Projekts, Port)`` aus der
+    release-Antwort (Marker ins Projekt, ``acquire`` per Port).
 
-    Jeder Fehler heißt „kein Monitor“ (Hinweis, ``None``) — geflasht wird trotzdem.
+    Mit bekanntem Projekt gehen Projekt und Port mit (Flash-Schutz); kennt der Daemon das
+    Projekt nicht, folgt ein Versuch nur mit dem Port (``_post_release``). 409
+    ``device_owned`` wird als ``ApiError`` weitergereicht (nicht flashen); jeder andere
+    Fehler heißt „kein Monitor“ (Hinweis, ``None``) — geflasht wird trotzdem.
     """
+    port_given = port is not None
     try:
         if port is None:
             assert project is not None
@@ -1270,19 +1362,25 @@ def _flash_release(
             if not port:
                 _hint(f"project {project} has no port — continuing without monitor")
                 return None
-        body, query = _release_request(timeout_s, port, project)
-        resp = client.post("/api/port/release", body, query, timeout=FLASH_READ_TIMEOUT_S)
-    except ClientError as exc:
+        resp = _post_release(client, timeout_s, port, project, force_flash, _hint)
+    except ApiError as exc:
+        if exc.code == "device_owned":
+            raise
         hint = _file_hint(args, exc) if args is not None else ""
         _hint(f"no monitor ({exc}){hint} — continuing without")
         return None
+    except ClientError as exc:
+        _hint(f"no monitor ({exc}) — continuing without")
+        return None
     if resp.get("released") is not True or not resp.get("project"):
-        if project is None:
+        if port_given:
             _hint(f"port not released (no project has {port} configured)")
         else:
             _hint(f"port not released (project {project} no longer has {port} configured)")
         return None
-    return str(resp["project"])
+    if resp.get("forced"):
+        _hint(_forced_text(resp))
+    return str(resp["project"]), str(resp.get("port") or port)
 
 
 def _try_mark(client: Client, project: str, text: str) -> None:
@@ -1431,6 +1529,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _err(f"{exc} — is `dbgmon serve` running? (address via {URL_ENV})")
         return EXIT_UNREACHABLE
     except ApiError as exc:
+        if exc.code == "device_owned":
+            _err(f"error: {_device_owned_text(exc)}")
+            return EXIT_DEVICE_OWNED
         _err(f"error: {exc.message} ({exc.code}){_file_hint(args, exc)}")
         return EXIT_ERROR
     except UsageError as exc:

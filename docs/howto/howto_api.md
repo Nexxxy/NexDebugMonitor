@@ -80,6 +80,28 @@ Firmware-Repo legt `dbgmon init` die Projekt-Datei `.dbgmon.json` an, aus der
 die CLI das Projekt ohne `-p` liest — Details in [[spec_cli#Projekt-Datei]]
 und die Einrichtung in [[howto_esp32]].
 
+## 4. Flashen: Port freigeben, Board schützen
+
+Flash-Werkzeuge brauchen den COM-Port exklusiv. Am einfachsten:
+`dbgmon flash --port COMx -- <Flash-Befehl>` (gibt den Port frei und holt ihn
+zurück). Bindet dein Skript den Monitor selbst ein, folgt es dem
+[[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]]:
+
+- `POST /api/port/release?project=<id aus .dbgmon.json>` mit dem Flash-Port im
+  Body. **Gib das Projekt mit:** Nur dann prüft der Daemon, ob das Board am Port
+  zu deinem Projekt gehört (Flash-Schutz).
+- Antwortet der Daemon mit **409 `device_owned`**, gehört das Board einem
+  anderen Projekt: **nicht flashen**, dem Nutzer melden (`held_by`). Mit
+  `dbgmon flash` ist das Exit 5, und der Flash-Befehl startet nicht.
+- **`force_flash: true` bzw. `--force-flash` nur nach ausdrücklicher Rückfrage
+  beim Nutzer, nie als Standardweg** — es hängt das Board deinem Projekt um.
+- Danach per `POST /api/port/acquire` mit `{"port": "<port aus der
+  release-Antwort>"}` zurückholen, auch wenn das Flashen scheitert.
+
+Kennt der Daemon dein Projekt nicht (404), gib den Port ohne `project` frei (nur
+mit Port, ohne Schutz) und weise auf `dbgmon init` hin; die Einzelheiten stehen
+in [[howto_esp32]].
+
 ## Wo steht was
 
 | Frage | Note |

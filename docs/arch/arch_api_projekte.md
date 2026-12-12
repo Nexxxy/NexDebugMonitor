@@ -102,7 +102,13 @@ sortiert), `projects_on_port(port)`. Die Tabellen dahinter sind copy-on-write
 einer `Connection`, die der Manager unter seiner Sperre ausführt
 ([[arch_verbindung_geraete#Zuordnung]]). `server.py` ruft `release` und
 `acquire` über `/api/port/*`: ohne Projekt wird der Port aus dem Body gesucht,
-mit Projekt dessen eingetragener Port. Ohne Verbindung für den Port ist
+mit Projekt dessen eingetragener Port; `acquire` mit beiden nimmt den Port aus
+dem Body. `release` mit Projekt (nicht `Unknown`) läuft mit Flash-Schutz
+(Identifizieren ohne Sperre, dann Prüfen, Zuordnen und Freigeben unter der
+Manager- und der Verbindungs-Sperre, bis zu drei Runden;
+[[arch_verbindung_geraete#Der ProjectManager und die Verbindungen]]);
+`force_flash` aus `ReleaseBody` reicht der Server durch. Ohne Projekt gibt
+`release` nur frei. Ohne Verbindung für den Port ist
 `release` ein `released: false`, `acquire` mit `port` ein 404 `not_found`. `GET
 /api/ports` setzt `in_use` (Port offen), `used_by` (Name des zugeordneten
 Projekts) und `mac` (bei bekannter Identität) aus der Verbindung des Ports;

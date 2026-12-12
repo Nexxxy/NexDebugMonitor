@@ -303,9 +303,10 @@ def test_release_acquire(ctx) -> None:
 
     st = c.post(q("/api/port/acquire")).json()
     assert st["state"] == "connected" and st["lease_remaining_s"] is None
-    assert st["session"] == 2
+    # Sitzung 2 begann beim Wiederöffnen nach dem Identifizieren vor der Freigabe (Flash-Schutz)
+    assert st["session"] == 3
     st = c.post(q("/api/port/acquire")).json()  # ohne Wirkung
-    assert st["state"] == "connected" and st["session"] == 2
+    assert st["state"] == "connected" and st["session"] == 3
 
     _assert_error(c.post(q("/api/port/release"), json={"timeout_s": 0}), 400, "invalid_param")
     _assert_error(c.post(q("/api/port/release"), json={"timeout_s": 3601}), 400, "invalid_param")
