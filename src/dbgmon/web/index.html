@@ -30,6 +30,8 @@
         <label for="project-select">Project</label>
         <span id="project-dot" class="dot state-unknown" aria-hidden="true"></span>
         <select id="project-select" title="Select project"></select>
+        <span id="system-tag" class="system-tag"
+              title="System project: cannot be renamed or deleted, has no port" hidden>system</span>
       </span>
       <button id="btn-project-add" type="button" class="icon" title="Create project" aria-label="Create project">&#xFF0B;</button>
       <button id="btn-project-edit" type="button" class="icon" title="Edit project (name, port, baud rate)" aria-label="Edit project">&#x270E;</button>
@@ -65,6 +67,18 @@
       <span class="divider"></span>
       <button id="btn-clear" type="button" class="danger"
               title="Permanently delete all lines and sessions of the project">Clear</button>
+    </div>
+
+    <div id="device-bar" class="bar devices" hidden>
+      <span id="system-info" class="system-info" hidden>System project: collects the lines of connections
+        that are not assigned to any project. It cannot be renamed or deleted and has no port.</span>
+      <span id="project-devices" class="project-devices">
+        <span class="dev-head">Board</span>
+        <span id="board-info" class="board"></span>
+        <span class="divider"></span>
+        <span class="dev-head">Devices</span>
+        <span id="device-list" class="device-list"></span>
+      </span>
     </div>
 
     <div class="bar filters">
@@ -165,15 +179,22 @@
     </form>
   </dialog>
 
-  <dialog id="port-taken-dialog" aria-labelledby="pt-title" aria-describedby="pt-text">
-    <form id="port-taken-form" method="dialog">
-      <h2 id="pt-title">Port taken over</h2>
-      <p id="pt-text" class="dialog-text"></p>
+  <dialog id="detect-dialog" aria-labelledby="dd-title" aria-describedby="dd-text">
+    <form id="detect-form" method="dialog">
+      <h2 id="dd-title">Running ESP32 detected</h2>
+      <p id="dd-text" class="dialog-text"></p>
+      <p id="dd-ident" class="dialog-text detect-ident" hidden></p>
+      <label for="dd-project">Project</label>
+      <select id="dd-project"></select>
+      <p id="dd-wait" class="dialog-wait" role="status" hidden></p>
+      <p id="dd-error" class="dialog-error" role="alert" hidden></p>
       <div class="dialog-buttons">
-        <button id="pt-no-session" type="button"
-                title="Do not ask again in this browser tab – only show a notice">No for this session</button>
-        <button id="pt-no" type="button">No</button>
-        <button id="pt-yes" type="button">Yes</button>
+        <button id="dd-abort" type="button"
+                title="Leave the lines in Unknown – no further question until the board is plugged in again">Abort</button>
+        <button id="dd-autodetect" type="button"
+                title="Read the ESP32 MAC with esptool and assign the project it belongs to – the board restarts">Autodetect (ESP32 reset)</button>
+        <button id="dd-select" type="button"
+                title="Assign the connection to the selected project (a known MAC is stored there)">Select</button>
       </div>
     </form>
   </dialog>

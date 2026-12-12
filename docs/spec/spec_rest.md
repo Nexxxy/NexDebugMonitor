@@ -30,7 +30,7 @@ Einstieg für fremde Projekte: [[howto_api]].
 | Booleans in Query | `true` / `false` |
 | Web-UI | `GET /` liefert die Web-UI, statische Dateien unter `/ui/…`; beide mit `Cache-Control: no-cache` |
 | Maschinenlesbar | `GET /openapi.json`, `/docs` (Swagger-UI), `/redoc` — automatisch erzeugt, ergänzend; verbindlich ist diese Referenz. Die Beschreibung in `/openapi.json` verweist auf [[howto_api]] und den Handshake |
-| Version | Die App-Version (`version`, Format `MAJOR.MINOR.PATCH`, z. B. `0.3.0`) ist zugleich die Version des externen Vertrags (diese REST-API samt Teil-Notes, die CLI [[spec_cli]] und das Zeilenformat [[spec_protokoll]]); abfragbar per `GET /api/handshake`, s. [[#Versionierung]] |
+| Version | Die App-Version (`version`, Format `MAJOR.MINOR.PATCH`, z. B. `0.4.0`) ist zugleich die Version des externen Vertrags (diese REST-API samt Teil-Notes, die CLI [[spec_cli]] und das Zeilenformat [[spec_protokoll]]); abfragbar per `GET /api/handshake`, s. [[#Versionierung]] |
 | Versions-Header | Jede HTTP-Antwort des Daemons (alle Pfade, auch Fehler, `/openapi.json` und Web-UI) trägt `X-Dbgmon-Version` (die Version); der WebSocket `WS /api/stream` ist ausgenommen |
 
 ### Versionierung
@@ -278,8 +278,8 @@ Doku-Pfade und sagt auf Wunsch, wie es um das Board des Projekts steht.
 ```json
 {
   "service": "debugMonitor",
-  "version": "0.3.0",
-  "client_version": "0.3.0",
+  "version": "0.4.0",
+  "client_version": "0.4.0",
   "spec_changed": false,
   "breaking": false,
   "project": null,
@@ -318,7 +318,7 @@ und im git-Log von debugMonitor.
 ist; 404 `not_found`, wenn `project` unbekannt ist.
 
 ```sh
-curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.3.0"
+curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.4.0"
 ```
 
 ---
@@ -331,7 +331,7 @@ Liveness-Check für Start-/Stopp-Skripte und Web-UI). Keine Parameter.
 **Response 200:**
 
 ```json
-{ "version": "0.3.0", "projects": [ /* Project … */ ], "connections": [ /* Connection … */ ] }
+{ "version": "0.4.0", "projects": [ /* Project … */ ], "connections": [ /* Connection … */ ] }
 ```
 
 `version` ist die App-Version, zugleich die Vertragsversion

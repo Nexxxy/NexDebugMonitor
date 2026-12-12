@@ -31,8 +31,7 @@ Format-Regeln für Plan-Files:
 
 | Vorhaben | Stand |
 |---|---|
-| [[plan_mvp]] — serieller Monitor mit REST-API, CLI `dbgmon` und Web-UI | M1–M7 erledigt (Entwurf umgesetzt), M8 (HowTos) in Arbeit, M9/M10 offen |
-| [[plan_geraete]] — Boards per MAC erkennen (`esptool`), Geräte je Projekt, Flash-Schutz, Port-Übernahme entfällt | G0–G7 erledigt, Rest geplant |
+| [[plan_mvp]] — serieller Monitor mit REST-API, CLI `dbgmon` und Web-UI | M1–M7 erledigt (Entwurf umgesetzt), M8 (HowTos) in Arbeit, M9 offen, M10 erledigt |
 
 ## Backlog / zurückgestellt
 
@@ -40,6 +39,11 @@ Ideen und bewusst offene Folge-Tasks, noch nicht eingeplant:
 
 - **LAN/Telnet-Verbindung** — Gegenstück in der Lib (ein `LogOutInterface`
   für TCP) fehlt noch; Port-Freigabe entfällt dort.
+- **MAC im Boot-Marker der Lib** (`#NEXLOG BOOT reason=… mac=…`): würde die
+  Identität bei jedem Boot ohne `esptool` liefern, etwa nach einem
+  Daemon-Neustart bei laufendem Board. Zurückgestellt — das Popup deckt den
+  Fall ab, und eine Kern-Änderung zwingt alle Projekt-Kopien zum Abgleich
+  ([[spec_lib]]); abgeschlossenes Vorhaben: [[plan_geraete]].
 - **MCP-Wrapper** als dünne Schicht auf die REST-API, falls ein Modell
   ihn direkt nutzen soll.
 - **Lib-Fehler beheben** — u. a. fortgesetzte Zeilen nach Unterbrechung

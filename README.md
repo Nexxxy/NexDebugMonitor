@@ -19,6 +19,10 @@ freigeben will, startet hier:
   [Zeilen](docs/spec/spec_rest_zeilen.md),
   [Port](docs/spec/spec_rest_port.md) und
   [Stream](docs/spec/spec_rest_stream.md)
+- Boards und Geräte: Der Daemon erkennt ein Board an seiner MAC und ordnet
+  die Zeilen dem Projekt zu, dem es gehört (Port teilen geht, Flash-Schutz
+  gegen das falsche Board): [docs/spec/spec_rest_geraete.md](docs/spec/spec_rest_geraete.md),
+  Einstieg in [docs/howto/howto_api.md](docs/howto/howto_api.md)
 - CLI und Exit-Codes: [docs/spec/spec_cli.md](docs/spec/spec_cli.md)
 - Zeilenformat und Level: [docs/spec/spec_protokoll.md](docs/spec/spec_protokoll.md)
 - Firmware-Workflow samt `CLAUDE.md`-Baustein für das ESP32-Projekt:
@@ -35,7 +39,7 @@ mit `version=<bekannte Version>`, ob sich der Vertrag geändert hat (die
 App-Version ist die Vertragsversion):
 
 ```sh
-curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.3.0"
+curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.4.0"
 ```
 
 **Ändert sich die Version gegenüber der Version, die dein Projekt kennt

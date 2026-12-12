@@ -55,7 +55,7 @@ Die einmalige Einrichtung steht in [[howto_esp32_einrichtung]]:
 ## 2. Prüfen, ob der Monitor läuft
 
 ```sh
-curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.3.0&project=<id aus .dbgmon.json>"   # oder: dbgmon handshake --known 0.3.0
+curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.4.0&project=<id aus .dbgmon.json>"   # oder: dbgmon handshake --known 0.4.0
 dbgmon status                                    # Projekt aus .dbgmon.json; ohne Datei: Tabelle aller Projekte und Verbindungen
 ```
 
@@ -161,9 +161,14 @@ dbgmon flash -- <Flash-Befehl mit Argumenten>             # Port des Projekts (P
 - Ein Flash-Skript, das den Monitor selbst einbindet, folgt dem
   [[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]]: `release` mit
   `?project=<id aus .dbgmon.json>`, bei 409 `device_owned` nicht flashen, danach
-  `acquire` mit dem Port aus der `release`-Antwort. Die Anpassung des
-  Flash-Skripts im ESP32-Projekt ist ein eigener Task (M10 in
-  [[plan_mvp]]).
+  `acquire` mit dem Port aus der `release`-Antwort. Der Flash-Hook im
+  ESP32-Projekt (`tools/esp/flash_monitor.py.tpl`) folgt diesem Vertrag: Er
+  liest das Projekt aus `.dbgmon.json`, wartet bis zu 45 s auf die
+  `release`-Antwort, flasht bei 409 `device_owned` nicht (Exit 5), wiederholt
+  bei 404 einmal nur mit dem Port und holt den Port per `acquire` mit
+  `{"port": …}` zurück. Das Board eines anderen Projekts übernimmt er nur mit
+  `--force-flash` als Option des einzelnen Aufrufs (bewusst keine
+  Umgebungsvariable) — nur nach Rückfrage beim Nutzer.
 
 Von Hand gehen dieselben Schritte so:
 
@@ -242,8 +247,8 @@ als `--after` brauchbar.
 ## debugMonitor (serielle Logs)
 
 - Zuerst Handshake mit dem Projekt aus `.dbgmon.json`:
-  `curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.3.0&project=<id aus .dbgmon.json>"`
-  (oder `dbgmon handshake --known 0.3.0`). Keine Antwort → ohne Monitor
+  `curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.4.0&project=<id aus .dbgmon.json>"`
+  (oder `dbgmon handshake --known 0.4.0`). Keine Antwort → ohne Monitor
   weiterarbeiten.
 - Board auswerten (`project.board` der Handshake-Antwort bzw. Zeile `board:`):
   `own` → weiterarbeiten; `other` → am Port steckt das Board eines anderen

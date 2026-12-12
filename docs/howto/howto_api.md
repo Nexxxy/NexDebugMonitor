@@ -40,8 +40,8 @@ die Verträge stehen in den verlinkten Notes ([[#Wo steht was]]).
 ## 1. Handshake
 
 ```sh
-curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.3.0"
-dbgmon handshake --known 0.3.0
+curl.exe -s --max-time 2 "http://127.0.0.1:3333/api/handshake?version=0.4.0"
+dbgmon handshake --known 0.4.0
 ```
 
 - Schicke die Version mit, die dein Projekt kennt (`version=`), und halte sie

@@ -145,11 +145,6 @@ Flash-Schutz; Umhängen mit `--force-flash` nur nach Rückfrage beim Nutzer,
   `port_removed`. Hatte das Projekt keinen Port, passiert nichts. `--no-port`
   zusammen mit `--port` ist ein Parameterfehler (Exit 4). In der Web-UI
   setzt du im Dialog „Edit project“ die Checkbox „no port (remove port)“.
-- **Web-UI:** Die Web-UI enthält noch ihren Code für die frühere
-  Port-Übernahme (die Rückfrage „COM3 belongs to X. Take over?“ und das Popup
-  „Port COM3 was taken over by project X. Switch to X?“ mit den Knöpfen
-  „Yes“, „No“, „No for this session“). Der Daemon löst ihn nicht mehr aus;
-  er entfällt mit dem Umbau der Web-UI ([[plan_geraete]]).
 
 Ein Projekt ohne Port (`no_port`) kann weder `send`, `reset`, `acquire` noch
 `release`; setze zuerst einen Port.
@@ -187,8 +182,46 @@ uv run dbgmon device rm 24:0a:c4:12:34:56        # Gerät freigeben
 - `identify`, `assign` und `device set` brauchen ein Projekt (`-p`, Projekt-Datei);
   `identify --port` und `device rm` kommen ohne aus, `devices` ohne Projekt
   listet alle Geräte.
-- Die Web-UI bekommt ein Popup „Running ESP32 detected“ für dieselben Aktionen
-  ([[plan_geraete]]); bis dahin sind es diese Befehle.
+
+### Web-UI: Popup, Geräteleiste und Unknown
+
+Die Web-UI bietet dieselben Aktionen wie die Befehle oben ([[arch_ui]]):
+
+- **Popup „Running ESP32 detected“:** Es öffnet sich, sobald ein Board an
+  einem Port Ausgaben schickt, aber keinem Projekt zugeordnet ist (immer nur
+  eines zur Zeit, mit dem Port im Text). Die Zeilen gehen bis dahin nach
+  `Unknown`. Das Dropdown listet alle Projekte außer `Unknown`; trägt ein
+  Projekt den Port ein, ist es vorgewählt. Escape schließt das Popup nicht —
+  entscheide mit einem der Knöpfe:
+  - **Select** ordnet die Verbindung dem gewählten Projekt zu (eine bekannte
+    MAC trägt es dort ein) und lädt das Projekt; ohne Auswahl bleibt der Knopf
+    gesperrt.
+  - **Autodetect (ESP32 reset)** liest die MAC per `esptool` (bis etwa 20 s,
+    mit Wartehinweis; das Board startet neu). Gehört sie einem Projekt, lädt
+    die UI es. Ist die MAC unbekannt, zeigt das Popup sie samt Chip — dann
+    wählst du das Projekt und drückst Select. Klappt es nicht („No ESP32 ID:
+    …“), bleibt nur Select oder Abort. In beiden Fällen entfällt der
+    Autodetect-Knopf.
+  - **Abort** verwirft die Frage bis zum Umstecken; die Zeilen bleiben in
+    `Unknown`.
+- **Geräteleiste** unter der Steuerleiste: „Board“ zeigt, ob das Board am
+  Port dem Projekt gehört (`own board`), einem anderen (`belongs to project
+  X`), unbekannt ist oder das Projekt keinen Port hat (`none`). „Devices“
+  listet die Geräte des Projekts; ✎ ändert das Label, ✕ gibt das Gerät nach
+  Rückfrage frei. Die Portlisten nennen zu jedem Port Board (MAC) und Projekt.
+- **Rückfrage beim Umhängen:** Gehört ein Board einem anderen Projekt (Select,
+  Label ändern, Release), fragt die UI „Board <mac> belongs to project X —
+  move it to project Y?“ und wiederholt die Aktion nur bei Ja mit `force`
+  bzw. `force_flash`. Bei Nein bleibt alles, wie es ist.
+- **Release und Acquire:** Release mit Projekt kann bis zu 45 s dauern (das
+  Board wird erst identifiziert); Acquire nach der eigenen Freigabe holt genau
+  den freigegebenen Port zurück.
+- **Projekt `Unknown`:** Es steht als „⚙ Unknown (system)“ in der Liste, mit
+  dem Zusatz „system“. Ändern, Löschen, Port, Baudrate, Apply, Release,
+  Acquire, Reset und Senden sind gesperrt; Clear und Marker gehen. Beim Start
+  zeigt die UI das erste Projekt außer `Unknown`. Ordnest du eine Verbindung zu,
+  meldet die UI „N lines moved to project X“ und nimmt die Zeilen aus der
+  Ansicht von `Unknown`.
 
 ### Projekt-ID und mehrere Rechner
 

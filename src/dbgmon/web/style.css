@@ -33,6 +33,7 @@
   --state-released: #4b5d7a;
   --state-no_port: #6b7280;
   --state-unknown: #6b7280;
+  --state-system: #6d4fa3;
   --danger: #c81e1e;
 
   /* Zustandspunkte der Projektauswahl: grün / gelb / grau */
@@ -81,6 +82,7 @@
     --state-released: #5b6f91;
     --state-no_port: #5b6370;
     --state-unknown: #5b6370;
+    --state-system: #9d84d2;
     --danger: #dc2626;
 
     --dot-connected: #22c55e;
@@ -177,6 +179,8 @@ header { flex: none; border-bottom: 1px solid var(--border); background: var(--b
 .badge.state-connecting { background: var(--state-connecting); }
 .badge.state-released { background: var(--state-released); }
 .badge.state-no_port { background: var(--state-no_port); }
+.badge.state-identifying { background: var(--accent); }
+.badge.state-system { background: var(--state-system); }
 
 header.stale .badge { opacity: 0.5; }
 
@@ -280,6 +284,7 @@ fieldset label.lvl-error { color: var(--lvl-error); }
 .dot.state-connecting { background: var(--dot-connecting); }
 .dot.state-released { background: var(--dot-released); }
 .dot.state-no_port { background: var(--dot-no_port); }
+.dot.state-identifying { background: var(--accent); }
 header.stale .dot { opacity: 0.5; }
 
 /* Farbe in der aufgeklappten Liste (nicht jeder Browser zeigt sie; das Symbol
@@ -289,8 +294,53 @@ header.stale .dot { opacity: 0.5; }
 #project-select option.state-connecting { color: var(--lvl-warn); }
 #project-select option.state-released { color: var(--muted); }
 #project-select option.state-no_port { color: var(--muted); }
+#project-select option.state-identifying { color: var(--accent); }
+#project-select option.system { color: var(--state-system); font-style: italic; }
+
+/* System-Projekt Unknown: Markierung neben der Projektauswahl */
+.system-tag {
+  padding: 0 6px;
+  border: 1px solid var(--state-system);
+  border-radius: 3px;
+  color: var(--state-system);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
 
 button.icon { padding: 3px 7px; min-width: 2.2em; }
+
+/* ------------------------------------------------------------------ Board und Geräte */
+
+.bar.devices { padding-top: 4px; padding-bottom: 4px; }
+.project-devices { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.dev-head { color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
+.system-info { color: var(--state-system); font-style: italic; }
+
+.board { font-weight: 600; }
+.board::before { content: "\25CF  "; }
+.board-own { color: var(--state-connected); }
+.board-other { color: var(--lvl-warn); }
+.board-unknown { color: var(--muted); }
+.board-unknown::before, .board-none::before { content: "\25CB  "; }
+.board-none { color: var(--muted); font-weight: 400; }
+
+.device-list { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.device {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 2px 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--input-bg);
+}
+.dev-mac { font-family: var(--mono); }
+.dev-port { font-family: var(--mono); color: var(--state-connected); }
+.dev-chip { font-size: 11px; }
+button.dev-btn { padding: 0 5px; min-width: 0; border-color: transparent; background: transparent; }
+button.dev-btn:hover:not(:disabled) { border-color: var(--accent); }
 
 dialog {
   border: 1px solid var(--border);
@@ -333,7 +383,7 @@ dialog form > input { width: 100%; }
   gap: 8px;
   margin-top: 6px;
 }
-#pd-submit, #pt-yes { font-weight: 600; border-color: var(--accent); }
+#pd-submit, #dd-select { font-weight: 600; border-color: var(--accent); }
 
 .dialog-text {
   grid-column: 1 / -1;
@@ -341,6 +391,37 @@ dialog form > input { width: 100%; }
   max-width: 52ch;
   overflow-wrap: anywhere;
 }
+
+/* Popup „Running ESP32 detected“ */
+#dd-project { min-width: 26ch; }
+.detect-ident {
+  padding: 6px 8px;
+  border-radius: 4px;
+  border-left: 3px solid var(--accent);
+  background: var(--sep-bg);
+  color: var(--sep-fg);
+}
+.detect-ident.detect-no_id { border-left-color: var(--lvl-warn); background: var(--row-error-bg); color: var(--fg); }
+.dialog-wait {
+  grid-column: 1 / -1;
+  margin: 0;
+  max-width: 52ch;
+  color: var(--accent);
+  font-weight: 600;
+}
+.dialog-wait::before {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 8px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  vertical-align: -1px;
+  animation: spin 0.9s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
 
 /* ------------------------------------------------------------------ Log-Liste */
 
@@ -472,7 +553,7 @@ footer.send-bar { flex: none; border-top: 1px solid var(--border); background: v
 #toasts {
   position: fixed;
   right: 16px;
-  top: 140px; /* unter der Kopfleiste, damit Zustand und Buttons sichtbar bleiben */
+  top: 176px; /* unter der Kopfleiste (samt Geräteleiste), damit Zustand und Buttons sichtbar bleiben */
   z-index: 10;
   display: flex;
   flex-direction: column;

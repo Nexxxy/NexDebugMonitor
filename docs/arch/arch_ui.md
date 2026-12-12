@@ -16,7 +16,7 @@ revalidiert per ETag, s. [[arch_api]]). Sie spricht ausschließlich die API aus
 
 | Datei | Inhalt |
 |---|---|
-| `web/index.html` | Gerüst: Kopfzeile (Status, Projektwahl, Port-Steuerung, Filter), Leerzustand „No project“, Protokollbereich, Sendezeile, Projekt-Dialog |
+| `web/index.html` | Gerüst: Kopfzeile (Status, Projektwahl, Port-Steuerung, Geräteleiste, Filter), Leerzustand „No project“, Protokollbereich, Sendezeile, Projekt-Dialog, Popup „Running ESP32 detected“ |
 | `web/app.js` | gesamte Logik in einer Funktion ohne Abhängigkeiten |
 | `web/style.css` | Layout und Farben als CSS-Variablen, helles und dunkles Schema (folgt der Systemeinstellung) |
 
@@ -29,8 +29,8 @@ sind englisch; die Doku zitiert sie im englischen Wortlaut.
 Die UI zeigt immer genau **ein** Projekt; alle projektbezogenen Aufrufe
 tragen `?project=<id>` ([[#Projekte]]).
 
-1. Beim Start lädt die UI `/api/status` (Version, Projektliste), wählt das
-   Projekt und lädt dessen `/api/sessions` und `/api/lines?last=500`;
+1. Beim Start lädt die UI `/api/status` (Version, Projekte, Verbindungen),
+   wählt das Projekt und lädt dessen `/api/sessions` und `/api/lines?last=500`;
    `last_id` der Antwort wird zum Cursor.
 2. Danach verbindet sie `WS /api/stream?project=<id>&after=<letzte gesehene
    id>`. Neue Zeilen und Status-Nachrichten kommen von dort.
@@ -41,10 +41,13 @@ tragen `?project=<id>` ([[#Projekte]]).
 4. Ist die `last_id` der ersten Status-Nachricht nach einem Neuverbinden
    kleiner als die zuletzt gesehene `id`, hat der Daemon eine andere History;
    die UI baut die Ansicht dann komplett neu auf.
-5. Die Projektliste lädt die UI alle 3 s über `GET /api/projects` neu
-   (Zustandspunkte, Umbenennungen, neue und gelöschte Projekte); der Status
-   des gewählten Projekts kommt zusätzlich über den Strom.
-6. Nachrichten im Strom: `cleared` leert die Ansicht ([[#Clear]]),
+5. Projekte und Verbindungen lädt die UI alle 3 s über `GET /api/status` neu
+   (Zustandspunkte, Umbenennungen, neue und gelöschte Projekte, Board-Anzeige,
+   Popup, s. [[#Verbindungen und Popup]]); der Status des gewählten Projekts
+   kommt zusätzlich über den Strom. Eigene Änderungen erhöhen eine
+   Epochenzahl (`listEpoch`), damit eine noch laufende ältere Abfrage ihren
+   Stand nicht darüberlegt.
+6. Nachrichten im Strom: `lines_moved` ([[#Zeilen verschieben]]), `cleared` leert die Ansicht ([[#Clear]]),
    `project_deleted` wechselt auf ein anderes Projekt — trägt es `moved_to`,
    auf dasselbe Projekt unter der neuen `id` ([[#Projekte]]), `error` mit Code
    `not_found` (Projekt gibt es nicht mehr) ebenso; jede andere
@@ -57,13 +60,16 @@ hält die UI höchstens 20000 Zeilen; ältere werden entfernt.
 
 - **Auswahl:** Die Kopfzeile zeigt links ein Dropdown mit allen Projekten
   (Zustandssymbol und Name; ein Zustandspunkt zeigt den Zustand des
-  gewählten, grün/gelb/grau für `connected`/`connecting`/`released`; ein
+  gewählten, grün/gelb/grau für `connected`/`connecting`/`released`; der
+  Zustand `identifying` hat das Symbol ◌; ein
   Projekt im Zustand `no_port` bekommt ein helleres Grau, das Abzeichen
   lautet „no port“ und die Portanzeige „no port configured“).
-  Daneben stehen Knöpfe zum Anlegen, Ändern und Löschen.
+  Daneben stehen Knöpfe zum Anlegen, Ändern und Löschen. Das System-Projekt
+  `Unknown` steht zuerst, mit „⚙“ und dem Zusatz „(system)“ ([[#Unknown]]).
 - **Welches Projekt:** Reihenfolge ist das bereits gewählte, dann der URL-Hash
   `#project=<name>` (**hat Vorrang** vor dem Speicher), dann `localStorage`
-  (`project` = `id`, `projectName` = Name), sonst das erste Projekt. Die UI
+  (`project` = `id`, `projectName` = Name), sonst das erste Projekt außer
+  `Unknown`. Die UI
   schreibt Hash und `localStorage` bei jeder Wahl und beim Umbenennen. Ein
   Hash auf ein unbekanntes Projekt meldet einen Hinweis und lässt die
   Auswahl stehen; ein späterer Hashwechsel wechselt das Projekt.
@@ -71,8 +77,8 @@ hält die UI höchstens 20000 Zeilen; ältere werden entfernt.
   WebSocket, Cursor, Zeilen, Sitzungsliste, Ansicht — und lädt neu. Eine
   Generationszahl verwirft Antworten, die noch zum alten Projekt gehören.
 - **Dialog:** Anlegen und Ändern teilen sich einen `<dialog>` mit Name, Port
-  (freie Eingabe mit Vorschlägen aus `/api/ports`, belegte Ports mit dem
-  Projektnamen), Baudrate und ID. Anlegen sendet `POST /api/projects` und wählt
+  (freie Eingabe mit Vorschlägen aus `/api/ports`, jeweils mit Board (MAC)
+  und Projekt der Verbindung), Baudrate und ID. Anlegen sendet `POST /api/projects` und wählt
   das neue Projekt; Ändern sendet nur die geänderten Felder per `PATCH` (ein
   leeres Port-Feld heißt „empty = unchanged“). Fehler wie `name_taken` oder
   `port_released` erscheinen im Dialog.
@@ -97,7 +103,7 @@ hält die UI höchstens 20000 Zeilen; ältere werden entfernt.
   Nachfolger gilt das Projekt als gelöscht.
 - **Löschen:** Nach Rückfrage `DELETE /api/projects/<id>`; danach wechselt die
   UI auf das nächste Projekt.
-- **Leerzustand:** Gibt es kein Projekt, zeigt die UI statt der Zeilen den
+- **Leerzustand:** Gibt es kein Projekt außer `Unknown`, zeigt die UI statt der Zeilen den
   Hinweis „No project.“ mit dem Knopf „Create project“; alle projektbezogenen
   Bedienelemente sind gesperrt. Die 3-s-Abfrage der Projektliste ist dann auch
   die Daemon-Prüfung und wählt ein Projekt, sobald eines entsteht (auch per
@@ -114,6 +120,84 @@ Hinweis „History cleared – new lines will appear here.“ Der Cursor bleibt,
 weiter steigen; die Zeilen der neuen Sitzung folgen über den Strom. Ohne
 offenen Strom lädt die UI das Projekt neu.
 
+## Verbindungen und Popup
+
+Die 3-s-Abfrage ([[#Datenfluss]]) liefert neben den Projekten die
+Verbindungen. Daraus entstehen die Board-Anzeige ([[#Geräteleiste]]) und das
+Popup „Running ESP32 detected“ (`<dialog>`, modal). Es öffnet sich für die
+erste Verbindung mit `needs_assignment` und zeigt ihren Port; es gibt immer
+nur eines, die nächste Verbindung folgt nach dem Schließen. Solange der
+Projekt-Dialog offen ist, öffnet sich kein Popup — die nächste Abfrage holt es
+nach. Eine Anfrage des Popups (`busy`) und `listEpoch` verhindern, dass ein
+noch laufender älterer Abruf das Popup nach der Aktion für denselben Port
+erneut öffnet.
+
+- **Dropdown:** alle Projekte außer `Unknown`. Trägt ein Projekt aus
+  `Connection.projects` den Port ein, ist es vorgewählt; sonst ist Select
+  gesperrt, bis ein Projekt gewählt ist.
+- **Select:** `POST /api/connections/assign`, danach lädt die UI das Projekt,
+  dem die Verbindung gehört.
+- **Autodetect (ESP32 reset):** `POST /api/connections/identify` mit einem
+  Fetch-Timeout von 35 s und einem Wartehinweis (der Daemon braucht bis etwa
+  20 s). Gehört die MAC einem Projekt, lädt die UI es und schließt das Popup.
+  Bei einer unbekannten MAC (O2) zeigt das Popup MAC und Chip; Select trägt
+  sie beim gewählten Projekt ein. Ohne Ergebnis (O1) meldet es „No ESP32 ID:
+  <Meldung>“. In O1 und O2 ist der Autodetect-Knopf ausgeblendet; es bleiben
+  Select und Abort.
+- **Abort:** `POST /api/connections/dismiss`, die Zeilen bleiben in `Unknown`.
+- **Escape** schließt das Popup nicht (`cancel` wird unterdrückt); nur die drei
+  Knöpfe entscheiden.
+- **Ruhendes Popup:** Fragt die Verbindung nicht mehr nach einer Zuordnung (in
+  einem anderen Browser zugeordnet, abgesteckt), schließt es sich bei der
+  nächsten Abfrage von selbst. Ist die Identität schon bekannt, wenn es sich
+  öffnet (z. B. per CLI identifiziert), beginnt es gleich in O1 bzw. O2.
+
+## Geräteleiste
+
+Unter der Steuerleiste zeigt eine Leiste das Board des gewählten Projekts aus
+`Project.board` und `board_owner`:
+
+| Anzeige | Bedeutung |
+|---|---|
+| `own board <mac>` | die Verbindung am eingetragenen Port gehört dem Projekt |
+| `belongs to project X` | das Board am Port gehört einem anderen Projekt |
+| `unknown board …` | nicht in einem Projekt (mit MAC), „no ESP32 ID“ oder „not identified“ |
+| `none (no port)` | das Projekt hat keinen Port |
+
+Daneben listet sie die Geräte des Projekts (`GET /api/devices?project=<id>`,
+geladen bei geänderter Geräteliste) mit MAC, Label, Port und Chip. ✎ ändert
+das Label über `window.prompt` per `PUT /api/devices/{mac}` (leer löscht es),
+✕ gibt das Gerät nach Rückfrage per `DELETE /api/devices/{mac}` frei.
+
+### Umhängen nur nach Rückfrage
+
+Antwortet eine Aktion mit 409 `device_owned` (Select, Label ändern, Release),
+fragt die UI über den Helfer `withMoveConfirm` „Board <mac> belongs to project
+X — move it to project Y?“. Nur bei Ja wiederholt sie die Anfrage mit
+`force: true` (`assign`, `PUT /api/devices`) bzw. `force_flash: true`
+(`release`); bei Nein bleibt alles unverändert. Ohne Rückfrage geht nie ein
+`force` hinaus. Aktionen ohne Wiederholungsweg (Reset, Senden) zeigen bei
+`device_owned` nur die Meldung.
+
+## Unknown
+
+Das System-Projekt steht in der Liste als „⚙ Unknown (system)“, die Kopfzeile
+trägt das Zusatzfeld „system“ und das Abzeichen „system“ statt des Zustands.
+Statt der Geräteleiste steht dort ein Hinweis. Gesperrt sind Ändern, Löschen,
+Port, Baudrate, Apply, Release, Acquire, Reset und Senden; Clear und Marker
+bleiben erlaubt. Beim Start ohne Hash und ohne gemerkte Wahl zeigt die UI das
+erste Projekt außer `Unknown`.
+
+### Zeilen verschieben
+
+Die Strom-Nachricht `lines_moved` (nur im Strom von `Unknown`) meldet, dass
+Zeilen in ein Projekt gewandert sind. Die UI zeigt „N lines moved to project X“
+und nimmt die Zeilen aus der Ansicht: Liegt der Bereich `first_id..last_id`
+ganz in der geladenen Live-Liste und stimmt die Zahl der Treffer mit `count`
+überein, entfernt sie genau diese Zeilen. Sonst (Bereich nur teilweise geladen,
+anderes `count`, Archivansicht) lädt sie die Ansicht neu; mehrere Meldungen
+innerhalb von 300 ms bündelt sie zu einem Neuladen.
+
 ## Ansichten
 
 - **Live:** die laufende Liste, Auto-Scroll am Ende. Scrollt der Nutzer nach
@@ -125,7 +209,7 @@ offenen Strom lädt die UI das Projekt neu.
 - Zwischen Zeilen verschiedener Sitzungen steht ein Trenner („Session <nr>“)
   mit Grund, Beginn und Port der Sitzung. Die Gründe erscheinen als
   `port opened`, `ROM reset`, `board time jumped back`, `boot marker` und
-  `history cleared`. Fehlt die Sitzung in der geladenen Liste, leitet die UI
+  `history cleared` und `board assigned`. Fehlt die Sitzung in der geladenen Liste, leitet die UI
   den Trenner aus der `system`-Zeile `Session <nr> started (…)` ab und
   erkennt dabei auch die deutsche Form `Sitzung <nr> beginnt (…)` aus
   bestehenden History-Datenbanken.
@@ -156,15 +240,19 @@ Status:
 
 | Knopf | Aktiv, wenn | Aufruf |
 |---|---|---|
-| Release | ein Port konfiguriert ist (nicht im Zustand `no_port`) | `POST /api/port/release?project=<id>` mit dem Timeout-Feld (1–3600 s) |
-| Acquire | Zustand `released` | `POST /api/port/acquire?project=<id>` |
+| Release | ein Port konfiguriert ist (nicht im Zustand `no_port`) | `POST /api/port/release?project=<id>` mit dem Timeout-Feld (1–3600 s); Lese-Timeout 45 s, weil der Daemon zuerst das Board identifizieren kann; merkt sich den `port` der Antwort |
+| Acquire | Zustand `released` | `POST /api/port/acquire?project=<id>`; nach der eigenen Freigabe mit dem Body `{"port": …}` |
 | Reset | Zustand `connected` (mit Rückfrage) | `POST /api/reset?project=<id>` |
 | Apply | ein Projekt gewählt ist | `PATCH /api/projects/<id>` mit gewähltem Port und Baudrate (nur gesetzte Felder) |
 | Clear | ein Projekt gewählt ist (mit Rückfrage) | `POST /api/projects/<id>/clear` |
 | Create / Edit / Delete project (Symbolknöpfe) | anlegen immer, die anderen mit gewähltem Projekt (Löschen mit Rückfrage) | `POST`, `PATCH`, `DELETE /api/projects` |
 | Stop daemon | solange der Daemon nicht beendet ist (mit Rückfrage) | `POST /api/shutdown` mit Anlass `web UI` |
 
-Die Portliste kommt von `/api/ports` und lässt sich neu laden. Im Zustand
+Die Knöpfe für Ändern, Löschen, Port, Baudrate, Apply, Release, Acquire,
+Reset und Senden sind beim System-Projekt gesperrt ([[#Unknown]]).
+
+Die Portliste kommt von `/api/ports`, nennt zu jedem Port Board (MAC) und
+Projekt der Verbindung und lässt sich neu laden. Im Zustand
 `released` zeigt die Kopfzeile einen Countdown bis zum Ende der Freigabe;
 der letzte Fehler und der Verbindungszustand zum Daemon stehen daneben. Fehler
 von Aktionen erscheinen als Hinweis-Einblendung.
@@ -187,8 +275,9 @@ Im Zustand „stopped“ ist der WebSocket geschlossen, der Verbindungszustand
 lautet „Daemon: stopped“, das Zustandsabzeichen „stopped“, und ein Banner
 nennt den Neustart mit `./run.sh` bzw. `run.bat`. Alle Bedienelemente, die die API brauchen
 (Projektwahl und -verwaltung, Portwahl, Release, Acquire, Reset,
-Apply, Clear, Send, Marker, Sitzungsauswahl, Stop daemon), sind
-gesperrt, die Projektliste lädt nicht mehr nach. „Reconnect“ prüft
+Apply, Clear, Send, Marker, Sitzungsauswahl, Geräteknöpfe, Stop daemon), sind
+gesperrt, ein offenes Popup schließt sich, die Projektliste lädt nicht mehr
+nach. „Reconnect“ prüft
 `/api/status`; nur bei einer Antwort kehrt die UI in die Live-Ansicht
 zurück (Projektliste übernehmen, Status, Sitzungen und Ports neu laden,
 WebSocket neu verbinden; ist das Projekt weg, wählt sie ein anderes bzw.

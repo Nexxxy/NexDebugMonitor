@@ -15,12 +15,13 @@ import subprocess
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import FakeFactory, assign, wait_until
+from conftest import FakeFactory, FakeMacReader, assign, connected, make_manager, wait_until
 from dbgmon.projects import ProjectManager
 from dbgmon.server import WEB_DIR, create_app
-from dbgmon.store import UNKNOWN_ID
+from dbgmon.store import UNKNOWN_ID, Store
 
 APP_JS = WEB_DIR / "app.js"
+MAC = "24:0a:c4:12:34:56"
 
 # projektbezogene Endpunkte: app.js ruft sie nur über pq(…) mit ?project=<id> auf
 PROJECT_SCOPED = (
@@ -205,9 +206,14 @@ def test_app_js_uses_project_management_api() -> None:
     assert "projectPath(pid, '/clear')" in source
     assert "`/api/projects/${encodeURIComponent(pid)}${suffix}`" in source
     assert "PROJECTS_POLL_MS = 3000" in source
-    # PUT /api/config gibt es nicht mehr
+    # die 3-s-Abfrage holt /api/status (Projekte und Verbindungen für das Popup)
     code = _app_js_code()
-    assert "/api/config" not in code and "'PUT'" not in code
+    poll = code[code.index("async function refreshProjects(") :]
+    poll = poll[: poll.index("\n  }\n")]
+    assert "api('GET', '/api/status')" in poll and "applyConnections(data.connections)" in poll
+    # PUT /api/config gibt es nicht mehr; PUT nur noch für Geräte-Labels
+    assert "/api/config" not in code
+    assert code.count("'PUT'") == 1 and "api('PUT', devicePath(d.mac), body)" in code
 
 
 def test_app_js_handles_project_stream_messages() -> None:
@@ -246,72 +252,199 @@ def test_app_js_remembers_selection() -> None:
     assert "'hashchange'" in source
 
 
-def test_app_js_port_take_over_and_no_port(client: TestClient) -> None:
+def _function(code: str, head: str) -> str:
+    """Rumpf einer Funktion in app.js (ohne Kommentare): von ``head`` bis zum Ende auf Ebene 2."""
+    start = code.index(head)
+    return code[start : code.index("\n  }\n", start)]
+
+
+def test_app_js_no_port_and_states(client: TestClient) -> None:
     source = _app_js()
-    # port_in_use: Rückfrage mit dem haltenden Projekt, bei Ja erneut mit take_over
-    assert "e.code !== 'port_in_use'" in source and "e.details.held_by" in source
-    assert "belongs to ${held.name || 'another project'}. Take over?" in source
-    assert source.count("if (takeOver) body.take_over = true;") == 3  # Anlegen, Ändern, Übernehmen
-    assert "withTakeOver(port, request, target)" in source and "withTakeOver(\n        body.port," in source
-    assert "taken_from: takenFrom" in source and "taken over from project ${takenFrom.name}" in source
     # port_released: eigene Meldung
     assert "e.code === 'port_released'" in source
     # „no port“ im Ändern-Dialog schickt "port": null; Zustand no_port wird angezeigt
     assert "if (dom.pdNoPort.checked && cur.port) body.port = null;" in source
     assert "no_port: 'no port'" in source and "no_port: '–'" in source
+    # neuer Zustand identifying (esptool liest die MAC)
+    assert "identifying: 'identifying …'" in source
     html = client.get("/").text
     assert 'id="pd-no-port-row"' in html and 'id="pd-no-port" type="checkbox"' in html
     css = client.get("/ui/style.css").text
-    for rule in (".badge.state-no_port", ".dot.state-no_port", "#project-select option.state-no_port"):
+    for rule in (
+        ".badge.state-no_port", ".dot.state-no_port", "#project-select option.state-no_port",
+        ".badge.state-identifying", ".dot.state-identifying", ".badge.state-system",
+    ):
         assert rule in css, rule
 
 
-def test_index_has_port_taken_dialog(client: TestClient) -> None:
+def test_take_over_code_is_gone(client: TestClient) -> None:
+    """take_over/port_in_use/port_taken gibt es nicht mehr – auch kein Dialog dafür."""
+    code = _app_js_code()
+    for gone in (
+        "take_over", "takeOver", "TakeOver", "port_in_use", "port_taken", "portTaken", "PortTaken",
+        "taken_from", "ptDialog", "Take over?", "No for this session",
+    ):
+        assert gone not in code, gone
     html = client.get("/").text
-    m = re.search(r'<dialog id="port-taken-dialog".*?</dialog>', html, flags=re.S)
-    assert m, "Dialog port-taken-dialog fehlt"
-    dialog = m.group(0)
-    for elem_id in ("pt-title", "pt-text", "pt-yes", "pt-no", "pt-no-session"):
-        assert f'id="{elem_id}"' in dialog, elem_id
-    # drei Knöpfe, „Yes“ zuletzt (primär, rechts)
-    buttons = re.findall(r'<button id="(pt-[\w-]+)"[^>]*>([^<]+)</button>', dialog)
-    assert buttons == [("pt-no-session", "No for this session"), ("pt-no", "No"), ("pt-yes", "Yes")]
+    assert "port-taken-dialog" not in html and 'id="pt-' not in html
     css = client.get("/ui/style.css").text
-    assert "#pt-yes" in css and ".dialog-text" in css
+    assert "#pt-" not in css
 
 
-def test_app_js_handles_port_taken() -> None:
+def test_index_has_detect_dialog(client: TestClient) -> None:
+    html = client.get("/").text
+    m = re.search(r'<dialog id="detect-dialog".*?</dialog>', html, flags=re.S)
+    assert m, "Dialog detect-dialog fehlt"
+    dialog = m.group(0)
+    assert ">Running ESP32 detected</h2>" in dialog
+    for elem_id in ("dd-title", "dd-text", "dd-ident", "dd-project", "dd-wait", "dd-error"):
+        assert f'id="{elem_id}"' in dialog, elem_id
+    assert '<select id="dd-project">' in dialog
+    # drei Knöpfe, „Select“ zuletzt (primär, rechts)
+    buttons = re.findall(r'<button id="(dd-[\w-]+)"[^>]*>([^<]+)</button>', dialog)
+    assert buttons == [
+        ("dd-abort", "Abort"), ("dd-autodetect", "Autodetect (ESP32 reset)"), ("dd-select", "Select"),
+    ]
+    css = client.get("/ui/style.css").text
+    assert "#dd-select" in css and ".dialog-wait" in css and ".dialog-text" in css
+
+
+def test_app_js_detect_popup() -> None:
     source = _app_js()
     code = _app_js_code()
-    # WS-Nachricht port_taken → Dialog (kein window.confirm: drei Knöpfe)
-    assert "msg.type === 'port_taken'" in source and "onPortTaken(pid, msg)" in source
-    assert "dom.ptDialog.showModal()" in code and "if (!dom.ptDialog.open)" in code  # nicht stapeln
-    assert "was taken over by project ${name}. Switch to ${name}?" in source
-    body = code[code.index("function onPortTaken(") : code.index("function closePortTaken(")]
-    assert "window.confirm" not in body
-    # Yes: Liste ggf. neu laden, dann wechseln wie im Dropdown; sonst Toast
-    yes = code[code.index("async function portTakenYes(") : code.index("function portTakenNoForSession(")]
-    assert "await refreshProjects()" in yes and "selectProject(p.id)" in yes and "toast(" in yes
-    # No for this session: sessionStorage (nur dieser Tab), danach nur Toast
-    assert "'dbgmon.ui.portTakenQuiet'" in source
-    assert "sessionStorage.setItem(PORT_TAKEN_QUIET_KEY, '1')" in code
-    assert "sessionStorage.getItem(PORT_TAKEN_QUIET_KEY)" in code
-    assert "toast(`Port ${port} was taken over by project ${name}`, 'info')" in code
-    # Escape/Schließen = No; Knöpfe verdrahtet
-    assert "dom.ptDialog.addEventListener('close'" in code
+    # Auslöser: needs_assignment aus /api/status; eines zur Zeit, nicht während einer Anfrage
+    check = _function(code, "function checkDetect(")
+    assert "if (d.busy) return;" in check and "conn.needs_assignment" in check
+    assert "S.connections.find((c) => c.needs_assignment)" in check
+    assert "if (dom.dialog.open) return;" in check  # nicht über den Projekt-Dialog
+    assert "if (!dom.ddDialog.open) dom.ddDialog.showModal();" in code
+    # Dropdown: alle Projekte außer Unknown; vorgewählt ein Projekt mit diesem Port
+    fill = _function(code, "function fillDetectProjects(")
+    assert "S.projects.filter((p) => !p.system)" in fill and "conn.projects" in fill
+    # Select / Autodetect / Abort
+    assert "api('POST', '/api/connections/assign', body)" in code
+    identify = "api('POST', '/api/connections/identify', { port: d.port }, undefined, IDENTIFY_TIMEOUT_MS)"
+    assert identify in code
+    assert "api('POST', '/api/connections/dismiss', { port: d.port })" in code
+    timeout = int(re.search(r"IDENTIFY_TIMEOUT_MS = (\d+);", code).group(1))
+    assert timeout >= 30000  # identify dauert bis etwa 20 s
+    assert "new AbortController()" in code and "ctrl.abort()" in code
+    # Autodetect: zugeordnet → Projekt laden; O2 unbekannte MAC; O1 keine ESP32-ID
+    auto = _function(code, "async function detectAutodetect(")
+    assert "if (r.identified && conn.project)" in auto and "showAssigned(conn.project)" in auto
+    assert "d.phase = r.identified ? 'unknown_mac' : 'no_id';" in auto
+    assert "No ESP32 ID" in source and "this board is not in any project yet" in source
+    assert "dom.ddAutodetect.hidden = d.phase !== 'ask';" in code  # O1/O2: nur Select und Abort
+    # Select lädt das Projekt; abgelehntes Umhängen lässt das Popup offen
+    select = _function(code, "async function detectSelect(")
+    assert "if (conn === null) return;" in select and "showAssigned(conn.project || p)" in select
+    # alte Abfragen (vor dem Ende der Anfrage gestartet) öffnen das Popup nicht erneut
+    finish = _function(code, "function finishDetect(")
+    order = [finish.index(s) for s in ("S.listEpoch += 1", "closeDetect()", "refreshProjects()")]
+    assert order == sorted(order)
+    assert "S.listEpoch += 1" in auto and "S.listEpoch += 1" in select
+    # Escape schließt nicht (sonst käme das Popup beim nächsten Abfragen wieder)
+    assert "dom.ddDialog.addEventListener('cancel'" in code and "ev.preventDefault()" in code
     for wiring in (
-        "dom.ptYes.addEventListener('click', portTakenYes)",
-        "dom.ptNo.addEventListener('click', closePortTaken)",
-        "dom.ptNoSession.addEventListener('click', portTakenNoForSession)",
+        "dom.ddSelect.addEventListener('click', detectSelect)",
+        "dom.ddAutodetect.addEventListener('click', detectAutodetect)",
+        "dom.ddAbort.addEventListener('click', detectAbort)",
     ):
         assert wiring in code, wiring
-    # eigene take_over-Anfragen öffnen keinen Dialog (vor dem erneuten Senden gemerkt)
-    with_take_over = code[code.index("async function withTakeOver(") : code.index("function lower(")]
-    assert with_take_over.index("rememberOwnTakeOver(port, target)") < with_take_over.index("send(true)")
-    assert "if (isOwnTakeOver(port, by)) return;" in code
-    assert "OWN_TAKE_OVER_MS = 5000" in code
-    # Projektwechsel durch den Nutzer schließt den Dialog
-    assert "if (S.portTaken && S.portTaken.pid !== p.id) closePortTaken();" in code
+
+
+def test_app_js_device_owned_needs_confirmation() -> None:
+    source = _app_js()
+    code = _app_js_code()
+    # Rückfrage mit MAC, Besitzer und Ziel; erst danach erneut mit force
+    confirm = _function(code, "async function withMoveConfirm(")
+    assert "e.code !== 'device_owned'" in confirm
+    assert "belongs to project ${owner} — move it to project ${targetName}?" in confirm
+    assert confirm.index("window.confirm(question)") < confirm.index("send(true)")
+    assert code.count("send(true)") == 1
+    # force wird nur im Rückruf von withMoveConfirm gesetzt, nie als Literal geschickt
+    assert code.count("if (force) body.force = true;") == 2  # assign, PUT /api/devices
+    assert code.count("if (force) body.force_flash = true;") == 1  # release
+    assert "force: true" not in code and "force_flash: true" not in code
+    for name in ("detectSelect", "editDeviceLabel", "release"):
+        head = f"async function {name}("
+        body = _function(code, head)
+        assert "withMoveConfirm(" in body, head
+    # 409 device_owned ohne Rückfrage (z. B. reset, send): Meldung mit Besitzer
+    assert "e.code === 'device_owned'" in source and "belongs to project ${owner} (device_owned)" in source
+    assert "held.name" in code and "d.mac" in code
+
+
+def test_app_js_release_and_acquire_port() -> None:
+    code = _app_js_code()
+    rel = _function(code, "async function release(")
+    assert "api('POST', pq('/api/port/release', pid), body, undefined, RELEASE_TIMEOUT_MS)" in rel
+    assert "S.released = { pid, port: r.port }" in rel
+    assert int(re.search(r"RELEASE_TIMEOUT_MS = (\d+);", code).group(1)) >= 45000
+    acq = _function(code, "async function acquire(")
+    assert "api('POST', pq('/api/port/acquire', pid), rel ? { port: rel.port } : undefined)" in acq
+
+
+def test_app_js_lines_moved() -> None:
+    source = _app_js()
+    code = _app_js_code()
+    assert "msg.type === 'lines_moved'" in code and "onLinesMoved(pid, msg)" in code
+    moved = _function(code, "function onLinesMoved(")
+    assert "line.id >= first && line.id <= last" in moved
+    assert "hits !== count" in moved and "scheduleMovedReload()" in moved  # sonst neu laden
+    assert "moved to project ${to}" in source
+    # unbekannte Typen werden ignoriert: kein else-Zweig, der Fehler meldet
+    handler = code[code.index("ws.onmessage = (ev) => {") : code.index("ws.onclose = () => {")]
+    assert "else {" not in handler
+
+
+def test_index_has_device_bar(client: TestClient) -> None:
+    html = client.get("/").text
+    ids = ("device-bar", "board-info", "device-list", "project-devices", "system-info", "system-tag")
+    for elem_id in ids:
+        assert f'id="{elem_id}"' in html, elem_id
+    # Geräteleiste im Kopf, nach der Steuerleiste
+    order = [html.index(s) for s in ('class="bar controls"', 'id="device-bar"', 'class="bar filters"')]
+    assert order == sorted(order)
+    css = client.get("/ui/style.css").text
+    for rule in (".board-own", ".board-other", ".board-unknown", ".device", ".system-tag"):
+        assert rule in css, rule
+
+
+def test_app_js_devices() -> None:
+    source = _app_js()
+    code = _app_js_code()
+    # Board-Stand aus board/board_owner, MAC aus Verbindung bzw. Geräteliste
+    board = _function(code, "function boardView(")
+    for case in ("case 'own':", "case 'other':", "case 'unknown':", "default:"):
+        assert case in board, case
+    assert "st.board_owner" in board and "connectionOf(st.port)" in board
+    # Geräteliste mit Chip aus GET /api/devices?project=…
+    assert "api('GET', pq('/api/devices', pid))" in code
+    assert "`/api/devices/${encodeURIComponent(mac)}`" in code
+    # Label ändern (leer löscht, höchstens 40 Zeichen); Freigeben nur nach Rückfrage
+    edit = _function(code, "async function editDeviceLabel(")
+    assert "window.prompt(" in edit and "label: label || null" in edit and "LABEL_MAX" in edit
+    remove = _function(code, "async function removeDevice(")
+    assert remove.index("window.confirm(") < remove.index("api('DELETE', devicePath(d.mac))")
+    assert "Release board ${d.mac} from project ${name}?" in source
+
+
+def test_app_js_system_project() -> None:
+    code = _app_js_code()
+    # Unknown: markiert, ohne Ändern/Löschen/Port-Aktionen; Start mit einem eigenen Projekt
+    assert "firstUserProject()" in _function(code, "function pickProject(")
+    assert "const next = firstUserProject();" in _function(code, "function projectGone(")
+    controls = _function(code, "function applyControls(")
+    assert "const sys = isSystemSelected();" in controls and "c.disabled = off || sys;" in controls
+    for ctl in ("dom.portSel", "dom.baud", "dom.configApply", "dom.btnProjectEdit", "dom.btnProjectDelete",
+                "dom.btnSend"):
+        assert ctl in controls, ctl
+    assert "dom.btnRelease.disabled = off || sys" in controls
+    assert "if (mode === 'edit' && (!cur || cur.system)) return;" in code
+    assert "if (!pid || isSystemSelected()) return;" in _function(code, "async function deleteProject(")
+    select = _function(code, "function renderProjectSelect(")
+    assert "if (p.system)" in select and "(system)" in select and "dom.systemTag.hidden = !sys;" in select
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node nicht installiert")
@@ -409,6 +542,123 @@ def test_ui_project_id_calls_against_daemon(two) -> None:
         assert msg == {"type": "project_deleted", "moved_to": new}
     projects = c.get("/api/projects").json()["projects"]
     assert [p["name"] for p in projects if p["id"] == new] == ["a"]
+
+
+@pytest.fixture
+def boards(store: Store, factory: FakeFactory, macs: FakeMacReader):
+    """Projekte ``a`` (COM3) und ``b`` (COM4) ohne Zuordnung, kurzer RAM-Puffer."""
+    m = make_manager(store, factory, macs, buffer_seconds=0.2, buffer_lines=50)
+    a = m.create("a", "COM3")["id"]
+    b = m.create("b", "COM4")["id"]
+    with TestClient(create_app(m)) as c:
+        connected(m, "COM3")
+        connected(m, "COM4")
+        yield c, a, b, factory, macs
+
+
+def _connection(c: TestClient, port: str) -> dict:
+    return next(x for x in c.get("/api/status").json()["connections"] if x["port"] == port)
+
+
+def _receive_until(ws, kind: str) -> dict:
+    msg = ws.receive_json()
+    while msg["type"] != kind:
+        msg = ws.receive_json()
+    return msg
+
+
+def test_ui_detect_popup_calls_against_daemon(boards) -> None:
+    """Popup „Running ESP32 detected“: Select mit lines_moved im Strom von Unknown, Autodetect
+    (O1 keine ESP32-ID, O2 unbekannte MAC), Abort."""
+    c, a, b, factory, macs = boards
+    unknown = next(p for p in c.get("/api/status").json()["projects"] if p["system"])
+    assert unknown["id"] == UNKNOWN_ID and unknown["name"] == "Unknown" and unknown["board"] is None
+
+    # Ausgaben ohne Zuordnung: needs_assignment in /api/status, die Zeilen landen in Unknown
+    factory.port("COM3").inject(b"verwaist\r\n")
+    wait_until(lambda: _connection(c, "COM3")["needs_assignment"])
+    conn = _connection(c, "COM3")
+    assert conn["project"] is None and [p["id"] for p in conn["projects"]] == [a]  # Vorauswahl
+    def unknown_texts() -> list[str]:
+        return [x["text"] for x in c.get(f"/api/lines?project={UNKNOWN_ID}").json()["lines"]]
+
+    wait_until(lambda: "verwaist" in unknown_texts())
+    assert c.get(f"/api/projects/{a}").json()["board"] == "unknown"
+
+    # Select: Strom von Unknown meldet lines_moved, das Projekt zeigt die Zeilen
+    with c.websocket_connect(f"/api/stream?project={UNKNOWN_ID}&after=0") as ws:
+        assert ws.receive_json()["type"] == "status"
+        resp = c.post("/api/connections/assign", json={"port": "COM3", "project": a})
+        assert resp.status_code == 200 and resp.json()["project"]["id"] == a
+        moved = _receive_until(ws, "lines_moved")
+    assert moved["port"] == "COM3" and moved["to"] == {"id": a, "name": "a"}
+    assert moved["count"] >= 1 and moved["first_id"] <= moved["last_id"]
+    assert not _connection(c, "COM3")["needs_assignment"]
+    assert c.get(f"/api/projects/{a}").json()["board"] == "own"
+    assert "verwaist" in [x["text"] for x in c.get(f"/api/lines?project={a}").json()["lines"]]
+
+    # Autodetect ohne ESP32 (O1): identified false mit message, das Popup bleibt
+    factory.port("COM4").inject(b"kein esp\r\n")
+    wait_until(lambda: _connection(c, "COM4")["needs_assignment"])
+    r = c.post("/api/connections/identify", json={"port": "COM4"}).json()
+    assert r["identified"] is False and r["message"] and r["connection"]["identity"] == "failed"
+    assert _connection(c, "COM4")["needs_assignment"]
+
+    # Abort: needs_assignment bleibt false (bis zum Umstecken)
+    assert c.post("/api/connections/dismiss", json={"port": "COM4"}).json()["needs_assignment"] is False
+    assert not _connection(c, "COM4")["needs_assignment"]
+
+    # Autodetect mit unbekannter MAC (O2; ein ausdrückliches identify versucht failed erneut):
+    # nicht zugeordnet; Select trägt die MAC beim gewählten Projekt ein
+    macs.macs["COM4"] = MAC
+    r = c.post("/api/connections/identify", json={"port": "COM4"}).json()
+    assert r["identified"] is True and r["connection"]["mac"] == MAC and r["connection"]["project"] is None
+    assert r["connection"]["chip"]
+    conn = c.post("/api/connections/assign", json={"port": "COM4", "project": b}).json()
+    assert conn["assigned_by"] == "device" and conn["mac"] == MAC
+    project = c.get(f"/api/projects/{b}").json()
+    assert project["board"] == "own" and [d["mac"] for d in project["devices"]] == [MAC]
+
+
+def test_ui_device_owned_and_devices_against_daemon(boards) -> None:
+    """409 device_owned bei assign, PUT und release; Geräteliste, Label, Freigeben, acquire mit Port."""
+    c, a, b, _factory, macs = boards
+    macs.macs["COM3"] = MAC
+    c.put(f"/api/devices/{MAC}", json={"project": a})
+    c.post("/api/connections/identify", json={"port": "COM3"})
+    assert _connection(c, "COM3")["project"]["id"] == a  # Autodetect: bekanntes Board
+
+    # assign an ein anderes Projekt: 409 mit held_by.name und mac; erst mit force umhängen
+    resp = c.post("/api/connections/assign", json={"port": "COM3", "project": b})
+    assert resp.status_code == 409
+    err = resp.json()["error"]
+    assert err["code"] == "device_owned" and err["held_by"]["name"] == "a" and err["mac"] == MAC
+    resp = c.post("/api/connections/assign", json={"port": "COM3", "project": b, "force": True})
+    assert resp.status_code == 200 and resp.json()["project"]["id"] == b
+    pa = c.get(f"/api/projects/{a}").json()
+    assert pa["board"] == "other" and pa["board_owner"]["name"] == "b"
+
+    # release von a: das Board gehört b → 409; mit force_flash freigeben, Port merken
+    resp = c.post(f"/api/port/release?project={a}", json={"timeout_s": 30})
+    assert resp.status_code == 409 and resp.json()["error"]["code"] == "device_owned"
+    assert resp.json()["error"]["held_by"]["name"] == "b"
+    rel = c.post(f"/api/port/release?project={a}", json={"timeout_s": 30, "force_flash": True}).json()
+    assert rel["released"] and rel["forced"] and rel["port"] == "COM3" and rel["mac"] == MAC
+    st = c.post(f"/api/port/acquire?project={a}", json={"port": rel["port"]}).json()
+    assert st["id"] == a and st["state"] in ("connected", "connecting")
+
+    # Geräteliste des Projekts (mit Chip), Label ändern und löschen, PUT device_owned
+    devices = c.get("/api/devices", params={"project": a}).json()["devices"]
+    assert [d["mac"] for d in devices] == [MAC] and devices[0]["chip"] and devices[0]["port"] == "COM3"
+    assert c.put(f"/api/devices/{MAC}", json={"project": a, "label": "desk"}).json()["label"] == "desk"
+    assert c.put(f"/api/devices/{MAC}", json={"project": a, "label": None}).json()["label"] is None
+    resp = c.put(f"/api/devices/{MAC}", json={"project": b, "label": "x"})
+    assert resp.status_code == 409 and resp.json()["error"]["code"] == "device_owned"
+    assert c.delete(f"/api/devices/{MAC}").json() == {"deleted": True}
+    assert c.get("/api/devices", params={"project": a}).json()["devices"] == []
+
+    # /api/ports: MAC und Projekt für die Portliste
+    assert all({"mac", "used_by", "in_use"} <= set(p) for p in c.get("/api/ports").json()["ports"])
 
 
 def test_status_without_projects(client: TestClient) -> None:
