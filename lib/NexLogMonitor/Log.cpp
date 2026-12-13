@@ -620,6 +620,14 @@ void Log::setGlobalOutputDev(HardwareSerial *hwsHandle)
     if (hwsHandle != nullptr && !bootMarkerWritten)
     {
         bootMarkerWritten = true;
+    #if defined(__LOG_LEVEL_INFO)
+        // line break before the marker (no color, no time stamp): output before it
+        // without a line end (e.g. ROM boot text at another baud rate) must not
+        // swallow the marker - it has to start at the beginning of a line.
+        // An open lib line counts as ended by this break.
+        hwsHandle->print("\r\n");
+        Log::lastLogOutput = nullptr;
+    #endif
         info << "#NEXLOG BOOT reason=" << resetReasonName(esp_reset_reason()) << endd;
     }
 #endif

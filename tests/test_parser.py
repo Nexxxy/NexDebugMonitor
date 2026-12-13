@@ -108,9 +108,116 @@ def test_only_trailing_cr_is_removed(parser: LineParser) -> None:
     assert line.raw == "a\rb"
 
 
-def test_empty_line(parser: LineParser) -> None:
-    (line,) = parser.feed(b"\r\n")
-    assert line.text == "" and line.level == "raw"
+@pytest.mark.parametrize("data", [b"\n", b"\r\n", b"\r\r\n", b"\n\r\n\n"])
+def test_empty_lines_are_dropped(parser: LineParser, data: bytes) -> None:
+    assert parser.feed(data) == []
+    assert not parser.pending
+
+
+def test_empty_partial_line_is_dropped(parser: LineParser, clock: FakeClock) -> None:
+    assert parser.feed(b"\r") == []
+    assert parser.flush() == []
+    parser.feed(b"\r\r")
+    clock.t += 0.3
+    assert parser.tick() == []
+    assert not parser.pending
+
+
+def test_empty_line_changes_no_state(parser: LineParser) -> None:
+    """Leere Zeilen zwischen ROM-Meldung und Marker ändern die Sitzungslogik nicht."""
+    lines = parser.feed(b"rst:0x1 (POWERON_RESET)\r\n\r\n\n\x1b[0;32m25 ] #NEXLOG BOOT reason=X\r\n")
+    assert [(x.session_start, x.boot_reason) for x in lines] == [("rom_reset", None), (None, "X")]
+
+
+def test_empty_lib_line_is_kept(parser: LineParser) -> None:
+    (line,) = parser.feed(b"\x1b[0;34m900 ] \r\n")
+    assert (line.level, line.device_ms, line.text) == ("warn", 900, "")
+
+
+# ---------------------------------------------------------------- Lib-Zeile hinter Fremdtext
+
+GARBAGE = b"x\xff\xfe\x00SH\xfe"  # ROM-Ausgabe mit 74880 Baud, gelesen mit 115200 Baud
+MARKER = b"\x1b[0;32m21 ] #NEXLOG BOOT reason=ESP_RST_POWERON\r\n"
+
+
+def _assert_garbage_then_marker(lines) -> None:
+    assert len(lines) == 2
+    garbage, marker = lines
+    assert garbage.level == "raw" and garbage.device_ms is None
+    assert garbage.raw == GARBAGE.decode("utf-8", errors="replace")
+    assert garbage.partial is False and garbage.session_start is None
+    assert (marker.level, marker.device_ms) == ("info", 21)
+    assert marker.text == "#NEXLOG BOOT reason=ESP_RST_POWERON"
+    assert marker.raw == "\x1b[0;32m21 ] #NEXLOG BOOT reason=ESP_RST_POWERON"
+    assert marker.session_start == "boot_marker" and marker.boot_reason == "ESP_RST_POWERON"
+    assert marker.partial is False
+
+
+def test_garbage_line_break_marker(parser: LineParser) -> None:
+    """Lib schreibt vor dem Marker ``\\r\\n``: Müll und Marker sind getrennte Zeilen."""
+    lines = parser.feed(GARBAGE) + parser.feed(b"\r\n") + parser.feed(MARKER)
+    _assert_garbage_then_marker(lines)
+
+
+def test_garbage_directly_before_marker_is_split(parser: LineParser) -> None:
+    """Ohne Umbruch (ältere Lib): die Zeile wird an der Lib-Sequenz geteilt."""
+    lines = parser.feed(GARBAGE) + parser.feed(MARKER)
+    _assert_garbage_then_marker(lines)
+
+
+def test_garbage_split_byte_by_byte(parser: LineParser) -> None:
+    lines = [x for b in GARBAGE + MARKER for x in parser.feed(bytes([b]))]
+    _assert_garbage_then_marker(lines)
+
+
+def test_garbage_with_newline_then_empty_line_then_marker(parser: LineParser) -> None:
+    lines = parser.feed(GARBAGE + b"\n") + parser.feed(b"\r\n") + parser.feed(MARKER)
+    _assert_garbage_then_marker(lines)
+
+
+def test_rom_reset_before_marker_is_split(parser: LineParser) -> None:
+    """ROM-Meldung ohne Zeilenende direkt vor dem Marker: eine Sitzung (rom_reset) mit Boot-Grund."""
+    rom = b"rst:0x1 (POWERON_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)"
+    lines = parser.feed(rom + MARKER)
+    assert [(x.level, x.session_start, x.boot_reason) for x in lines] == [
+        ("raw", "rom_reset", None),
+        ("info", None, "ESP_RST_POWERON"),
+    ]
+    assert lines[0].raw == rom.decode()
+    assert lines[1].device_ms == 21
+
+
+def test_split_tail_keeps_partial_flag(parser: LineParser) -> None:
+    parser.feed(b"junk\x1b[0;37m42 ] waiting")
+    rest = parser.flush()
+    assert [(x.level, x.device_ms, x.text, x.partial) for x in rest] == [
+        ("raw", None, "junk", False),
+        ("debug", 42, "waiting", True),
+    ]
+
+
+def test_split_only_once(parser: LineParser) -> None:
+    lines = parser.feed(b"junk\x1b[0;32m10 ] a \x1b[0;31m20 ] b\n")
+    assert [(x.level, x.device_ms, x.text) for x in lines] == [
+        ("raw", None, "junk"),
+        ("info", 10, "a 20 ] b"),
+    ]
+
+
+def test_split_strips_cr_of_head(parser: LineParser) -> None:
+    lines = parser.feed(b"junk\r\x1b[0;32m10 ] a\n")
+    assert [x.raw for x in lines] == ["junk", "\x1b[0;32m10 ] a"]
+
+
+def test_other_color_is_not_split(parser: LineParser) -> None:
+    (line,) = parser.feed(b"foo\x1b[0;35m12 ] bar\n")
+    assert (line.level, line.device_ms, line.text) == ("raw", None, "foo12 ] bar")
+
+
+def test_lib_line_is_not_split(parser: LineParser) -> None:
+    """Eine Lib-Zeile mit Lib-Sequenz im Text bleibt eine Zeile."""
+    (line,) = parser.feed(b"\x1b[0;32m10 ] a \x1b[0;31m20 ] b\n")
+    assert (line.level, line.device_ms, line.text) == ("info", 10, "a 20 ] b")
 
 
 # ---------------------------------------------------------------- Teilzeilen

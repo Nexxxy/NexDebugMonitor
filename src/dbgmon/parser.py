@@ -5,6 +5,14 @@ fertigen Zeilen. Angefangene Zeilen, die länger als ``partial_timeout`` Sekunde
 weiterkommen, schließt ``tick()`` als Teilzeile ab. Die Uhr ist injizierbar, damit sich
 das ohne ``sleep`` testen lässt.
 
+Leere Zeilen (nach Entfernen von ``\\r`` nichts übrig) werden verworfen; sie ändern
+keinen Zustand. Eine leere Lib-Zeile (Farbe + ``<millis> ] ``) ist nicht leer.
+
+Steht vor einer Lib-Zeile Fremdtext ohne Zeilenende (z. B. ROM-Ausgabe mit 74880 Baud,
+die bei 115200 Baud als Müll ankommt), wird die Zeile an der ersten Lib-Sequenz
+(Farbe + ``<millis> ] ``) geteilt: der Fremdtext wird eine eigene ``raw``-Zeile, der
+Rest normal ausgewertet. So geht z. B. der Boot-Marker dahinter nicht verloren.
+
 Der Parser erkennt außerdem den Beginn neuer Sitzungen (ROM-Reset, Zeitsprung,
 Boot-Marker); das Anlegen der Sitzung selbst übernimmt der Aufrufer.
 """
@@ -31,6 +39,8 @@ _LIB_PREFIX_RE = re.compile(r"^(?P<ansi>(?:\x1b\[[0-?]*[ -/]*[@-~])*)(?P<ms>\d+)
 _SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
 _LIB_COLOR_RE = re.compile(r"(?:0;)?3([1247])")
 _BOOT_MARKER_RE = re.compile(r"^#NEXLOG BOOT reason=(?P<reason>\S.*?)\s*$")
+# exakte Lib-Sequenz (Lib-Farbe + "<millis> ] ") irgendwo in einer Zeile, auf Byte-Ebene
+_LIB_SEQ_RE = re.compile(rb"\x1b\[(?:0;)?3[1247]m\d+ \] ")
 
 MILLIS_JUMP_MS = 1000
 
@@ -124,9 +134,7 @@ class LineParser:
                 break
             chunk = bytes(self._buf[:idx])
             del self._buf[: idx + 1]
-            if chunk.endswith(b"\r"):
-                chunk = chunk[:-1]
-            out.append(self._make(chunk, partial=False))
+            out.extend(self._make(chunk, partial=False))
         if self._buf:
             self._last_rx = self._clock()
         return out
@@ -143,11 +151,28 @@ class LineParser:
             return []
         chunk = bytes(self._buf)
         self._buf.clear()
+        return self._make(chunk, partial=True)
+
+    def _make(self, chunk: bytes, partial: bool) -> list[ParsedLine]:
+        """Eine Zeile (ohne ``\\n``) auswerten; liefert 0, 1 oder 2 Zeilen.
+
+        Leere Zeilen entfallen. Eine Nicht-Lib-Zeile mit Lib-Sequenz an Position > 0 wird
+        einmal geteilt: Fremdtext davor (``partial=False``), dann der Rest.
+        """
+        if not chunk.replace(b"\r", b""):
+            return []
         if chunk.endswith(b"\r"):
             chunk = chunk[:-1]
-        return [self._make(chunk, partial=True)]
+        if parse_line(chunk.decode("utf-8", errors="replace"))[2] is None:
+            m = _LIB_SEQ_RE.search(chunk)
+            if m and m.start() > 0:
+                # der Vorteil enthält keine Lib-Sequenz (erster Treffer), wird also nicht
+                # erneut geteilt; leer -> entfällt, wie jede Zeile
+                head = self._make(chunk[: m.start()], partial=False)
+                return [*head, self._make_one(chunk[m.start():], partial)]
+        return [self._make_one(chunk, partial)]
 
-    def _make(self, chunk: bytes, partial: bool) -> ParsedLine:
+    def _make_one(self, chunk: bytes, partial: bool) -> ParsedLine:
         raw = chunk.decode("utf-8", errors="replace")
         level, text, device_ms = parse_line(raw)
         session_start: str | None = None

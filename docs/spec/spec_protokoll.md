@@ -18,7 +18,8 @@ Jeder Byte-Strom, der über eine serielle Verbindung ankommt; jede Verbindung
 Projekt, dem die Verbindung zugeordnet ist, sonst im System-Projekt
 `Unknown`; Zuordnung und Routing stehen in [[spec_rest_geraete]]. Der Parser
 setzt kein bestimmtes Format voraus: Was er nicht erkennt, wird als
-Rohtext ohne Level gespeichert, nie verworfen. Das Zeilenformat gehört zum
+Rohtext ohne Level gespeichert; verworfen werden nur leere Zeilen
+([[#Zeilen bilden]]). Das Zeilenformat gehört zum
 über die App-Version versionierten Vertrag ([[spec_rest#Versionierung]]).
 
 ## Vertrag
@@ -30,6 +31,11 @@ Rohtext ohne Level gespeichert, nie verworfen. Das Zeilenformat gehört zum
 - Kommt eine angefangene Zeile **länger als 200 ms** nicht weiter, wird sie
   als Teilzeile abgeschlossen (Prompts ohne Zeilenende, abgebrochene
   Ausgaben). Das Feld `partial` ist dann `true`.
+- **Leere Zeilen** (nach Entfernen von `\r` bleibt nichts übrig) werden
+  verworfen: Sie werden nicht gespeichert, bekommen keine `id` und haben keinen
+  Einfluss auf die Sitzungserkennung. Das gilt auch für Teilzeilen und für
+  leere Zeilen aus `Serial.println()`. Eine leere **Lib-Zeile** (Farbe,
+  `<millis> ] `, kein Text) ist nicht leer und wird gespeichert.
 
 ### Format der NexLogMonitor-Lib
 
@@ -63,6 +69,26 @@ Die Farbe `<c>` bestimmt das Level:
 - Eine Zeile ohne erkannte Lib-Farbe hat das Level `raw`
   (`Serial.print`, ROM-Bootloader, fremde Bibliotheken).
 
+#### Fremdtext vor einer Lib-Zeile
+
+Hängt sich eine Lib-Zeile an Text ohne Zeilenende an (ROM-Ausgabe mit 74880
+Baud, die bei 115200 Baud als Müll ankommt; `Serial.print` ohne Zeilenende;
+Firmware ohne den Umbruch vor dem Boot-Marker, s. [[spec_lib]]), steht sie
+nicht am Zeilenanfang und wäre `raw`. Deshalb gilt:
+
+- Ist eine Zeile **keine** Lib-Zeile, enthält aber an einer Position größer 0
+  die exakte Lib-Sequenz `ESC[0;3<c>m<millis> ] ` oder `ESC[3<c>m<millis> ] `
+  mit `<c>` ∈ {1, 2, 4, 7}, wird sie dort **einmal** geteilt (erster Treffer,
+  auf Byte-Ebene).
+- Der Fremdtext davor wird eine eigene `raw`-Zeile (mit `rst:0x`-Prüfung für
+  `rom_reset`, abschließendes `\r` entfernt, `partial: false`).
+- Der Rest wird wie jede Zeile ausgewertet — Level, `device_ms`, Boot-Marker
+  und `millis_jump` — und hat das `partial` der Originalzeile.
+- Beide Teile bekommen eigene `id`s in Empfangsreihenfolge; `raw` enthält
+  jeweils nur den eigenen Teil.
+- Andere Farben (z. B. `ESC[0;35m`) lösen keine Teilung aus; die Zeile bleibt
+  `raw`.
+
 ### Felder einer Zeile
 
 | Feld | Inhalt |
@@ -89,7 +115,10 @@ Sitzung beginnt (Grund in Klammern, Feld `reason` der Sitzung), wenn
 3. der Boot-Marker der Lib ankommt (`boot_marker`): eine Lib-Zeile mit Level
    `info` und dem Text `#NEXLOG BOOT reason=<grund>`, wobei `<grund>` der
    Wert von `esp_reset_reason()` ist. Der Grund wird als `boot_reason` an
-   der Sitzung gespeichert,
+   der Sitzung gespeichert. Die Lib schreibt vor dem Marker einmal `\r\n`
+   direkt aufs Gerät ([[spec_lib#Boot-Marker]]), damit er am Zeilenanfang
+   steht; steht er trotzdem hinter Fremdtext ohne Zeilenende, wird er per
+   Teilung erkannt (s. o.),
 4. `device_ms` gegenüber der vorigen Lib-Zeile um **mehr als 1000 ms**
    zurückspringt (`millis_jump`), oder
 5. der Verlauf des Projekts bei offener Verbindung gelöscht wird (`clear`,

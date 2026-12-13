@@ -79,6 +79,25 @@ def test_boot_marker_reason_stored(monitor: Monitor, store: Store, factory: Fake
     wait_until(lambda: "Session 2 started (boot_marker, reason=ESP_RST_PANIC)" in _texts(monitor, "system"))
 
 
+def test_garbage_before_boot_marker_is_split(monitor: Monitor, store: Store, factory: FakeFactory) -> None:
+    """ROM-Müll ohne Zeilenende direkt vor dem Marker: zwei Zeilen, Sitzung ``boot_marker``."""
+    factory.port("COM3").inject(
+        b"x\xff\xfe\x00SH\xfe\x1b[0;32m21 ] #NEXLOG BOOT reason=ESP_RST_POWERON\r\n"
+    )
+    wait_until(lambda: monitor.status()["session"] == 2)
+    sess = store.get_session(monitor.project_id, 2)
+    assert sess["reason"] == "boot_marker" and sess["boot_reason"] == "ESP_RST_POWERON"
+    flt = LineFilter(project=monitor.project_id, sources=("device",))
+    wait_until(lambda: len(store.query_lines(flt, last=1000)[0]) == 2)
+    garbage, marker = store.query_lines(flt, last=1000)[0]
+    assert garbage["id"] < marker["id"]
+    assert garbage["level"] == "raw" and garbage["session"] == 1
+    assert garbage["raw"] == "x��\x00SH�"
+    assert (marker["level"], marker["device_ms"], marker["session"]) == ("info", 21, 2)
+    assert marker["raw"] == "\x1b[0;32m21 ] #NEXLOG BOOT reason=ESP_RST_POWERON"
+    assert marker["text"] == "#NEXLOG BOOT reason=ESP_RST_POWERON"
+
+
 def test_partial_line_via_idle_tick(monitor: Monitor, factory: FakeFactory) -> None:
     factory.port("COM3").inject(b"prompt> ")
     wait_until(lambda: "prompt> " in _texts(monitor, "device"), timeout=2)

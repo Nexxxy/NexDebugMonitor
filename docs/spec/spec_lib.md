@@ -48,6 +48,32 @@ Referenz derselben debugMonitor-Version sein.
 `LogOut_ArduinoRS232.*`), `BUILD.bazel`, `ReadMe.md` und zusätzliche eigene
 Dateien. Sie sind projektspezifisch und dürfen je Projekt abweichen.
 
+### Boot-Marker
+
+Nur auf dem ESP32 (`__ESP32__`) schreibt `Log::setGlobalOutputDev()` beim
+ersten Aufruf mit einem Gerät den Boot-Marker als `info`-Zeile
+`#NEXLOG BOOT reason=<esp_reset_reason()>` ([[spec_protokoll#Sitzungen und Boot-Erkennung]]).
+Davor schreibt die Lib **genau einmal** `\r\n` direkt auf das Gerät — ohne
+Farbe und ohne Zeitstempel, nicht über das Lib-Zeilenformat. Eine offene
+Lib-Zeile gilt damit als beendet, und der Marker steht am Zeilenanfang, auch
+wenn davor Text ohne Zeilenende kam (der ROM-Bootloader sendet mit 74880 Baud;
+bei 115200 Baud kommt Müll ohne Zeilenende an).
+
+- Der Umbruch wird nur geschrieben, wenn auch der Marker geschrieben wird:
+  Ist der `info`-Kanal per Log-Level abgeschaltet, erscheinen beide nicht.
+- Spätere Aufrufe von `setGlobalOutputDev()` schreiben weder Umbruch noch
+  Marker.
+
+### Kompatibilität
+
+- **Firmware-Projekte** übernehmen den geänderten Kern byte-genau aus der
+  Referenz; `dbgmon lib check` meldet die Abweichung ([[spec_cli#Lib-Kern prüfen]]).
+- **Ältere Firmware** (ohne den Umbruch) funktioniert weiter: Der Daemon teilt
+  die Zeile vor dem Marker ([[spec_protokoll#Fremdtext vor einer Lib-Zeile]]),
+  die Boot-Erkennung bleibt auch dort robust.
+- **Neue Firmware mit älterem Daemon** erzeugt höchstens eine zusätzliche
+  leere `raw`-Zeile vor dem Marker.
+
 ### Pflicht fremder Projekte
 
 Ein Firmware-Projekt, das debugMonitor nutzt, gleicht seine Lib-Kopie mit der

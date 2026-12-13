@@ -117,8 +117,9 @@ namespace Log {
     #if defined(__ARDUINO__) || defined(__ESP32__)
         // Sets the device of all four channels. ESP32 only: the first call after
         // boot (with a device) then writes the boot marker as an info line
-        // "#NEXLOG BOOT reason=<esp_reset_reason(), e.g. ESP_RST_POWERON>";
-        // the debugMonitor detects the boot by it. Later calls write none.
+        // "#NEXLOG BOOT reason=<esp_reset_reason(), e.g. ESP_RST_POWERON>",
+        // preceded by a line break so that the marker starts at the beginning
+        // of a line; the debugMonitor detects the boot by it. Later calls write none.
         void setGlobalOutputDev(HardwareSerial* hwsHandle);
     #endif
 

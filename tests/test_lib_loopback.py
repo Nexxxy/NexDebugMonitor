@@ -149,10 +149,14 @@ def lib_output(host_program: HostProgram) -> bytes:
 
 
 def test_raw_bytes(lib_output: bytes) -> None:
-    """Zeilen enden mit ``\\r\\n`` (Arduino ``println``), Lib-Zeilen mit Farbe + ``<millis> ] ``."""
+    """Zeilen enden mit ``\\r\\n`` (Arduino ``println``), Lib-Zeilen mit Farbe + ``<millis> ] ``.
+
+    Vorweg steht der Umbruch vor dem Boot-Marker (eine leere Zeile, die der Parser verwirft).
+    """
     assert lib_output.endswith(b"\r\n") and b"\r\r\n" not in lib_output
-    assert lib_output.count(b"\n") == lib_output.count(b"\r\n") == len(EXPECTED)
-    lines = lib_output.decode("ascii").split("\r\n")[:-1]
+    assert lib_output.count(b"\n") == lib_output.count(b"\r\n") == len(EXPECTED) + 1
+    first, *lines = lib_output.decode("ascii").split("\r\n")[:-1]
+    assert first == ""
     for line, (level, ms, text) in zip(lines, EXPECTED, strict=True):
         if level == "raw":
             assert line == text
@@ -164,7 +168,16 @@ def test_raw_bytes(lib_output: bytes) -> None:
 
 def test_boot_marker_reason(host_program: HostProgram) -> None:
     out = host_program.run(str(ESP_RST_PANIC))
-    assert out.startswith(b"\x1b[0;32m5 ] #NEXLOG BOOT reason=ESP_RST_PANIC\r\n")
+    assert out.startswith(b"\r\n\x1b[0;32m5 ] #NEXLOG BOOT reason=ESP_RST_PANIC\r\n")
+
+
+def test_line_break_before_boot_marker(lib_output: bytes) -> None:
+    """Vor dem Marker genau ein ``\\r\\n`` (ohne Farbe/Zeitstempel), Umbruch + Marker nur einmal."""
+    marker = b"\x1b[0;32m5 ] #NEXLOG BOOT reason="
+    assert lib_output.count(marker) == 1
+    assert lib_output.count(b"\r\n" + marker) == 1
+    assert lib_output.startswith(b"\r\n" + marker)  # zweiter setGlobalOutputDev-Aufruf: nichts
+    assert not lib_output.startswith(b"\r\n\r\n")
 
 
 # ---------------------------------------------------------------- Parser direkt

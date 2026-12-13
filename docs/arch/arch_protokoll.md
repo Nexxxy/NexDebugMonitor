@@ -31,6 +31,10 @@ und Sitzungen sind je Verbindung getrennt ([[arch_verbindung_geraete]]).
 - Der Parser hält einen Byte-Puffer. `feed()` hängt Bytes an, schneidet bei
   jedem `\n` eine Zeile ab, entfernt ein folgendes `\r` und dekodiert als
   UTF-8 mit Ersatzzeichen für ungültige Bytes.
+- `_make` wertet jede abgeschnittene Zeile (auch Teilzeilen) aus und liefert
+  0, 1 oder 2 `ParsedLine`. Eine leere Zeile (nach Entfernen von `\r` nichts
+  übrig) liefert keine: Sie ändert keinen Parser-Zustand und bekommt keine
+  `id`.
 - Ein Rest ohne `\n` bleibt im Puffer; der Zeitpunkt des letzten Empfangs
   wird bei jedem `feed()` mit Rest neu gesetzt.
 - `tick()` schließt den Rest als Teilzeile (`partial: true`) ab, wenn der
@@ -51,6 +55,14 @@ error) zählen. Bei jeder anderen letzten Farbe oder ohne Farbe ist die
 Zeile `raw`, `device_ms` ist leer und der Text das gesamte ANSI-bereinigte
 Rohstück. `strip_ansi` entfernt CSI-Sequenzen und Zwei-Byte-Escapes; `raw`
 bleibt unverändert.
+
+Ist eine Zeile keine Lib-Zeile, sucht `_make` auf Byte-Ebene mit
+`_LIB_SEQ_RE` (`ESC[(0;)?3[1247]m<millis> ] `) die erste exakte Lib-Sequenz.
+Liegt sie an Position > 0, teilt `_make` die Zeile dort einmal: Der Fremdtext
+davor läuft rekursiv durch `_make` (`partial=False`; leer entfällt, eine
+Lib-Sequenz kommt darin nicht mehr vor), der Rest durch `_make_one` mit dem
+`partial` der Originalzeile. Beide Teile durchlaufen die Boot-Erkennung unten
+getrennt und in Empfangsreihenfolge. Andere Farben lösen keine Teilung aus.
 
 ## Boot-Erkennung
 

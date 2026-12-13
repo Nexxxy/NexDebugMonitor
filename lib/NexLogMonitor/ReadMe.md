@@ -54,8 +54,11 @@ Log::info << "Zähler " << 42 << Log::endd;
 Auf dem ESP32 schreibt `Log::setGlobalOutputDev()` beim ersten Aufruf mit einem Gerät
 einmal pro Boot als erste Zeile im info-Kanal den Boot-Marker
 `#NEXLOG BOOT reason=<ESP_RST_*>` (Name des Werts von `esp_reset_reason()`, z. B.
-`ESP_RST_POWERON`). Der debugMonitor erkennt daran den Boot und den Reset-Grund. Ist
-der info-Kanal per Log-Level abgeschaltet, erscheint kein Marker. Firmware loggt nur
+`ESP_RST_POWERON`). Der debugMonitor erkennt daran den Boot und den Reset-Grund. Vor
+dem Marker schreibt die Lib einmal `\r\n` direkt aufs Gerät, damit der Marker am
+Zeilenanfang steht, auch wenn davor Text ohne Zeilenende kam (z. B. die ROM-Meldung
+des ESP32 mit 74880 Baud, die bei 115200 Baud als Müll ankommt). Ist der info-Kanal
+per Log-Level abgeschaltet, erscheinen weder Umbruch noch Marker. Firmware loggt nur
 über diese Lib, kein `Serial.print`: Nur ihre Zeilen tragen Level und Zeitstempel.
 
 `endd` beendet die Zeile an jeder Position. Ein `"\r\n"` im Text ist nur Text und
