@@ -36,7 +36,7 @@ den Port, nicht das Projekt; kennt ein Werkzeug das Projekt (z. B. aus
 |---|---|---|
 | `timeout_s` | Dauer des Lease, 1–3600 | `120` |
 | `port` | der freizugebende Port (Vergleich ohne Beachtung der Schreibweise) | mit `project`: der eingetragene Port des Projekts |
-| `force_flash` | nur mit `project`: ein Board, das einem anderen Projekt gehört, trotzdem dem anfragenden Projekt zuordnen und freigeben. Ohne `project` hat das Feld keine Wirkung. **Nur nach Rückfrage beim Nutzer, nie als Standardweg.** | `false` |
+| `force_flash` | nur mit `project`: ein Board, das nur für andere Projekte eingetragen ist, zusätzlich für das anfragende Projekt eintragen, zuordnen und freigeben ([[spec_rest_geraete#Geräte und Projekte]]). Ohne `project` hat das Feld keine Wirkung. **Nur nach Rückfrage beim Nutzer, nie als Standardweg.** | `false` |
 
 ### Mit `project` (Flash-Schutz)
 
@@ -52,16 +52,23 @@ den Port, nicht das Projekt; kennt ein Werkzeug das Projekt (z. B. aus
    nur „kein ESP32“), gibt der Daemon **ohne Schutz** frei, statt mit 500 zu
    antworten — ein 500 ließe den Flash-Hook den Monitor als „nicht da“
    behandeln und in einen offenen Port flashen.
-3. Gehört die MAC einem anderen Projekt: 409 `device_owned` mit `held_by`
-   und `mac`; nichts wird freigegeben.
-4. Mit `force_flash: true` wandert das Gerät zum anfragenden Projekt
-   (`system`-Zeilen in beiden Projekten, das alte Projekt bekommt
-   `device_left`), dann folgt die Freigabe.
-5. Ist die MAC unbekannt, wird das Gerät beim anfragenden Projekt
-   eingetragen, dann folgt die Freigabe.
-6. Ist die Identität `failed` (kein ESP32), gibt der Daemon ohne Schutz frei.
-7. Danach ist die Verbindung in jedem Fall dem anfragenden Projekt
-   zugeordnet (`assigned_by` `device` bzw. `flash`).
+3. Ist das Gerät für das anfragende Projekt eingetragen, folgt die
+   Freigabe ohne Rückfrage — auch wenn es zusätzlich für andere Projekte
+   eingetragen ist.
+4. Ist die MAC nur für andere Projekte eingetragen: 409 `device_owned` mit
+   `held_by`, `projects` und `mac` ([[spec_rest#Fehlerformat]]); nichts wird
+   freigegeben.
+5. Mit `force_flash: true` trägt der Daemon das Gerät **zusätzlich** für das
+   anfragende Projekt ein (die anderen Projekte behalten es), dann folgt die
+   Freigabe. War die Verbindung einem anderen Projekt zugeordnet, wechselt
+   sie wie bei jeder Zuordnung (`system`-Zeilen in beiden Projekten, das
+   alte bekommt `device_left`).
+6. Ist die MAC für kein Projekt eingetragen, wird das Gerät für das
+   anfragende Projekt eingetragen, dann folgt die Freigabe.
+7. Ist die Identität `failed` (kein ESP32), gibt der Daemon ohne Schutz frei.
+8. Danach ist die Verbindung in jedem Fall dem anfragenden Projekt
+   zugeordnet (`assigned_by` `device` bzw. `flash`), und es ist das letzte
+   Projekt der MAC.
 
 ### Nur mit `port`
 
@@ -85,7 +92,8 @@ System-Projekt), das den Port einträgt. Trägt kein Projekt den Port ein, ist
   `forced` ist `false`.
 - `mac` ist die Identität der Verbindung zum Zeitpunkt der Freigabe, sonst
   `null`.
-- `forced` ist `true`, wenn ein Gerät per `force_flash` umgehängt wurde.
+- `forced` ist `true`, wenn per `force_flash` eine neue Kombination Gerät ↔
+  Projekt eingetragen wurde.
 
 Das Lese-Timeout der Clients beträgt 45 s, weil das Identifizieren (bis
 20 s) und das Schließen des Ports zusammen länger dauern können.
@@ -100,12 +108,13 @@ Freigabe beenden, Port wieder öffnen. Angegeben wird das Projekt
 (Query-Parameter `project`, dessen eingetragener Port) oder der Port im Body
 `{ "port": "…" }`. Sind beide angegeben, gilt `port`: So bekommt ein Flash
 auf einen anderen als den im Projekt eingetragenen Port den richtigen Port
-zurück. Im Zustand `connected` oder `connecting` ohne Wirkung; mit nur
-`project` und ohne eingetragenen Port 409 `no_port_configured`.
+zurück. Im Zustand `connected`, `standby` oder `connecting` ohne Wirkung; mit
+nur `project` und ohne eingetragenen Port 409 `no_port_configured`.
 
 **Response 200:** `Project` — bei `project` das angegebene Projekt, nur mit
 `port` das Projekt der Verbindung ([[spec_rest_geraete#Zuordnung]]). Der
-Zustand ist danach `connected` oder, wenn der Port noch belegt ist,
+Zustand ist danach `connected` (bzw. `standby`, [[spec_rest#Port-Zustände]])
+oder, wenn der Port noch belegt ist,
 `connecting`.
 **Fehler:** 400 `invalid_param`, 404 `not_found`, 409 `no_port_configured`
 
@@ -128,9 +137,10 @@ sich das Skript wie ohne Hook.
    `{"port": "<Flash-Port>", "timeout_s": 120}` und **0,5 s
    Verbindungs-Timeout**; das Lese-Timeout beträgt mindestens 45 s. Nur mit
    `project` greift der Flash-Schutz.
-   - Antwortet der Daemon mit 409 `device_owned`, gehört das Board einem
-     anderen Projekt: **nicht flashen**, eine Meldung ausgeben (Board gehört
-     Projekt X) und abbrechen; `force_flash` nur nach Rückfrage beim Nutzer.
+   - Antwortet der Daemon mit 409 `device_owned`, ist das Board nur für
+     andere Projekte eingetragen: **nicht flashen**, eine Meldung ausgeben
+     (Board ist für Projekt(e) X eingetragen) und abbrechen; `force_flash`
+     (trägt zusätzlich ein) nur nach Rückfrage beim Nutzer.
    - Antwortet er mit 404 `not_found` (er kennt das Projekt nicht), wiederholt
      der Hook das `release` **einmal ohne `project`**, nur mit dem Port, und
      gibt dazu einen Hinweis aus (ohne Flash-Schutz; das Projekt ist dem
@@ -175,11 +185,13 @@ Ergänzungen für Flash-Werkzeuge:
 
 Board des Projekts (Query-Parameter `project`, **Pflicht**) zurücksetzen:
 RTS für 100 ms aktiv (zieht bei ESP32-Boards mit Auto-Reset-Schaltung EN auf
-low). Startet über die Boot-Erkennung eine neue Sitzung des Projekts. Ist die
-Verbindung des eingetragenen Ports einem anderen Projekt zugeordnet, ist
-die Antwort 409 `device_owned`.
+low). Startet über die Boot-Erkennung eine neue Sitzung des Projekts. Steht
+das Projekt im Zustand `standby` (die Verbindung ist einem anderen Projekt
+zugeordnet bzw. keinem, während mehrere Projekte den Port eintragen,
+[[spec_rest#Port-Zustände]]), setzt der Daemon nichts zurück:
+409 `port_not_connected`.
 
 **Request:** kein Body
 
 **Response 200:** `Project` · **Fehler:** 400 `invalid_param`,
-404 `not_found`, 409 `port_not_connected`, 409 `device_owned`
+404 `not_found`, 409 `port_not_connected`

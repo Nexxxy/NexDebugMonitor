@@ -4,9 +4,12 @@ Alle Projekte teilen sich eine Datei. Die Zeilen-``id`` ist global (eine
 AUTOINCREMENT-Folge über alle Projekte); Sitzungsnummern zählen je Projekt ab 1.
 
 Geräte (Tabelle ``devices``) sind Boards, identifiziert über ihre normalisierte MAC
-(``aa:bb:cc:dd:ee:ff``); jedes gehört genau einem Projekt. Löschen des Projekts löscht
-seine Geräte, Umschlüsseln nimmt sie mit, ``clear`` lässt sie unberührt. Die
-Schreibverbindung prüft Fremdschlüssel (``PRAGMA foreign_keys``).
+(``aa:bb:cc:dd:ee:ff``). Für welche Projekte ein Gerät eingetragen ist, steht in
+``device_projects`` (eine Zeile je Kombination, mit ``added`` und ``last_used``); ein Gerät
+hat immer mindestens einen Eintrag. Das **letzte Projekt** ist der Eintrag mit dem
+jüngsten ``last_used``. Löschen eines Projekts trägt seine Geräte aus (ein Gerät ohne
+weitere Einträge wird gelöscht), Umschlüsseln nimmt die Einträge mit, ``clear`` lässt sie
+unberührt. Die Schreibverbindung prüft Fremdschlüssel (``PRAGMA foreign_keys``).
 
 Schreibzugriffe laufen über eine Verbindung unter einer Sperre (Lese-Threads der Ports,
 API-Threads). Lesezugriffe öffnen je Abfrage eine eigene Verbindung; im WAL-Modus
@@ -14,8 +17,10 @@ blockieren sie den Schreiber nicht.
 
 Schema-Version über ``PRAGMA user_version``: 0 mit Tabelle ``lines`` ist der Stand vor
 den Projekten (v1), 2 der Stand ohne ``sessions.end_reason``, 3 der Stand ohne
-``devices``; alle werden beim Öffnen in einer Transaktion auf die aktuelle Version (4)
-gebracht.
+``devices``, 4 der Stand mit genau einem Projekt je Gerät (``devices.project_id``); alle
+werden beim Öffnen in einer Transaktion auf die aktuelle Version (5) gebracht. v4 → v5:
+jedes Gerät bekommt einen Eintrag für sein bisheriges Projekt (``added`` = ``first_seen``,
+``last_used`` = ``last_seen``).
 
 System-Projekt ``Unknown`` (``UNKNOWN_ID``, ``UNKNOWN_NAME``): ein Datensatz, den das
 Öffnen anlegt, falls er fehlt (kein Schema-Wechsel). Dabei wird einmalig aufgeräumt: Ein
@@ -58,7 +63,7 @@ from .parser import ALL_LEVELS
 
 SOURCES = ("device", "host", "system")
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DEFAULT_BAUD = 115200
 DEFAULT_PROJECT = "default"
 
@@ -91,7 +96,6 @@ LATEST = _Latest.LATEST
 _DEVICES_TABLE = """
 CREATE TABLE devices (
     mac        TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL REFERENCES projects(id) ON UPDATE CASCADE ON DELETE CASCADE,
     label      TEXT,
     chip       TEXT,
     first_seen TEXT NOT NULL,
@@ -99,7 +103,17 @@ CREATE TABLE devices (
 )
 """
 
-_DEVICES_INDEX = "CREATE INDEX devices_project ON devices(project_id, mac)"
+_DEVICE_PROJECTS_TABLE = """
+CREATE TABLE device_projects (
+    mac        TEXT NOT NULL REFERENCES devices(mac) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON UPDATE CASCADE ON DELETE CASCADE,
+    added      TEXT NOT NULL,
+    last_used  TEXT NOT NULL,
+    PRIMARY KEY (mac, project_id)
+)
+"""
+
+_DEVICES_INDEX = "CREATE INDEX device_projects_project ON device_projects(project_id, mac)"
 
 _TABLES = f"""
 CREATE TABLE projects (
@@ -140,7 +154,8 @@ CREATE TABLE sessions (
     end_reason  TEXT,
     PRIMARY KEY (project, session)
 );
-{_DEVICES_TABLE}
+{_DEVICES_TABLE};
+{_DEVICE_PROJECTS_TABLE}
 """
 
 _INDEXES = f"""
@@ -158,7 +173,11 @@ _SESSION_DATA_COLS = (
     " n_debug, n_info, n_warn, n_error, n_raw"
 )
 _PROJECT_COLS = "id, name, port, baud, created"
-_DEVICE_COLS = "mac, project_id, label, chip, first_seen, last_seen"
+_DEVICE_COLS = "mac, label, chip, first_seen, last_seen"
+# Einträge eines Geräts: das letzte Projekt zuerst (bei gleichem last_used der jüngere Eintrag)
+_ENTRY_ORDER = "ORDER BY last_used DESC, rowid DESC"
+_ENTRY_COLS = "mac, project_id, added, last_used"
+_DELETE_ORPHAN_DEVICES = "DELETE FROM devices WHERE mac NOT IN (SELECT mac FROM device_projects)"
 
 
 class SchemaError(Exception):
@@ -305,9 +324,22 @@ def _row_to_project(row: Sequence[Any]) -> dict[str, Any]:
     return {"id": row[0], "name": row[1], "port": row[2], "baud": row[3], "created": row[4]}
 
 
-def _row_to_device(row: Sequence[Any]) -> dict[str, Any]:
-    keys = ("mac", "project_id", "label", "chip", "first_seen", "last_seen")
-    return dict(zip(keys, row, strict=True))
+def _row_to_device(row: Sequence[Any], entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Gerät mit seinen Einträgen (``projects``, das letzte Projekt zuerst); ``project_id``
+    ist das letzte Projekt (``None`` nur, falls ein Gerät keinen Eintrag hat)."""
+    keys = ("mac", "label", "chip", "first_seen", "last_seen")
+    device = dict(zip(keys, row, strict=True))
+    device["projects"] = entries
+    device["project_id"] = entries[0]["project_id"] if entries else None
+    return device
+
+
+def _entries_by_mac(rows: Sequence[Sequence[Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Zeilen ``(mac, project_id, added, last_used)`` (schon sortiert) je MAC gruppieren."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    for mac, project_id, added, last_used in rows:
+        out.setdefault(mac, []).append({"project_id": project_id, "added": added, "last_used": last_used})
+    return out
 
 
 def _project_fields(
@@ -365,7 +397,7 @@ class Store:
     # ------------------------------------------------------------------ Schema
 
     def _ensure_schema(self) -> None:
-        """Frische DB anlegen bzw. v1/v2/v3 migrieren — jeweils in einer Transaktion, idempotent."""
+        """Frische DB anlegen bzw. v1–v4 migrieren — jeweils in einer Transaktion, idempotent."""
         db = self._db
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -380,10 +412,14 @@ class Store:
             if version == 2:  # v2 → v3: Sitzungsende ohne Nachfolgerin
                 db.execute("ALTER TABLE sessions ADD COLUMN end_reason TEXT")
                 version = 3
-            if version == 3:  # v3 → v4: Geräte (Boards per MAC)
+            if version == 3:  # v3 → v5: Geräte (Boards per MAC) samt Projekt-Einträgen
                 db.execute(_DEVICES_TABLE)
+                db.execute(_DEVICE_PROJECTS_TABLE)
                 db.execute(_DEVICES_INDEX)
-                version = 4
+                version = SCHEMA_VERSION
+            if version == 4:  # v4 → v5: ein Gerät kann für mehrere Projekte eingetragen sein
+                self._migrate_v4()
+                version = SCHEMA_VERSION
             if version != SCHEMA_VERSION:
                 raise SchemaError(
                     f"{self.path}: unknown schema version {found} (expected {SCHEMA_VERSION})"
@@ -432,14 +468,14 @@ class Store:
             raise
 
     def _move_project_rows(self, old_id: str, new_id: str) -> None:
-        """Zeilen, Sitzungen und Geräte auf die neue Projekt-``id`` umhängen, nachdem der
-        Projekt-Datensatz sie bekommen hat (Transaktion des Aufrufers)."""
+        """Zeilen, Sitzungen und Geräte-Einträge auf die neue Projekt-``id`` umhängen, nachdem
+        der Projekt-Datensatz sie bekommen hat (Transaktion des Aufrufers)."""
         db = self._db
         db.execute("UPDATE lines SET project = ? WHERE project = ?", (new_id, old_id))
         db.execute("UPDATE sessions SET project = ? WHERE project = ?", (new_id, old_id))
-        # ON UPDATE CASCADE hat die Geräte schon umgehängt; explizit, falls die
+        # ON UPDATE CASCADE hat die Einträge schon umgehängt; explizit, falls die
         # Fremdschlüsselprüfung einmal aus ist
-        db.execute("UPDATE devices SET project_id = ? WHERE project_id = ?", (new_id, old_id))
+        db.execute("UPDATE device_projects SET project_id = ? WHERE project_id = ?", (new_id, old_id))
 
     def _has_table(self, name: str) -> bool:
         row = self._db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,))
@@ -499,6 +535,31 @@ class Store:
             db.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('lines', ?)", (seq,))
         for stmt in _statements(_INDEXES):
             db.execute(stmt)
+
+    def _migrate_v4(self) -> None:
+        """v4 (``devices.project_id``) → v5 (``device_projects``), in der Transaktion von
+        ``_ensure_schema``.
+
+        Die alte Tabelle wird zuerst umbenannt: So verweist ``device_projects`` auf die neue
+        ``devices``, und das Löschen der alten Tabelle löst kein ``ON DELETE CASCADE`` aus.
+        """
+        db = self._db
+        db.execute("DROP INDEX IF EXISTS devices_project")
+        db.execute("ALTER TABLE devices RENAME TO devices_v4")
+        db.execute(_DEVICES_TABLE)
+        db.execute(_DEVICE_PROJECTS_TABLE)
+        db.execute(
+            f"INSERT INTO devices ({_DEVICE_COLS}) SELECT {_DEVICE_COLS} FROM devices_v4 ORDER BY rowid"
+        )
+        db.execute(
+            "INSERT INTO device_projects (mac, project_id, added, last_used)"
+            " SELECT mac, project_id, first_seen, last_seen FROM devices_v4"
+            " WHERE project_id IN (SELECT id FROM projects) ORDER BY rowid"
+        )
+        db.execute("DROP TABLE devices_v4")
+        # ein Gerät ohne Projekt (nur bei ausgeschalteter Fremdschlüsselprüfung möglich) entfällt
+        db.execute(_DELETE_ORPHAN_DEVICES)
+        db.execute(_DEVICES_INDEX)
 
     def _load_last_id(self) -> int:
         """Höchste je vergebene Zeilen-id (auch wenn die Zeile gelöscht wurde)."""
@@ -598,7 +659,8 @@ class Store:
         baud: int | None = None,
         clear_port: bool = False,
     ) -> dict[str, Any] | None:
-        """Projekt samt Zeilen, Sitzungen und Geräten auf ``new_id`` umstellen — eine Transaktion.
+        """Projekt samt Zeilen, Sitzungen und Geräte-Einträgen auf ``new_id`` umstellen — eine
+        Transaktion.
 
         ``name``/``port``/``baud`` (sofern nicht ``None``) und ``clear_port`` gelten in
         derselben Transaktion. ``None``, wenn es das Projekt
@@ -642,42 +704,75 @@ class Store:
         return n_lines, n_sessions
 
     def delete_project(self, project: str) -> bool:
-        """Projekt samt Zeilen, Sitzungen und Geräten löschen; ``False``, wenn es das Projekt nicht gab.
+        """Projekt samt Zeilen und Sitzungen löschen und seine Geräte austragen (ein Gerät ohne
+        weitere Einträge wird gelöscht); ``False``, wenn es das Projekt nicht gab.
 
         ``SystemProjectError`` für ``Unknown``.
         """
         _check_not_system(project)
+        db = self._db
         with self._lock:
-            self._db.execute("DELETE FROM lines WHERE project = ?", (project,))
-            self._db.execute("DELETE FROM sessions WHERE project = ?", (project,))
-            self._db.execute("DELETE FROM devices WHERE project_id = ?", (project,))
-            found = self._db.execute("DELETE FROM projects WHERE id = ?", (project,)).rowcount > 0
-            self._db.commit()
+            try:
+                db.execute("DELETE FROM lines WHERE project = ?", (project,))
+                db.execute("DELETE FROM sessions WHERE project = ?", (project,))
+                db.execute("DELETE FROM device_projects WHERE project_id = ?", (project,))
+                db.execute(_DELETE_ORPHAN_DEVICES)
+                found = db.execute("DELETE FROM projects WHERE id = ?", (project,)).rowcount > 0
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
             self._sessions.pop(project, None)
         return found
 
     # ------------------------------------------------------------------ Geräte
 
     def list_devices(self, project_id: str | None = None) -> list[dict[str, Any]]:
-        """Geräte (alle bzw. die eines Projekts), nach Projekt (Reihenfolge wie ``list_projects``),
-        dann nach ``mac``."""
-        where, args = ("WHERE d.project_id = ?", (project_id,)) if project_id is not None else ("", ())
-        cols = ", ".join(f"d.{c.strip()}" for c in _DEVICE_COLS.split(","))
+        """Geräte samt Einträgen (Form wie ``get_device``).
+
+        Ohne ``project_id`` alle, nach ihrem letzten Projekt (Reihenfolge wie
+        ``list_projects``), dann nach ``mac``; mit ``project_id`` die Geräte, die für dieses
+        Projekt eingetragen sind (auch wenn es nicht ihr letztes ist), nach ``mac``.
+        """
         with self._reader() as conn:
-            rows = conn.execute(
-                f"SELECT {cols} FROM devices d LEFT JOIN projects p ON p.id = d.project_id {where}"
-                " ORDER BY p.created, p.rowid, d.project_id, d.mac",
-                args,
-            ).fetchall()
-        return [_row_to_device(r) for r in rows]
+            if project_id is None:
+                rows = conn.execute(f"SELECT {_DEVICE_COLS} FROM devices ORDER BY mac").fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT {_DEVICE_COLS} FROM devices WHERE mac IN"
+                    " (SELECT mac FROM device_projects WHERE project_id = ?) ORDER BY mac",
+                    (project_id,),
+                ).fetchall()
+            entries = _entries_by_mac(
+                conn.execute(f"SELECT {_ENTRY_COLS} FROM device_projects {_ENTRY_ORDER}").fetchall()
+            )
+            order = {
+                r[0]: i
+                for i, r in enumerate(
+                    conn.execute("SELECT id FROM projects ORDER BY id <> ?, created, rowid", (UNKNOWN_ID,))
+                )
+            }
+        devices = [_row_to_device(r, entries.get(r[0], [])) for r in rows]
+        if project_id is None:
+            devices.sort(key=lambda d: (order.get(d["project_id"], len(order)), d["mac"]))
+        return devices
 
     def get_device(self, mac: str) -> dict[str, Any] | None:
-        """Gerät zur MAC (jedes Format nach ``normalize_mac``; sonst ``ValueError``)."""
+        """Gerät zur MAC (jedes Format nach ``normalize_mac``; sonst ``ValueError``).
+
+        ``{mac, label, chip, first_seen, last_seen, projects, project_id}``: ``projects`` sind
+        die Einträge ``{project_id, added, last_used}``, das letzte Projekt zuerst;
+        ``project_id`` ist das letzte Projekt.
+        """
+        mac = normalize_mac(mac)
         with self._reader() as conn:
-            row = conn.execute(
-                f"SELECT {_DEVICE_COLS} FROM devices WHERE mac = ?", (normalize_mac(mac),)
-            ).fetchone()
-        return _row_to_device(row) if row else None
+            row = conn.execute(f"SELECT {_DEVICE_COLS} FROM devices WHERE mac = ?", (mac,)).fetchone()
+            if row is None:
+                return None
+            rows = conn.execute(
+                f"SELECT {_ENTRY_COLS} FROM device_projects WHERE mac = ? {_ENTRY_ORDER}", (mac,)
+            ).fetchall()
+        return _row_to_device(row, _entries_by_mac(rows).get(mac, []))
 
     def upsert_device(
         self,
@@ -686,32 +781,39 @@ class Store:
         label: str | None | _Keep = KEEP,
         chip: str | None | _Keep = KEEP,
     ) -> tuple[dict[str, Any], bool]:
-        """Gerät anlegen oder ändern (Besitzer ``project_id``); liefert ``(gerät, angelegt)``.
+        """Gerät für ``project_id`` eintragen bzw. ändern; liefert ``(gerät, angelegt)``.
 
-        ``label``/``chip``: ``KEEP`` lässt das Feld unverändert (beim Anlegen ``NULL``),
-        ``None`` setzt es auf ``NULL``. Beim Anlegen sind ``first_seen`` und ``last_seen``
-        jetzt; Ändern lässt beide unverändert. ``ValueError`` bei ungültiger MAC,
-        ``sqlite3.IntegrityError`` (nichts geändert) bei unbekanntem Projekt.
+        Fehlt das Gerät, wird es angelegt (``first_seen`` und ``last_seen`` jetzt). Fehlt der
+        Eintrag ``(mac, project_id)``, entsteht er mit ``added`` = ``last_used`` = jetzt — das
+        Projekt ist damit das letzte. Ein vorhandener Eintrag bleibt unverändert (``last_used``
+        setzt ``touch_device``). ``label``/``chip``: ``KEEP`` lässt das Feld unverändert (beim
+        Anlegen ``NULL``), ``None`` setzt es auf ``NULL``. ``angelegt`` heißt: das Gerät war
+        neu. ``ValueError`` bei ungültiger MAC, ``sqlite3.IntegrityError`` (nichts geändert)
+        bei unbekanntem Projekt.
         """
         mac = normalize_mac(mac)
-        fields: dict[str, Any] = {"project_id": project_id}
+        fields: dict[str, Any] = {}
         if label is not KEEP:
             fields["label"] = label
         if chip is not KEEP:
             fields["chip"] = chip
         db = self._db
+        now = iso(now_local())
         with self._lock:
             try:
                 exists = db.execute("SELECT 1 FROM devices WHERE mac = ?", (mac,)).fetchone() is not None
-                if exists:
+                if not exists:
+                    db.execute(
+                        f"INSERT INTO devices ({_DEVICE_COLS}) VALUES (?, ?, ?, ?, ?)",
+                        (mac, fields.get("label"), fields.get("chip"), now, now),
+                    )
+                elif fields:
                     assignments = ", ".join(f"{k} = ?" for k in fields)
                     db.execute(f"UPDATE devices SET {assignments} WHERE mac = ?", (*fields.values(), mac))
-                else:
-                    now = iso(now_local())
-                    db.execute(
-                        f"INSERT INTO devices ({_DEVICE_COLS}) VALUES (?, ?, ?, ?, ?, ?)",
-                        (mac, project_id, fields.get("label"), fields.get("chip"), now, now),
-                    )
+                db.execute(
+                    f"INSERT OR IGNORE INTO device_projects ({_ENTRY_COLS}) VALUES (?, ?, ?, ?)",
+                    (mac, project_id, now, now),
+                )
                 db.commit()
             except BaseException:
                 db.rollback()
@@ -720,23 +822,52 @@ class Store:
         assert device is not None
         return device, not exists
 
-    def touch_device(self, mac: str, chip: str | None = None) -> bool:
-        """``last_seen`` auf jetzt setzen, ``chip`` nur wenn angegeben; ``False`` bei unbekannter MAC."""
+    def touch_device(self, mac: str, chip: str | None = None, project_id: str | None = None) -> bool:
+        """``last_seen`` auf jetzt setzen, ``chip`` nur wenn angegeben; mit ``project_id`` auch
+        ``last_used`` dieses Eintrags (falls es ihn gibt — das Projekt wird so das letzte).
+        ``False`` bei unbekannter MAC."""
         mac = normalize_mac(mac)
+        now = iso(now_local())
         with self._lock:
             found = self._db.execute(
                 "UPDATE devices SET last_seen = ?, chip = COALESCE(?, chip) WHERE mac = ?",
-                (iso(now_local()), chip, mac),
+                (now, chip, mac),
             ).rowcount > 0
+            if found and project_id is not None:
+                self._db.execute(
+                    "UPDATE device_projects SET last_used = ? WHERE mac = ? AND project_id = ?",
+                    (now, mac, project_id),
+                )
             self._db.commit()
         return found
 
-    def delete_device(self, mac: str) -> bool:
-        """Gerät freigeben (löschen); ``False``, wenn es die MAC nicht gab."""
+    def delete_device(self, mac: str, project_id: str | None = None) -> bool:
+        """Gerät austragen bzw. ganz löschen.
+
+        Mit ``project_id`` nur den Eintrag ``(mac, project_id)``; war es der letzte, ist das
+        Gerät danach gelöscht. Ohne ``project_id`` das Gerät mit allen Einträgen. ``False``,
+        wenn es die MAC (bzw. den Eintrag) nicht gab.
+        """
         mac = normalize_mac(mac)
+        db = self._db
         with self._lock:
-            found = self._db.execute("DELETE FROM devices WHERE mac = ?", (mac,)).rowcount > 0
-            self._db.commit()
+            try:
+                if project_id is None:
+                    db.execute("DELETE FROM device_projects WHERE mac = ?", (mac,))
+                    found = db.execute("DELETE FROM devices WHERE mac = ?", (mac,)).rowcount > 0
+                else:
+                    found = db.execute(
+                        "DELETE FROM device_projects WHERE mac = ? AND project_id = ?", (mac, project_id)
+                    ).rowcount > 0
+                    db.execute(
+                        "DELETE FROM devices WHERE mac = ?"
+                        " AND NOT EXISTS (SELECT 1 FROM device_projects WHERE mac = ?)",
+                        (mac, mac),
+                    )
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
         return found
 
     # ------------------------------------------------------------------ Schreiben

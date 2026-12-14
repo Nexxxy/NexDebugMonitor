@@ -113,9 +113,9 @@ Sitzung beginnt (Grund in Klammern, Feld `reason` der Sitzung), wenn
    Lib-Format beginnt — nach Entfernen führender NUL-Zeichen, Leerzeichen
    und Tabs — mit `rst:0x`,
 3. der Boot-Marker der Lib ankommt (`boot_marker`): eine Lib-Zeile mit Level
-   `info` und dem Text `#NEXLOG BOOT reason=<grund>`, wobei `<grund>` der
-   Wert von `esp_reset_reason()` ist. Der Grund wird als `boot_reason` an
-   der Sitzung gespeichert. Die Lib schreibt vor dem Marker einmal `\r\n`
+   `info` und dem Text `#NEXLOG BOOT reason=<grund>[ project=<uuid>]`
+   (Format s. [[#Boot-Marker]]). Der Grund wird als `boot_reason` an der
+   Sitzung gespeichert. Die Lib schreibt vor dem Marker einmal `\r\n`
    direkt aufs Gerät ([[spec_lib#Boot-Marker]]), damit er am Zeilenanfang
    steht; steht er trotzdem hinter Fremdtext ohne Zeilenende, wird er per
    Teilung erkannt (s. o.),
@@ -145,6 +145,31 @@ Besonderheiten:
 Jeder Sitzungsbeginn erzeugt eine `system`-Zeile
 `Session <nr> started (<grund>[, reason=<boot_reason>])`; sie ist die erste
 Zeile der neuen Sitzung.
+
+#### Boot-Marker
+
+```
+#NEXLOG BOOT reason=<grund> project=<uuid>
+```
+
+- Der Marker ist der `text` einer Lib-Zeile mit Level `info`. Nach
+  `#NEXLOG BOOT ` folgen durch Leerzeichen getrennte Felder `key=value`;
+  Leerraum am Zeilenende zählt nicht.
+- `reason` ist **Pflicht**: der Name des Werts von `esp_reset_reason()`
+  (z. B. `ESP_RST_POWERON`). Fehlt `reason` oder ist der Wert leer, ist die
+  Zeile kein Marker. `boot_reason` der Sitzung ist genau dieser Wert, ohne
+  weitere Felder.
+- `project` ist **optional**: die Projekt-`id` der Firmware
+  ([[spec_cli#Projekt-Datei]]), eine UUID in kanonischer Form
+  `8-4-4-4-12` Hex-Ziffern. Groß-/Kleinschreibung ist egal; der Wert wird
+  kleingeschrieben. Ein `project`-Wert, der keine solche UUID ist, gilt als
+  fehlend — die Zeile bleibt ein gültiger Marker. Mit `project` ordnet der
+  Daemon die Verbindung diesem Projekt zu, sofern er es kennt
+  ([[spec_rest_geraete#Zuordnung]]).
+- Unbekannte weitere Felder und Teile ohne `=` werden ignoriert
+  (vorwärtskompatibel). Kommt ein Feld mehrfach vor, gilt das erste.
+- Die Reihenfolge der Felder ist frei; die Lib schreibt `reason` zuerst
+  ([[spec_lib#Boot-Marker]]).
 
 ### Zuordnung und Zähler
 

@@ -113,7 +113,7 @@ stehen in zwei Teil-Notes:
   Verlauf löschen (Clear), Daten einer älteren Datenbank.
 - [[howto_betrieb_geraete]] — Geräte und Verbindungen (`devices`, `identify`,
   `assign`, `device set`), das System-Projekt `Unknown`, Web-UI mit Popup
-  „Running ESP32 detected“, Geräteleiste und Rückfrage beim Umhängen.
+  „Running ESP32 detected“, Geräteleiste, Rückfrage beim Eintragen und Zustand `standby`.
 
 ## Daemon stoppen
 

@@ -19,7 +19,8 @@ Grenze, dann das Ereignis. Damit kommt ``cleared`` vor allen Zeilen der neuen Si
 Ports: eine Verbindung je Port (``Connection``, spec_rest_geraete); ``GET /api/status``
 nennt sie unter ``connections``. ``take_over`` gibt es nicht mehr (400).
 ``/api/connections*`` (Liste, ``identify``, ``assign``, ``dismiss``) und ``/api/devices*``
-(Liste, ``PUT``/``DELETE`` je MAC) sind daemonweit und rufen nur den ``ProjectManager``.
+(Liste, ``PUT``/``DELETE`` je MAC, ``DELETE`` optional mit ``project``) sind daemonweit und
+rufen nur den ``ProjectManager``.
 ``GET /api/handshake`` mit ``project`` liefert zusätzlich dessen ``Project``-Objekt.
 
 Beenden (``POST /api/shutdown``): je Projekt eine system-Zeile schreiben, antworten,
@@ -319,7 +320,7 @@ class MarkBody(BaseModel):
 class ReleaseBody(BaseModel):
     timeout_s: Annotated[float, Field(ge=1, le=3600)] = 120
     port: str | None = None
-    force_flash: bool = False  # nur mit project: fremdes Board umhängen (nur nach Rückfrage)
+    force_flash: bool = False  # nur mit project: Board zusätzlich eintragen (nur nach Rückfrage)
 
 
 class AcquireBody(BaseModel):
@@ -335,7 +336,7 @@ class PortBody(BaseModel):
 class AssignBody(BaseModel):
     port: str | None = None
     project: str | None = None
-    force: bool = False  # fremdes Gerät umhängen (nur nach Rückfrage beim Nutzer)
+    force: bool = False  # Gerät zusätzlich für dieses Projekt eintragen (nur nach Rückfrage)
 
 
 class DeviceBody(BaseModel):
@@ -343,7 +344,7 @@ class DeviceBody(BaseModel):
 
     project: str | None = None
     label: str | None = None
-    force: bool = False  # fremdes Gerät umhängen (nur nach Rückfrage beim Nutzer)
+    force: bool = False  # Gerät zusätzlich für dieses Projekt eintragen (nur nach Rückfrage)
 
     @property
     def label_value(self) -> Any:
@@ -581,8 +582,9 @@ def create_app(
         return device
 
     @app.delete("/api/devices/{mac}")
-    def delete_device(mac: str) -> dict[str, Any]:
-        manager.delete_device(mac)
+    def delete_device(mac: str, project: str | None = None) -> dict[str, Any]:
+        # mit project nur diese Kombination austragen, sonst das Gerät ganz
+        manager.delete_device(mac, project or None)
         return {"deleted": True}
 
     # ------------------------------------------------------------------ Projektverwaltung

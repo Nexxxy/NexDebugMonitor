@@ -10,6 +10,9 @@ Roh-Bytes auf stdout. Diese Bytes gehen
 - über einen echten ``loop://``-Port in einen ``ProjectManager``; geprüft wird über die
   REST-API (Level, ``device_ms``, Text, Sitzung mit Boot-Grund).
 
+Ein zweiter Build mit ``-DNEXLOG_PROJECT_ID="<uuid>"`` prüft das Feld ``project=`` im
+Boot-Marker.
+
 Compiler-Suche: ``DBGMON_CXX`` (Pfad oder Programmname), ``g++`` im ``PATH``,
 ``C:\\msys64\\ucrt64\\bin\\g++.exe``, ``G:\\programmierung\\msys2\\ucrt64\\bin\\g++.exe``. Ohne
 Compiler werden die Tests übersprungen. Das Compiler-Verzeichnis kommt beim Bauen und
@@ -47,6 +50,7 @@ CXX_CANDIDATES = [
 CXX_FLAGS = ["-std=gnu++17", "-Wall", "-Wextra", "-D__ESP32__", "-D__LOG_LEVEL_DEBUG"]
 
 ESP_RST_PANIC = 4  # esp_reset_reason_t (Reihenfolge wie in stubs/esp_system.h)
+PROJECT_ID = "9724747f-bb3f-462e-9ddf-e3cb56604ef1"  # Wert für -DNEXLOG_PROJECT_ID
 
 
 def _macro_line() -> int:
@@ -101,11 +105,11 @@ def _env(cxx: Path) -> dict[str, str]:
     return env
 
 
-def build_command(cxx: Path, exe: Path) -> list[str]:
+def build_command(cxx: Path, exe: Path, *extra_flags: str) -> list[str]:
     """Kommando für den Host-Build; läuft in ``tests/lib_host`` (``__FILE__`` = ``main.cpp``)."""
     sources = [str(LIB / name) for name in LIB_SOURCES]
     return [
-        str(cxx), *CXX_FLAGS, "-I", str(LIB), "-I", str(HOST / "stubs"),
+        str(cxx), *CXX_FLAGS, *extra_flags, "-I", str(LIB), "-I", str(HOST / "stubs"),
         "main.cpp", *sources, "-o", str(exe),
     ]
 
@@ -123,8 +127,7 @@ class HostProgram:
         return proc.stdout  # Roh-Bytes, keine Zeilenende-Umwandlung
 
 
-@pytest.fixture(scope="session")
-def host_program(tmp_path_factory) -> HostProgram:
+def build_host_program(tmp_path_factory, *extra_flags: str) -> HostProgram:
     cxx = find_compiler()
     if cxx is None:
         pytest.skip(
@@ -133,11 +136,22 @@ def host_program(tmp_path_factory) -> HostProgram:
         )
     exe = tmp_path_factory.mktemp("lib_host") / ("nexlog_host.exe" if os.name == "nt" else "nexlog_host")
     proc = subprocess.run(
-        build_command(cxx, exe), cwd=HOST, capture_output=True, text=True, env=_env(cxx),
+        build_command(cxx, exe, *extra_flags), cwd=HOST, capture_output=True, text=True, env=_env(cxx),
         timeout=300, check=False,
     )
     assert proc.returncode == 0, f"host build of the lib failed with {cxx}:\n{proc.stdout}\n{proc.stderr}"
     return HostProgram(cxx, exe)
+
+
+@pytest.fixture(scope="session")
+def host_program(tmp_path_factory) -> HostProgram:
+    return build_host_program(tmp_path_factory)
+
+
+@pytest.fixture(scope="session")
+def host_program_project(tmp_path_factory) -> HostProgram:
+    """Wie ``host_program``, gebaut mit ``NEXLOG_PROJECT_ID`` (String-Literal, Großbuchstaben)."""
+    return build_host_program(tmp_path_factory, f'-DNEXLOG_PROJECT_ID="{PROJECT_ID.upper()}"')
 
 
 @pytest.fixture(scope="session")
@@ -178,6 +192,28 @@ def test_line_break_before_boot_marker(lib_output: bytes) -> None:
     assert lib_output.count(b"\r\n" + marker) == 1
     assert lib_output.startswith(b"\r\n" + marker)  # zweiter setGlobalOutputDev-Aufruf: nichts
     assert not lib_output.startswith(b"\r\n\r\n")
+    assert b"project=" not in lib_output  # ohne NEXLOG_PROJECT_ID kein Feld project
+
+
+def test_boot_marker_with_project_id(host_program_project: HostProgram, lib_output: bytes) -> None:
+    """Mit ``-DNEXLOG_PROJECT_ID`` hängt der Kern `` project=<id>`` an; sonst bleibt alles gleich."""
+    out = host_program_project.run(str(ESP_RST_PANIC))
+    marker = f"\r\n\x1b[0;32m5 ] #NEXLOG BOOT reason=ESP_RST_PANIC project={PROJECT_ID.upper()}\r\n".encode()
+    assert out.startswith(marker)
+    assert out.count(b"#NEXLOG BOOT") == 1
+
+    out = host_program_project.run()
+    plain = b"\r\n\x1b[0;32m5 ] #NEXLOG BOOT reason=ESP_RST_POWERON\r\n"
+    assert out.split(b"\r\n", 2)[2] == lib_output.removeprefix(plain)  # alle weiteren Zeilen gleich
+
+    lines = LineParser().feed(out)
+    assert [(x.level, x.device_ms, x.text) for x in lines[1:]] == EXPECTED[1:]
+    marker_line = lines[0]
+    assert marker_line.text == f"#NEXLOG BOOT reason=ESP_RST_POWERON project={PROJECT_ID.upper()}"
+    assert marker_line.session_start == "boot_marker"
+    assert marker_line.boot_reason == "ESP_RST_POWERON"
+    assert marker_line.project_id == PROJECT_ID  # kleingeschrieben
+    assert all(x.project_id is None for x in lines[1:])
 
 
 # ---------------------------------------------------------------- Parser direkt
@@ -192,6 +228,7 @@ def test_parser(lib_output: bytes) -> None:
     assert not any(x.partial for x in lines)
     marker = lines[0]
     assert marker.session_start == "boot_marker" and marker.boot_reason == "ESP_RST_POWERON"
+    assert marker.project_id is None
     assert all(x.session_start is None and x.boot_reason is None for x in lines[1:])
     assert marker.raw == "\x1b[0;32m5 ] #NEXLOG BOOT reason=ESP_RST_POWERON"
 

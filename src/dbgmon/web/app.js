@@ -27,11 +27,16 @@
  * Hat eine Verbindung needs_assignment, öffnet die UI das Popup „Running ESP32 detected“
  * (eines zur Zeit): Select = POST /api/connections/assign, Autodetect =
  * POST /api/connections/identify (bis etwa 20 s, Fetch-Timeout 35 s), Abort =
- * POST /api/connections/dismiss. 409 device_owned (assign, PUT /api/devices, release)
- * wird nur nach Rückfrage mit force bzw. force_flash wiederholt – nie ohne. Die
- * Geräteleiste zeigt das Board des Projekts (board/board_owner) und seine Geräte
- * (GET /api/devices?project=…) mit Label ändern und Freigeben. {"type":"lines_moved"}
- * (nur im Strom von Unknown) nimmt die verschobenen Zeilen aus der Ansicht.
+ * POST /api/connections/dismiss. 409 device_owned (assign, PUT /api/devices, release: das
+ * Board ist nur für andere Projekte eingetragen) wird nur nach Rückfrage mit force bzw.
+ * force_flash wiederholt – nie ohne; force trägt zusätzlich ein, kein Projekt verliert das
+ * Board. Die Geräteleiste zeigt das Board des Projekts (board/board_owner) und seine Geräte
+ * (GET /api/devices?project=…, mit „also in“ für weitere Projekte) mit Label ändern und
+ * Austragen aus diesem Projekt (DELETE …?project=). Zustand standby (Port offen, Board einem
+ * anderen Projekt zugeordnet bzw. keinem, während mehrere Projekte den Port eintragen):
+ * Punkt neutral, Send/Reset gesperrt. Die UI folgt nur ``state``.
+ * {"type":"lines_moved"} (nur im Strom von Unknown) nimmt die verschobenen Zeilen aus der
+ * Ansicht.
  *
  * Beenden: „Daemon beenden“ sendet POST /api/shutdown. Nach der Antwort oder der
  * WebSocket-Nachricht {"type":"shutdown"} gilt der Daemon als beendet: kein
@@ -62,13 +67,16 @@
   const SOURCES = ['device', 'host', 'system'];
   const STATE_LABEL = {
     connected: 'connected',
+    standby: 'standby',
     connecting: 'connecting …',
     identifying: 'identifying …',
     released: 'released',
     no_port: 'no port',
   };
-  // Zustand auch ohne Farbe lesbar
-  const STATE_SYMBOL = { connected: '●', connecting: '◐', identifying: '◌', released: '○', no_port: '–' };
+  // Zustand auch ohne Farbe lesbar; standby: Port offen, aber das Board gehört gerade einem
+  // anderen Projekt bzw. keinem, während mehrere Projekte den Port eintragen (nur
+  // Projekt-Sicht, nicht grün)
+  const STATE_SYMBOL = { connected: '●', standby: '◎', connecting: '◐', identifying: '◌', released: '○', no_port: '–' };
   const SYSTEM_SYMBOL = '⚙'; // System-Projekt Unknown in der Auswahl
   const REASON_LABEL = {
     connect: 'port opened',
@@ -325,11 +333,20 @@
     return `/api/devices/${encodeURIComponent(mac)}`;
   }
 
-  /** Besitzer und MAC aus einem 409 device_owned. */
+  /**
+   * Projekte und MAC aus einem 409 device_owned: ``projects`` (alle Projekte des Boards, das
+   * letzte zuerst), sonst ``held_by``. ``owners`` ist der Text dazu („project A“ bzw.
+   * „projects A, B“).
+   */
   function ownedBy(e) {
     const d = (e && e.details) || {};
-    const held = d.held_by || {};
-    return { owner: held.name || held.id || 'another project', mac: d.mac || null };
+    let refs = Array.isArray(d.projects) ? d.projects : [];
+    if (refs.length === 0 && d.held_by) refs = [d.held_by];
+    const names = refs.map((r) => r.name || r.id).filter(Boolean);
+    let owners = 'another project';
+    if (names.length === 1) owners = `project ${names[0]}`;
+    else if (names.length > 1) owners = `projects ${names.join(', ')}`;
+    return { owners, mac: d.mac || null };
   }
 
   function failureText(e) {
@@ -338,27 +355,30 @@
       return `The port is currently released by project ${held.name || '?'} (e.g. flashing) – try again once it is acquired again.`;
     }
     if (e && e.code === 'device_owned') {
-      const { owner, mac } = ownedBy(e);
-      return `${mac ? `Board ${mac}` : 'The board on this port'} belongs to project ${owner} (device_owned).`;
+      const { owners, mac } = ownedBy(e);
+      return `${mac ? `Board ${mac}` : 'The board on this port'} is registered for ${owners} (device_owned).`;
     }
     const code = e && e.code && !['network', 'http', 'timeout'].includes(e.code) ? ` (${e.code})` : '';
     return `${e && e.message ? e.message : String(e)}${code}`;
   }
 
   /**
-   * Anfrage mit Umhängen eines Boards nur nach Rückfrage: ``send(force)`` schickt die Anfrage;
-   * bei 409 device_owned fragt die UI „Board <mac> belongs to project X — move it to project
-   * Y?“ und schickt nur bei Ja erneut mit ``force`` = true (assign/PUT: ``force``, release:
-   * ``force_flash``). Ohne Rückfrage geht nie ein force hinaus. Liefert die Antwort oder null
-   * (Rückfrage verneint).
+   * Neue Kombination Board ↔ Projekt nur nach Rückfrage: ``send(force)`` schickt die Anfrage;
+   * bei 409 device_owned fragt die UI „Board <mac> is registered for project(s) X — also
+   * register it for project Y?“ und schickt nur bei Ja erneut mit ``force`` = true
+   * (assign/PUT: ``force``, release: ``force_flash``). force trägt zusätzlich ein, kein
+   * Projekt verliert das Board. Ohne Rückfrage geht nie ein force hinaus. Liefert die Antwort
+   * oder null (Rückfrage verneint).
    */
-  async function withMoveConfirm(targetName, send) {
+  async function withRegisterConfirm(targetName, send) {
     try {
       return await send(false);
     } catch (e) {
       if (!e || e.code !== 'device_owned') throw e;
-      const { owner, mac } = ownedBy(e);
-      const question = `Board ${mac || '?'} belongs to project ${owner} — move it to project ${targetName}?`;
+      const { owners, mac } = ownedBy(e);
+      const question =
+        `Board ${mac || '?'} is registered for ${owners} — also register it for project ${targetName}? ` +
+        'Only if the firmware fits this board; it stays registered for its other projects.';
       if (!window.confirm(question)) return null;
       return await send(true);
     }
@@ -1167,7 +1187,7 @@
     setDetectBusy(true, `Assigning ${d.port} to project ${p.name} …`);
     let conn;
     try {
-      conn = await withMoveConfirm(p.name, (force) => {
+      conn = await withRegisterConfirm(p.name, (force) => {
         const body = { port: d.port, project: p.id };
         if (force) body.force = true;
         return api('POST', '/api/connections/assign', body);
@@ -1181,7 +1201,7 @@
     S.listEpoch += 1;
     if (S.detect !== d) return; // inzwischen geschlossen (z. B. Daemon beendet)
     setDetectBusy(false);
-    if (conn === null) return; // Umhängen verneint: Popup bleibt offen
+    if (conn === null) return; // Eintragen verneint: Popup bleibt offen
     finishDetect();
     const mac = conn.mac || d.mac;
     toast(mac ? `Board ${mac} on ${d.port} assigned to project ${p.name}` : `${d.port} assigned to project ${p.name}`, 'ok');
@@ -1208,7 +1228,7 @@
     const conn = r.connection || {};
     if (r.identified && conn.project) {
       finishDetect();
-      toast(`Board ${conn.mac} belongs to project ${conn.project.name} – its lines go there now`, 'ok');
+      toast(`Board ${conn.mac} is assigned to project ${conn.project.name} – its lines go there now`, 'ok');
       showAssigned(conn.project);
       return;
     }
@@ -1259,8 +1279,10 @@
         const owner = (st.board_owner && st.board_owner.name) || '?';
         return {
           cls: 'other',
-          text: `belongs to project ${owner}${mac ? ` (${mac})` : ''}`,
-          title: `The board on ${st.port} belongs to project ${owner}: its lines go there, Release asks before moving it`,
+          text: `board of project ${owner}${mac ? ` (${mac})` : ''}`,
+          title:
+            `The board on ${st.port} is assigned to project ${owner}: its lines go there, this project is in standby. ` +
+            'Release (flashing) takes it over; if it is not registered for this project yet, the UI asks first.',
         };
       }
       case 'unknown': {
@@ -1268,7 +1290,13 @@
         if (mac) text = `unknown board ${mac} (not in any project)`;
         else if (conn && conn.identity === 'failed') text = 'unknown board (no ESP32 ID)';
         else if (conn && conn.identity === 'identifying') text = 'identifying …';
-        return { cls: 'unknown', text, title: 'The connection on this port is not assigned to any project' };
+        return {
+          cls: 'unknown',
+          text,
+          title:
+            'The connection on this port is not assigned to any project. If this is the only project with this port, ' +
+            'it is connected; if several projects use the port, all of them are in standby until the board is assigned.',
+        };
       }
       default:
         return { cls: 'none', text: 'none (no port)', title: 'The project has no port' };
@@ -1302,6 +1330,12 @@
       item.append(el('span', d.label ? 'dev-label' : 'dev-label muted', d.label || 'no label'));
       if (d.port) item.append(el('span', 'dev-port', `@ ${d.port}`));
       if (d.chip) item.append(el('span', 'dev-chip muted', d.chip));
+      const others = otherProjects(d, st.id);
+      if (others.length) {
+        const also = el('span', 'dev-also muted', `also in: ${others.join(', ')}`);
+        also.title = 'The board is also registered for these projects (same board, other compatible firmware)';
+        item.append(also);
+      }
       if (d.last_seen) item.title = `first seen ${fmtDateTime(d.first_seen)} · last seen ${fmtDateTime(d.last_seen)}`;
       const edit = el('button', 'icon dev-btn', '✎');
       edit.type = 'button';
@@ -1310,7 +1344,7 @@
       edit.addEventListener('click', () => editDeviceLabel(d));
       const del = el('button', 'icon dev-btn danger', '✕');
       del.type = 'button';
-      del.title = `Release board ${d.mac} from this project`;
+      del.title = `Remove board ${d.mac} from this project`;
       del.setAttribute('aria-label', del.title);
       del.addEventListener('click', () => removeDevice(d));
       edit.disabled = S.stopped;
@@ -1319,6 +1353,11 @@
       items.push(item);
     }
     dom.deviceList.replaceChildren(...items);
+  }
+
+  /** Namen der übrigen Projekte, für die ein Gerät eingetragen ist (Device.projects, ohne ``pid``). */
+  function otherProjects(d, pid) {
+    return (Array.isArray(d.projects) ? d.projects : []).filter((p) => p.id !== pid).map((p) => p.name || p.id);
   }
 
   /** Geräte des gewählten Projekts mit Chip und Zeitstempeln laden (GET /api/devices?project=…). */
@@ -1355,7 +1394,7 @@
       return;
     }
     const dev = await run(() =>
-      withMoveConfirm(name, (force) => {
+      withRegisterConfirm(name, (force) => {
         const body = { project: pid, label: label || null };
         if (force) body.force = true;
         return api('PUT', devicePath(d.mac), body);
@@ -1369,17 +1408,24 @@
     }
   }
 
-  /** Gerät nach Rückfrage freigeben (DELETE /api/devices/{mac}). */
+  /**
+   * Gerät nach Rückfrage aus diesem Projekt austragen (DELETE /api/devices/{mac}?project=…);
+   * seine übrigen Projekte behalten es.
+   */
   async function removeDevice(d) {
     const pid = S.projectId;
     const name = S.projectName;
     if (!pid || S.stopped) return;
-    if (!window.confirm(`Release board ${d.mac} from project ${name}? Until it is assigned again, its lines go to Unknown.`)) {
+    const others = otherProjects(d, pid);
+    const after = others.length
+      ? `It stays registered for ${others.join(', ')}.`
+      : 'It is not registered for any other project; until it is assigned again, its lines go to Unknown.';
+    if (!window.confirm(`Remove board ${d.mac} from project ${name}? ${after}`)) {
       return;
     }
-    const r = await run(() => api('DELETE', devicePath(d.mac)));
+    const r = await run(() => api('DELETE', pq(devicePath(d.mac), pid)));
     if (!r) return;
-    toast(`Board ${d.mac} released`, 'ok');
+    toast(`Board ${d.mac} removed from project ${name}`, 'ok');
     if (pid === S.projectId) {
       S.devicesSig = null;
       loadDevices();
@@ -1648,7 +1694,13 @@
     }
     tickLease();
 
-    dom.btnReset.title = st.state === 'connected' ? 'Reset the board via RTS' : 'only with a connected port';
+    if (st.state === 'standby') {
+      dom.btnReset.title = dom.btnSend.title =
+        'Standby: the board on this port is assigned to another project, or to none while several projects use the port – no send/reset';
+    } else {
+      dom.btnReset.title = st.state === 'connected' ? 'Reset the board via RTS' : 'only with a connected port';
+      dom.btnSend.title = '';
+    }
     applyControls();
 
     syncConfigInputs();
@@ -1689,6 +1741,9 @@
     dom.btnRelease.disabled = off || sys || !(st && st.port);
     dom.btnAcquire.disabled = off || sys || !st || st.state !== 'released';
     dom.btnReset.disabled = off || sys || !st || st.state !== 'connected';
+    // standby: Port offen, aber das Board ist einem anderen Projekt zugeordnet bzw. keinem,
+    // während mehrere Projekte den Port eintragen (send/reset wären 409)
+    if (st && st.state === 'standby') dom.btnSend.disabled = true;
     for (const b of dom.deviceList.querySelectorAll('button')) b.disabled = stopped;
   }
 
@@ -1788,8 +1843,9 @@
 
   /**
    * Release (z. B. zum Flashen) mit Flash-Schutz: Der Daemon identifiziert das Board ggf.
-   * zuerst (bis etwa 20 s). Gehört es einem anderen Projekt (409 device_owned), hängt die UI
-   * es nur nach Rückfrage per force_flash um. Den Port der Antwort merkt sie sich für acquire.
+   * zuerst (bis etwa 20 s). Ist es nur für andere Projekte eingetragen (409 device_owned),
+   * trägt die UI es nur nach Rückfrage per force_flash zusätzlich für dieses Projekt ein (die
+   * anderen behalten es). Den Port der Antwort merkt sie sich für acquire.
    */
   async function release() {
     const pid = S.projectId;
@@ -1804,7 +1860,7 @@
     savePrefs();
     dom.btnRelease.disabled = true;
     const r = await run(() =>
-      withMoveConfirm(name, (force) => {
+      withRegisterConfirm(name, (force) => {
         const body = { timeout_s: timeout };
         if (force) body.force_flash = true;
         return api('POST', pq('/api/port/release', pid), body, undefined, RELEASE_TIMEOUT_MS);
@@ -1812,7 +1868,7 @@
     );
     applyControls();
     if (r === null) {
-      toast('Port not released – the board stays with its project.', 'info');
+      toast('Port not released – the board is not registered for this project.', 'info');
       return;
     }
     if (!r) return;
@@ -1823,7 +1879,7 @@
       return;
     }
     toast(`Port ${r.port} released for ${timeout} s`, 'ok');
-    if (r.forced) toast(`Board ${r.mac} moved to project ${name}`, 'info');
+    if (r.forced) toast(`Board ${r.mac} also registered for project ${name}`, 'info');
   }
 
   /** Acquire: mit dem Port der eigenen Freigabe (Body {port}), sonst der eingetragene Port. */
@@ -1972,6 +2028,10 @@
 
   async function send() {
     if (!S.projectId) return;
+    if (S.status && S.status.state === 'standby') {
+      toast('Standby: the board on this port is not assigned to this project – nothing sent. Assign it first.', 'info');
+      return;
+    }
     const text = dom.sendInput.value;
     const eol = EOL[dom.eol.value] ?? '\r\n';
     dom.btnSend.disabled = true;

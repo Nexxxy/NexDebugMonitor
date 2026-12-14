@@ -29,7 +29,7 @@ befreit und so gespeichert; ein Name nur aus Leerraum ist ein 400
 | `POST /api/projects` | Projekt anlegen (die Verbindung des Ports startet sofort, falls noch keine offen ist); mit `id` idempotent: ein vorhandenes Projekt mit dieser `id` bleibt unverändert |
 | `GET /api/projects/{p}` | ein `Project` |
 | `PATCH /api/projects/{p}` | Name, Port, Baudrate oder `id` ändern, Port entfernen |
-| `DELETE /api/projects/{p}` | Projekt samt Zeilen, Sitzungen und Geräten löschen |
+| `DELETE /api/projects/{p}` | Projekt samt Zeilen und Sitzungen löschen, seine Geräte austragen |
 | `POST /api/projects/{p}/clear` | Zeilen und Sitzungen des Projekts löschen |
 
 ## `POST /api/projects`
@@ -104,7 +104,7 @@ eine `status`-Nachricht im Strom; der neue Name erscheint mit der nächsten
   Datenbank-Transaktion auf die neue `id`; Zeilen-`id`s und Sitzungsnummern
   bleiben erhalten. Unter der neuen `id` sind Zeilen und Sitzungen danach
   vollständig abrufbar, die alte `id` ist unbekannt (404 `not_found`).
-- Die Geräte des Projekts wechseln mit auf die neue `id`. Die Verbindung
+- Die Geräte-Einträge des Projekts wechseln mit auf die neue `id`. Die Verbindung
   des Ports bleibt offen (andere Projekte können sie teilen), eine laufende
   Freigabe bleibt bestehen; ist die Verbindung dem Projekt zugeordnet, gilt
   die Zuordnung unter der neuen `id` weiter, die laufende Sitzung ebenso.
@@ -138,7 +138,9 @@ eine `status`-Nachricht im Strom; der neue Name erscheint mit der nächsten
 
 ## `DELETE /api/projects/{p}`
 
-Löscht Projekt, Zeilen, Sitzungen und Geräte endgültig; die Verbindung des
+Löscht Projekt, Zeilen und Sitzungen endgültig und trägt seine Geräte aus
+(ein Gerät ohne weitere Projekte wird gelöscht,
+[[spec_rest_geraete#Geräte und Projekt-Operationen]]); die Verbindung des
 Ports schließt nur, wenn kein anderes Projekt den Port einträgt. Offene
 `WS /api/stream`-Verbindungen des Projekts erhalten `project_deleted` und
 schließen; laufende `wait`-Aufrufe des Projekts enden. Anfragen an das

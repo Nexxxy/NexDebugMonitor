@@ -117,12 +117,14 @@ def test_create_starts_connection_immediately(two) -> None:
     assert r.status_code == 201
     st = r.json()
     assert st["name"] == "neu" and st["port"] == "COM9" and st["baud"] == 9600 and st["created"]
+    # Board (noch) keinem Projekt zugeordnet, aber neu ist das einzige Projekt an COM9: connected
     wait_until(lambda: c.get("/api/projects/neu").json()["state"] == "connected")
     assert c.get("/api/projects/neu").json()["board"] == "unknown"
     assert two.factory.port("COM9").baudrate == 9600
     texts = _texts(c, "neu", "&source=system")
     assert texts == ["Project created, port COM9 at 9600 baud"]  # Zeilen erst nach der Zuordnung
     two.manager.assign("COM9", "neu")
+    assert c.get("/api/projects/neu").json()["state"] == "connected"
     texts = _texts(c, "neu", "&source=system")
     assert "Session 1 started (connect)" in texts and "Board unknown on COM9 assigned (select)" in texts
 
@@ -175,8 +177,9 @@ def test_several_projects_share_a_port(two) -> None:
     assert r.status_code == 201 and r.json()["port"] == "com3"
     assert len(two.factory.opened) == 2  # keine zweite Verbindung
     st = c.get("/api/projects/c").json()
-    assert st["state"] == "connected" and st["board"] == "other"
+    assert st["state"] == "standby" and st["board"] == "other"  # Port offen, Board bei a
     assert st["board_owner"] == {"id": two.a, "name": "a"}
+    assert c.get("/api/projects/a").json()["state"] == "connected"
     assert c.patch("/api/projects/a", json={"port": "COM3"}).status_code == 200
     [conn] = [x for x in c.get("/api/status").json()["connections"] if x["port"] == "COM3"]
     assert [p["name"] for p in conn["projects"]] == ["a", "c"]
@@ -509,9 +512,10 @@ def test_two_loop_projects_share_one_connection(tmp_path) -> None:
             _later(0.2, lambda: c.post("/api/send?project=l1", json={"text": "ping"}))
             r = c.get("/api/wait?project=l1&pattern=^ping$&source=device&timeout=5").json()
             assert r["result"] == "match"
-            _assert_error(c.post("/api/send?project=l2", json={"text": "pong"}), 409, "device_owned")
+            _assert_error(c.post("/api/send?project=l2", json={"text": "pong"}), 409, "port_not_connected")
             assert _texts(c, "l2", "&source=device") == []
-            assert c.get("/api/projects/l2").json()["board"] == "other"
+            st = c.get("/api/projects/l2").json()
+            assert st["board"] == "other" and st["state"] == "standby"
     finally:
         manager.stop()
         store.close()
@@ -869,14 +873,14 @@ def test_migration_v1_to_current(tmp_path) -> None:
 
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
         assert "end_reason" in cols
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        assert {"projects", "lines", "sessions", "devices"} <= tables
+        assert {"projects", "lines", "sessions", "devices", "device_projects"} <= tables
         assert not tables & {"config", "lines_v1", "sessions_v1"}
         indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
-        assert {"lines_project", "lines_session", "lines_ts", "devices_project"} <= indexes
+        assert {"lines_project", "lines_session", "lines_ts", "device_projects_project"} <= indexes
     finally:
         conn.close()
 

@@ -33,7 +33,9 @@ Verhalten der einzelnen Befehle steht in Teil-Notes
   `reset`, `clear`, `flash`, `device set` und `assign`; bei `release` und
   `flash` genügt `--port` statt Projekt, bei `identify` ebenfalls (ohne
   `--port` gilt der Port des Projekts, dann ist es Pflicht). `device rm`
-  braucht kein Projekt. Bei `status` und `devices` ist die Projektangabe
+  braucht kein Projekt; dort zählt nur ein ausdrückliches `-p` (trägt das
+  Gerät nur aus diesem Projekt aus, [[spec_cli_geraete#Geräte und Zuordnung]]),
+  nie `DBGMON_PROJECT` oder die Projekt-Datei. Bei `status` und `devices` ist die Projektangabe
   optional (s. [[spec_cli_daemon#Zustand zeigen (status)]] und
   [[spec_cli_geraete#Geräte und Zuordnung]]). `-p` steht vor oder nach dem
   Befehl.
@@ -100,8 +102,8 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 - Zustand, Ports, Projekte und Sitzungen erscheinen als Textzeilen; `session` und
   `sessions` zeigen Zeitraum, Grund, Port, Zeilen-IDs und Zähler je Sitzung,
   bei einer Sitzung mit `end_reason` diesen in Klammern hinter dem Ende.
-  Zustände erscheinen unter ihrem API-Namen (`connected`, `connecting`,
-  `identifying`, `released`, `no_port`).
+  Zustände erscheinen unter ihrem API-Namen (`connected`, `standby`,
+  `connecting`, `identifying`, `released`, `no_port`).
 
 ## Vertrag
 
@@ -119,7 +121,7 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 | `dbgmon init [NAME] [--port COM3] [--baud B]` | Projekt-Datei suchen bzw. anlegen, dann `POST /api/projects` mit ihrer `id` (ggf. danach `PATCH /api/projects/{p}`) |
 | `dbgmon devices [--all]` | `GET /api/devices` |
 | `dbgmon device set MAC [--label L] [--force]` | `PUT /api/devices/{mac}` |
-| `dbgmon device rm MAC` | `DELETE /api/devices/{mac}` |
+| `dbgmon device rm MAC [-p PROJECT]` | `DELETE /api/devices/{mac}` (mit `-p`: `?project=`) |
 | `dbgmon identify [--port COMn]` | `POST /api/connections/identify` |
 | `dbgmon assign [--port COMn] [--force]` | `POST /api/connections/assign` |
 | `dbgmon project rm PROJECT [--yes]` | `DELETE /api/projects/{p}` |
@@ -185,8 +187,8 @@ Projekt und liest nur — Exit 3 kommt hier nicht vor.
 | `1` | bei `wait`: Timeout; bei `lib check`: Kern weicht ab; bei `identify`: Board nicht identifiziert |
 | `2` | bei `wait`: Fehlschlag (`--fail` oder `--fail-on-error`) |
 | `3` | Daemon nicht erreichbar (nicht bei `flash` und `lib check`) |
-| `4` | sonstiger Fehler (ungültige Parameter, kaputte Projekt-Datei, Port nicht verbunden, Abbruch mit Strg+C) |
-| `5` | das Board bzw. die Verbindung gehört einem anderen Projekt (409 `device_owned`), bei jedem Befehl: u. a. `release`, `flash` (COMMAND läuft nicht), `assign`, `device set`, `send`, `reset` (s. [[spec_cli_geraete#Board eines anderen Projekts]]) |
+| `4` | sonstiger Fehler (ungültige Parameter, kaputte Projekt-Datei, Port nicht verbunden — auch `send`/`reset` im Zustand `standby`, [[spec_rest#Port-Zustände]] —, Abbruch mit Strg+C) |
+| `5` | das Board ist nur für andere Projekte eingetragen (409 `device_owned`): `release`, `flash` (COMMAND läuft nicht), `assign`, `device set` (s. [[spec_cli_geraete#Board eines anderen Projekts]]) |
 | andere | bei `flash`: Exit-Code von COMMAND (`126` nicht startbar, `127` nicht gefunden) |
 
 - Ungültige Kommandozeilen-Parameter enden immer mit `4`, nie mit `2` — `2`

@@ -84,6 +84,9 @@ zu schließen). Ohne konfigurierten Port ist `release` mit `port`-Filter eine
 Antwort `false`, sonst `LinkError no_port_configured`; ein Link ohne Port
 wird nie `released`.
 
+Der Zustand des Links kennt kein `standby`: Das ist eine Sicht des Projekts auf
+eine `connected`-Verbindung ([[arch_verbindung_geraete#Zustand standby]]).
+
 ## Port-Präsenz
 
 Ob der Port noch in der Port-Liste des Systems steht (`port_lister`, Vergleich

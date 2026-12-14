@@ -179,13 +179,13 @@ def test_default_db_path(monkeypatch, tmp_path) -> None:
 # ---------------------------------------------------------------- Projekte
 
 
-def test_fresh_db_has_only_unknown_and_schema_v4(store: Store) -> None:
+def test_fresh_db_has_only_unknown_and_schema_v5(store: Store) -> None:
     [unknown] = store.list_projects()
     assert (unknown["id"], unknown["name"], unknown["port"]) == (UNKNOWN_ID, UNKNOWN_NAME, None)
     assert store.list_devices() == []
     conn = sqlite3.connect(store.path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
     finally:
         conn.close()
 
@@ -303,8 +303,9 @@ def test_migration_v2_to_current(tmp_path) -> None:
     s.add_line(a, "device", "raw", "x")
     s.close()
     conn = sqlite3.connect(path)
-    try:  # zurück auf v2: ohne end_reason, ohne devices
+    try:  # zurück auf v2: ohne end_reason, ohne Geräte-Tabellen
         conn.execute("ALTER TABLE sessions DROP COLUMN end_reason")
+        conn.execute("DROP TABLE device_projects")
         conn.execute("DROP TABLE devices")
         conn.execute("PRAGMA user_version = 2")
         conn.commit()
@@ -318,12 +319,12 @@ def test_migration_v2_to_current(tmp_path) -> None:
         assert s.end_session(a, "port_removed") == 1
         assert s.get_session(a, 1)["end_reason"] == "port_removed"  # type: ignore[index]
         assert len(s.query_lines(LineFilter(project=a))[0]) == 1
-        assert s.upsert_device(MAC_1, a)[1] is True  # v3 → v4 lief mit
+        assert s.upsert_device(MAC_1, a)[1] is True  # v3 → v5 lief mit
     finally:
         s.close()
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
     finally:
         conn.close()
 
@@ -401,27 +402,50 @@ def test_device_crud(store: Store) -> None:
 
     dev, created = store.upsert_device("24-0A-C4-12-34-56", a, chip="ESP32-D0WD-V3")
     assert created is True
+    now = dev["first_seen"]
     assert dev == {"mac": MAC_1, "project_id": a, "label": None, "chip": "ESP32-D0WD-V3",
-                   "first_seen": dev["first_seen"], "last_seen": dev["first_seen"]}
+                   "first_seen": now, "last_seen": now,
+                   "projects": [{"project_id": a, "added": now, "last_used": now}]}
     assert datetime.fromisoformat(dev["first_seen"]).tzinfo is not None and "." in dev["first_seen"]
     assert store.get_device("240AC4123456") == dev  # jedes Eingabeformat
 
-    # label setzen; chip bleibt (KEEP ist Standard)
+    # label setzen; chip bleibt (KEEP ist Standard); der Eintrag bleibt unverändert
     dev2, created = store.upsert_device(MAC_1, a, label="Wohnzimmer")
     assert created is False
     assert (dev2["label"], dev2["chip"]) == ("Wohnzimmer", "ESP32-D0WD-V3")
-    assert dev2["first_seen"] == dev["first_seen"]
-    # umhängen, label unverändert
-    dev3, _ = store.upsert_device(MAC_1, b, label=KEEP)
+    assert dev2["first_seen"] == dev["first_seen"] and dev2["projects"] == dev["projects"]
+    # für b zusätzlich eintragen: a behält das Gerät, b ist das letzte Projekt; label unverändert
+    dev3, created = store.upsert_device(MAC_1, b, label=KEEP)
+    assert created is False
     assert dev3["project_id"] == b and dev3["label"] == "Wohnzimmer"
+    assert [e["project_id"] for e in dev3["projects"]] == [b, a]
+    assert dev3["projects"][1] == dev["projects"][0]
     # None löscht label bzw. chip
     dev4, _ = store.upsert_device(MAC_1, b, label=None, chip=None)
     assert dev4["label"] is None and dev4["chip"] is None
     assert dev4["last_seen"] == dev["last_seen"]  # upsert ist keine Sichtung
+    assert [d["mac"] for d in store.list_devices(a)] == [MAC_1] == [d["mac"] for d in store.list_devices(b)]
 
-    assert store.delete_device(MAC_1) is True
+    assert store.delete_device(MAC_1) is True  # ohne Projekt: das ganze Gerät
     assert store.delete_device(MAC_1) is False
     assert store.get_device(MAC_1) is None
+    assert store.list_devices(a) == [] and store.list_devices(b) == []
+
+
+def test_delete_device_entry(store: Store) -> None:
+    a = store.create_project("a")["id"]
+    b = store.create_project("b")["id"]
+    store.upsert_device(MAC_1, a, label="L")
+    store.upsert_device(MAC_1, b)
+    assert store.delete_device(MAC_1, b) is True  # nur der Eintrag für b
+    assert store.delete_device(MAC_1, b) is False
+    dev = store.get_device(MAC_1)
+    assert dev is not None and dev["project_id"] == a and dev["label"] == "L"
+    assert [e["project_id"] for e in dev["projects"]] == [a]
+    assert store.delete_device(MAC_2, a) is False  # unbekannte MAC
+    # der letzte Eintrag: das Gerät ist danach gelöscht
+    assert store.delete_device(MAC_1, a) is True
+    assert store.get_device(MAC_1) is None and store.list_devices() == []
 
 
 def test_device_invalid_mac_and_unknown_project(store: Store) -> None:
@@ -438,9 +462,11 @@ def test_device_invalid_mac_and_unknown_project(store: Store) -> None:
         store.upsert_device(MAC_1, "gibt-es-nicht")
     assert store.list_devices() == []
     store.upsert_device(MAC_1, a)
-    with pytest.raises(sqlite3.IntegrityError):  # auch beim Umhängen
-        store.upsert_device(MAC_1, "gibt-es-nicht")
-    assert store.get_device(MAC_1)["project_id"] == a  # type: ignore[index]
+    with pytest.raises(sqlite3.IntegrityError):  # auch beim Hinzufügen eines Eintrags
+        store.upsert_device(MAC_1, "gibt-es-nicht", label="neu")
+    dev = store.get_device(MAC_1)
+    assert dev is not None and dev["project_id"] == a and len(dev["projects"]) == 1
+    assert dev["label"] is None  # nichts geändert
 
 
 def test_touch_device(store: Store) -> None:
@@ -456,6 +482,28 @@ def test_touch_device(store: Store) -> None:
     assert got["first_seen"] == dev["first_seen"] and got["last_seen"] > dev["last_seen"]
     assert store.touch_device(MAC_1, chip="ESP32-D0WD-V3") is True
     assert store.get_device(MAC_1)["chip"] == "ESP32-D0WD-V3"  # type: ignore[index]
+    assert got["projects"] == dev["projects"]  # ohne project_id bleibt last_used
+
+
+def test_touch_device_sets_last_project(store: Store) -> None:
+    a = store.create_project("a")["id"]
+    b = store.create_project("b")["id"]
+    c = store.create_project("c")["id"]
+    store.upsert_device(MAC_1, a)
+    store.upsert_device(MAC_1, b)
+    assert store.get_device(MAC_1)["project_id"] == b  # type: ignore[index]
+    before = store.get_device(MAC_1)["projects"][1]["last_used"]  # type: ignore[index]
+    while True:  # Millisekunden-Auflösung: so lange, bis a später benutzt ist als b
+        assert store.touch_device(MAC_1, project_id=a) is True
+        dev = store.get_device(MAC_1)
+        assert dev is not None
+        if dev["project_id"] == a:
+            break
+    assert [e["project_id"] for e in dev["projects"]] == [a, b]
+    assert dev["projects"][0]["last_used"] > before
+    # ein Projekt ohne Eintrag legt keinen an
+    assert store.touch_device(MAC_1, project_id=c) is True
+    assert [e["project_id"] for e in store.get_device(MAC_1)["projects"]] == [a, b]  # type: ignore[index]
 
 
 def test_list_devices_sorted_by_project_then_mac(store: Store) -> None:
@@ -469,18 +517,29 @@ def test_list_devices_sorted_by_project_then_mac(store: Store) -> None:
     assert [(d["project_id"], d["mac"]) for d in store.list_devices()] == [(z, MAC_1), (a, MAC_2), (a, MAC_3)]
     assert [d["mac"] for d in store.list_devices(a)] == [MAC_2, MAC_3]
     assert store.list_devices("gibt-es-nicht") == []
+    # zusätzlich für z eingetragen: MAC_3 sortiert nach seinem letzten Projekt (z), der
+    # Filter liefert es für beide Projekte
+    store.upsert_device(MAC_3, z)
+    assert [(d["project_id"], d["mac"]) for d in store.list_devices()] == [(z, MAC_1), (z, MAC_3), (a, MAC_2)]
+    assert [d["mac"] for d in store.list_devices(a)] == [MAC_2, MAC_3]
+    assert [d["mac"] for d in store.list_devices(z)] == [MAC_1, MAC_3]
 
 
-def test_delete_project_deletes_its_devices(store: Store) -> None:
+def test_delete_project_removes_only_its_entries(store: Store) -> None:
     a = store.create_project("a")["id"]
     b = store.create_project("b")["id"]
     store.upsert_device(MAC_1, a)
-    store.upsert_device(MAC_2, a)
+    store.upsert_device(MAC_2, b, label="beide")
+    store.upsert_device(MAC_2, a)  # MAC_2: für b und a, a ist das letzte Projekt
     store.upsert_device(MAC_3, b)
     assert store.delete_project(a) is True
-    assert [d["mac"] for d in store.list_devices()] == [MAC_3]
+    # MAC_1 hatte nur a: gelöscht; MAC_2 bleibt mit b (jetzt sein letztes Projekt)
+    assert [d["mac"] for d in store.list_devices()] == [MAC_2, MAC_3]
     assert store.get_device(MAC_1) is None
-    # die MAC ist frei für ein anderes Projekt
+    dev = store.get_device(MAC_2)
+    assert dev is not None and dev["project_id"] == b and dev["label"] == "beide"
+    assert [e["project_id"] for e in dev["projects"]] == [b]
+    # MAC_1 ist neu für ein anderes Projekt
     assert store.upsert_device(MAC_1, b)[1] is True
 
 
@@ -499,11 +558,18 @@ def test_rekey_project_moves_devices(store: Store) -> None:
     store.upsert_device(MAC_1, a, label="eins")
     store.upsert_device(MAC_2, a)
     store.upsert_device(MAC_3, b)
+    store.upsert_device(MAC_3, a)  # MAC_3: für b und a
+    entry = store.get_device(MAC_3)["projects"][0]  # type: ignore[index]
     assert store.rekey_project(a, ID_X) is not None
     assert store.list_devices(a) == []
     moved = store.list_devices(ID_X)
-    assert [(d["mac"], d["label"]) for d in moved] == [(MAC_2, None), (MAC_1, "eins")]  # nach mac
+    assert [(d["mac"], d["label"]) for d in moved] == [(MAC_2, None), (MAC_1, "eins"), (MAC_3, None)]
     assert [d["mac"] for d in store.list_devices(b)] == [MAC_3]
+    # der Eintrag zieht samt added/last_used mit, MAC_3 bleibt auch für b eingetragen
+    dev = store.get_device(MAC_3)
+    assert dev is not None and dev["project_id"] == ID_X
+    assert dev["projects"][0] == {**entry, "project_id": ID_X}
+    assert [e["project_id"] for e in dev["projects"]] == [ID_X, b]
 
 
 def test_rekey_conflict_keeps_devices(store: Store) -> None:
@@ -516,7 +582,7 @@ def test_rekey_conflict_keeps_devices(store: Store) -> None:
     assert store.list_devices(b) == []
 
 
-def test_migration_v3_to_v4(tmp_path) -> None:
+def test_migration_v3_to_current(tmp_path) -> None:
     path = tmp_path / "v3.db"
     s = Store(path)
     a = s.create_project("a", "COM3")["id"]
@@ -524,7 +590,8 @@ def test_migration_v3_to_v4(tmp_path) -> None:
     line = s.add_line(a, "device", "raw", "x")
     s.close()
     conn = sqlite3.connect(path)
-    try:  # zurück auf v3: ohne devices
+    try:  # zurück auf v3: ohne Geräte-Tabellen
+        conn.execute("DROP TABLE device_projects")
         conn.execute("DROP TABLE devices")
         conn.execute("PRAGMA user_version = 3")
         conn.commit()
@@ -542,15 +609,85 @@ def test_migration_v3_to_v4(tmp_path) -> None:
         s.close()
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
-        assert "devices_project" in indexes
+        assert "device_projects_project" in indexes
     finally:
         conn.close()
 
     s = Store(path)  # idempotent
     try:
         assert s.list_devices() == []
+    finally:
+        s.close()
+
+
+# Schema v4: ein Gerät gehört genau einem Projekt (Spalte devices.project_id)
+_V4_DEVICES = """
+CREATE TABLE devices (
+    mac        TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON UPDATE CASCADE ON DELETE CASCADE,
+    label      TEXT,
+    chip       TEXT,
+    first_seen TEXT NOT NULL,
+    last_seen  TEXT NOT NULL
+)
+"""
+
+
+def test_migration_v4_to_v5(tmp_path) -> None:
+    path = tmp_path / "v4.db"
+    s = Store(path)
+    a = s.create_project("a", "COM3")["id"]
+    b = s.create_project("b", "COM4")["id"]
+    s.start_session(a, "connect", "COM3")
+    line = s.add_line(a, "device", "raw", "x")
+    s.close()
+    t1, t2, t3 = (f"2026-11-0{d}T10:00:00.000+01:00" for d in (1, 2, 3))
+    _raw(
+        path,
+        ("DROP TABLE device_projects", ()),
+        ("DROP TABLE devices", ()),
+        (_V4_DEVICES, ()),
+        ("CREATE INDEX devices_project ON devices(project_id, mac)", ()),
+        ("INSERT INTO devices VALUES (?, ?, 'eins', 'ESP32', ?, ?)", (MAC_1, a, t1, t2)),
+        ("INSERT INTO devices VALUES (?, ?, NULL, NULL, ?, ?)", (MAC_2, b, t2, t3)),
+        # Altlast (nur bei ausgeschalteter Fremdschlüsselprüfung möglich): Projekt fehlt
+        ("INSERT INTO devices VALUES (?, 'weg', NULL, NULL, ?, ?)", (MAC_3, t1, t1)),
+        ("PRAGMA user_version = 4", ()),
+    )
+
+    s = Store(path)
+    try:
+        dev1 = s.get_device(MAC_1)
+        assert dev1 == {"mac": MAC_1, "label": "eins", "chip": "ESP32", "first_seen": t1, "last_seen": t2,
+                        "projects": [{"project_id": a, "added": t1, "last_used": t2}], "project_id": a}
+        dev2 = s.get_device(MAC_2)
+        assert dev2 is not None and dev2["projects"] == [{"project_id": b, "added": t2, "last_used": t3}]
+        assert s.get_device(MAC_3) is None  # ohne gültigen Eintrag entfällt das Gerät
+        assert s.query_lines(LineFilter(project=a))[0] == [line]
+        # das neue Schema gilt: dasselbe Gerät für ein zweites Projekt
+        dev, created = s.upsert_device(MAC_1, b)
+        assert created is False and [e["project_id"] for e in dev["projects"]] == [b, a]
+        assert s.delete_project(a) is True
+        assert [e["project_id"] for e in s.get_device(MAC_1)["projects"]] == [b]  # type: ignore[index]
+    finally:
+        s.close()
+    conn = sqlite3.connect(path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert {"devices", "device_projects"} <= tables and "devices_v4" not in tables
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(devices)")}
+        assert cols == {"mac", "label", "chip", "first_seen", "last_seen"}
+        indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+        assert "device_projects_project" in indexes and "devices_project" not in indexes
+    finally:
+        conn.close()
+
+    s = Store(path)  # idempotent
+    try:
+        assert [d["mac"] for d in s.list_devices()] == [MAC_2, MAC_1]
     finally:
         s.close()
 
@@ -635,7 +772,7 @@ def test_project_with_nil_id_gets_new_id(tmp_path) -> None:
         ("UPDATE projects SET id = ? WHERE id = ?", (UNKNOWN_ID, a)),
         ("UPDATE lines SET project = ? WHERE project = ?", (UNKNOWN_ID, a)),
         ("UPDATE sessions SET project = ? WHERE project = ?", (UNKNOWN_ID, a)),
-        ("UPDATE devices SET project_id = ? WHERE project_id = ?", (UNKNOWN_ID, a)),
+        ("UPDATE device_projects SET project_id = ? WHERE project_id = ?", (UNKNOWN_ID, a)),
     )
     s = Store(path)
     try:

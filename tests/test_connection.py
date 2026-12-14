@@ -209,16 +209,26 @@ def test_device_owned_and_force(quick) -> None:
     with pytest.raises(ProjectError) as exc:
         m.assign("COM3", "c")
     assert exc.value.code == "device_owned"
-    assert exc.value.details == {"held_by": {"id": a, "name": "a"}, "mac": MAC1}
+    ref_a = {"id": a, "name": "a"}
+    assert exc.value.details == {"held_by": ref_a, "projects": [ref_a], "mac": MAC1}
+    assert exc.value.message == f"Board {MAC1} is registered for project a — not for c"
     assert m.connection("COM3").assigned == a
 
+    # force trägt das Board zusätzlich für c ein — a behält es
     conn = m.assign("COM3", "c", force=True)
     assert conn["project"] == {"id": c, "name": "c"} and conn["assigned_by"] == "device"
-    assert store.get_device(MAC1)["project_id"] == c
+    dev = store.get_device(MAC1)
+    assert dev["project_id"] == c and [e["project_id"] for e in dev["projects"]] == [c, a]
     assert f"Board {MAC1} on COM3 now assigned to project c" in _texts(store, a)
     assert store.get_session(a, session_a)["end_reason"] == "device_left"
     assert f"Board {MAC1} on COM3 assigned (device)" in _texts(store, c)
-    assert m.get("a").status()["board"] == "other" and m.get("a").status()["devices"] == []
+    st_a = m.get("a").status()
+    assert st_a["board"] == "other" and st_a["state"] == "standby"
+    assert st_a["devices"] == [{"mac": MAC1, "label": None, "port": "COM3"}]  # weiter eingetragen
+
+    # zurück nach a: kein device_owned mehr (beide Kombinationen sind bekannt)
+    conn = m.assign("COM3", "a")
+    assert conn["project"] == ref_a and store.get_device(MAC1)["project_id"] == a
 
 
 def test_assign_to_unknown_is_invalid(quick) -> None:
@@ -348,8 +358,9 @@ def test_send_reset_on_other_projects_board(api) -> None:
     ):
         assert resp.status_code == 409, resp.text
         err = resp.json()["error"]
-        assert err["code"] == "device_owned" and err["held_by"] == {"id": api.a, "name": "a"}
-        assert err["mac"] is None and "project a" in err["message"]
+        assert err["code"] == "port_not_connected" and "standby" in err["message"]
+        assert "assigned to project a" in err["message"]
+    assert api.client.get("/api/projects/c").json()["state"] == "standby"
     assert api.client.post("/api/send?project=a", json={"text": "x"}).status_code == 200
     assert api.client.post("/api/mark?project=c", json={"text": "m"}).status_code == 200  # ohne Board
 

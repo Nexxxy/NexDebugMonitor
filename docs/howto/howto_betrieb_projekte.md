@@ -44,13 +44,15 @@ uv run dbgmon status -p wetterstation                    # Felder eines Projekts
 
 Mehrere Projekte dürfen denselben COM-Port eintragen; der Daemon öffnet ihn
 trotzdem nur einmal. Die Zeilen bekommt das Projekt, dem das Board am Port
-gehört, sonst das System-Projekt `Unknown`
+zugeordnet ist, sonst das System-Projekt `Unknown`
 (`dbgmon tail -p Unknown`). Wie ein Board einem Projekt zugeordnet wird,
 steht in [[spec_rest_geraete]]; ein Flash über `dbgmon flash` bzw.
 `dbgmon release` mit Projekt ordnet das Board dem flashenden Projekt zu —
-gehört es einem anderen Projekt, lehnt der Daemon die Freigabe ab (Exit 5,
-Flash-Schutz; Umhängen mit `--force-flash` nur nach Rückfrage beim Nutzer,
-[[howto_esp32]]).
+ist es nur für andere Projekte eingetragen, lehnt der Daemon die Freigabe ab
+(Exit 5, Flash-Schutz; das zusätzliche Eintragen mit `--force-flash` nur nach
+Rückfrage beim Nutzer, [[howto_esp32]]). Teilen sich mehrere Projekte den Port,
+steht jedes Projekt, dem das Board gerade nicht zugeordnet ist, im Zustand
+`standby` ([[howto_betrieb_geraete]]).
 
 - **Port entfernen:** `dbgmon project set <projekt> --no-port` schließt den
   Port und lässt das Projekt im Zustand `no_port` stehen. Zeilen, Sitzungen

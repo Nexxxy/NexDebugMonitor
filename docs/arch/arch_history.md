@@ -12,23 +12,24 @@ abfragt. Die Abfrage-Semantik der API steht in [[spec_rest]], die Felder in
 
 ## Schema
 
-Eine SQLite-Datei für alle Projekte, mit vier Tabellen.
+Eine SQLite-Datei für alle Projekte, mit fünf Tabellen.
 
 | Tabelle | Inhalt |
 |---|---|
 | `projects` | `id` (UUID, Primärschlüssel), `name` (eindeutig, ohne Beachtung der Schreibweise: `COLLATE NOCASE`), `port` (leer, solange keiner gesetzt ist), `baud` (Standard 115200), `created` (ISO 8601); das System-Projekt `Unknown` ist ein Datensatz wie jeder andere ([[#Das System-Projekt Unknown]]) |
 | `lines` | eine Zeile je Datensatz: `id` (fortlaufend, `AUTOINCREMENT`, **global** über alle Projekte), `project` (Projekt-`id`), `ts` (ISO 8601, lokale Zeit mit Offset und Millisekunden), `ts_epoch` (Sekunden als Zahl, für `since`/`until`), `session`, `source`, `level`, `device_ms`, `text`, `raw`, `partial` |
 | `sessions` | Primärschlüssel `(project, session)`; `session` (Nummer, je Projekt ab 1), `start`, `end`, `reason`, `end_reason` (leer, außer die Sitzung endete ohne Nachfolgerin: `port_removed`, `device_left`), `boot_reason`, `port`, `first_id`, `last_id` und je Level ein Zähler (`n_debug` … `n_raw`) |
-| `devices` | Boards eines Projekts: `mac` (Primärschlüssel, kleingeschrieben mit Doppelpunkten), `project_id` (`NOT NULL`, Fremdschlüssel auf `projects(id)` mit `ON UPDATE CASCADE ON DELETE CASCADE`), `label`, `chip`, `first_seen`, `last_seen` (ISO 8601) |
+| `devices` | bekannte Boards: `mac` (Primärschlüssel, kleingeschrieben mit Doppelpunkten), `label`, `chip`, `first_seen`, `last_seen` (ISO 8601); gehört keinem Projekt direkt |
+| `device_projects` | die Zuordnung Board ↔ Projekt, eine Zeile je Kombination: `mac` (Fremdschlüssel auf `devices(mac)` mit `ON DELETE CASCADE`), `project_id` (Fremdschlüssel auf `projects(id)` mit `ON UPDATE CASCADE ON DELETE CASCADE`), `added`, `last_used` (ISO 8601); Primärschlüssel `(mac, project_id)` |
 
 Indizes auf `lines(project, id)`, `lines(project, session, id)`,
-`lines(ts_epoch)` und `devices(project_id)`. Quelle und Level prüft der Store beim Schreiben gegen die
+`lines(ts_epoch)` und `device_projects(project_id, mac)`. Quelle und Level prüft der Store beim Schreiben gegen die
 festen Listen und lehnt andere ab. Port und Baudrate liegen im Projekt; eine
 globale Konfigurationstabelle gibt es nicht.
 
 ### Schema-Version und Migration
 
-Die Version steht in `PRAGMA user_version` (aktuell 4). Beim Öffnen läuft
+Die Version steht in `PRAGMA user_version` (aktuell 5). Beim Öffnen läuft
 alles in **einer** Transaktion (`BEGIN IMMEDIATE`); die Schritte laufen
 nacheinander bis zur aktuellen Version:
 
@@ -45,11 +46,17 @@ nacheinander bis zur aktuellen Version:
 - **Version 2** (Projekte, aber noch ohne `sessions.end_reason`): Die
   Migration fügt die Spalte `end_reason` hinzu; vorhandene Sitzungen behalten
   den Wert „leer“.
-- **Version 3:** Die Migration legt `devices` und den Index
-  `devices_project` an.
-- **Version 4:** nichts zu tun.
+- **Version 3:** Die Migration legt `devices`, `device_projects` und deren
+  Index an (gleich im Schema der Version 5).
+- **Version 4** (`devices` mit `project_id`, genau ein Projekt je Gerät):
+  `_migrate_v4` benennt die alte Tabelle um, legt `devices` und
+  `device_projects` neu an und überträgt die Geräte; jedes Gerät bekommt einen
+  Eintrag für das Projekt aus `project_id` (`added` = `first_seen`, `last_used` =
+  `last_seen`). Erst danach fällt die alte Tabelle, damit ihr Löschen kein
+  `ON DELETE CASCADE` auf die neuen Einträge auslöst.
+- **Version 5:** nichts zu tun.
 - **Jede andere Version** (auch eine höhere): `SchemaError`; die Datei bleibt
-  unangetastet. Ein älterer Daemon kann eine v4-Datenbank deshalb nicht mehr
+  unangetastet. Ein älterer Daemon kann eine v5-Datenbank deshalb nicht mehr
   öffnen ([[decisions]]).
 
 Scheitert ein Schritt, wird zurückgerollt; die Migration ist deshalb
@@ -85,7 +92,7 @@ wiederholbar.
   Transaktion (Name, Port und Baudrate, sofern übergeben, im selben
   Statement). `lines` und `sessions` haben keine Fremdschlüssel; ihre
   Zuordnung läuft nur über die Spalte `project`, deshalb genügt das
-  Umschreiben (`_move_project_rows`). Die Geräte wandern über `ON UPDATE CASCADE` mit. Zeilen-`id`s
+  Umschreiben (`_move_project_rows`). Die Geräte-Einträge wandern über `ON UPDATE CASCADE` mit. Zeilen-`id`s
   und Sitzungsnummern bleiben, die globale `id`-Folge ebenso. Bei vergebener
   `id` oder vergebenem Namen (`IntegrityError`) und bei jedem anderen Fehler
   wird zurückgerollt, nichts ändert sich; gibt es das Projekt nicht, liefert
@@ -93,9 +100,10 @@ wiederholbar.
   neue `id`.
 - `clear_project` löscht alle Zeilen und Sitzungen des Projekts und vergisst
   dessen Sitzungszähler; die nächste Sitzung ist wieder Nummer 1. Die
-  `id`-Folge bleibt global unberührt; die Geräte des Projekts bleiben.
-- `delete_project` löscht zusätzlich den Projekt-Datensatz und (über
-  `ON DELETE CASCADE`) dessen Geräte.
+  `id`-Folge bleibt global unberührt; die Geräte-Einträge des Projekts bleiben.
+- `delete_project` löscht zusätzlich den Projekt-Datensatz und trägt seine
+  Geräte aus (`device_projects`); ein Gerät ohne weiteren Eintrag wird
+  gelöscht, ein Gerät mit anderen Projekten bleibt.
 
 ### Das System-Projekt Unknown
 
@@ -105,7 +113,7 @@ keinem Projekt zugeordnet sind ([[spec_rest_geraete#Das Projekt „Unknown“]])
 - **Anlegen:** Das Öffnen des Stores legt den Datensatz an, falls er fehlt
   (`_ensure_unknown`, eine Transaktion, idempotent, kein Schema-Wechsel). Dabei
   räumt es einmalig auf: Ein Projekt mit der Null-UUID, das nicht `Unknown`
-  heißt, bekommt eine neue UUID4 samt Zeilen, Sitzungen und Geräten; ein
+  heißt, bekommt eine neue UUID4 samt Zeilen, Sitzungen und Geräte-Einträgen; ein
   Projekt namens `Unknown` (ohne Beachtung der Schreibweise) heißt danach
   `Unknown-<n>` mit der kleinsten freien Nummer ab 1.
 - **Schutz:** `update_project`, `rekey_project` und `delete_project` auf
@@ -117,16 +125,21 @@ keinem Projekt zugeordnet sind ([[spec_rest_geraete#Das Projekt „Unknown“]])
 
 ## Geräte
 
-Ein Gerät ist ein Board, das über seine MAC einem Projekt gehört
-([[spec_rest_geraete]]). Die MAC ist Primärschlüssel, ein Board gehört also
-höchstens einem Projekt.
+Ein Gerät ist ein Board, das über seine MAC bekannt und für ein oder mehrere
+Projekte eingetragen ist ([[spec_rest_geraete#Geräte und Projekte]]). Die MAC
+ist Primärschlüssel von `devices`; welche Projekte dazugehören, steht in
+`device_projects`, ein Gerät hat immer mindestens einen Eintrag. Das **letzte
+Projekt** ist der Eintrag mit dem jüngsten `last_used` (bei Gleichstand der
+zuletzt angelegte). Ein Gerät kommt aus dem Store mit `projects` (Einträge
+`project_id`, `added`, `last_used`, das letzte Projekt zuerst) und
+`project_id` (= das letzte Projekt).
 
 | Methode | Aufgabe |
 |---|---|
-| `upsert_device(mac, project_id, label, chip)` | legt das Gerät an oder hängt es um bzw. aktualisiert es; ohne Angabe bleiben `label` und `chip` unverändert (`KEEP`). Liefert `(Gerät, created)`. `first_seen` und `last_seen` setzt nur das Anlegen; ein Upsert lässt `last_seen` unberührt |
-| `get_device(mac)`, `list_devices(project_id)` | Abfragen; die Liste ohne Projekt ist nach Projektreihenfolge, dann `mac` sortiert |
-| `touch_device(mac, chip)` | setzt `last_seen` auf jetzt (und `chip`, wenn übergeben) |
-| `delete_device(mac)` | gibt das Board frei |
+| `upsert_device(mac, project_id, label, chip)` | trägt das Gerät für das Projekt ein: legt das Gerät an, falls es fehlt, und den Eintrag, falls er fehlt (`added` = `last_used` = jetzt, das Projekt wird damit das letzte); ohne Angabe bleiben `label` und `chip` unverändert (`KEEP`). Ein vorhandener Eintrag bleibt unberührt. Liefert `(Gerät, created)`, `created` heißt: das Gerät war neu. `first_seen` und `last_seen` setzt nur das Anlegen des Geräts |
+| `get_device(mac)`, `list_devices(project_id)` | Abfragen; die Liste ohne Projekt ist nach dem letzten Projekt (Reihenfolge wie `list_projects`), dann `mac` sortiert; mit Projekt: die Geräte, die dafür eingetragen sind, nach `mac` |
+| `touch_device(mac, chip, project_id)` | setzt `last_seen` auf jetzt (und `chip`, wenn übergeben) sowie mit `project_id` `last_used` dieses Eintrags |
+| `delete_device(mac, project_id)` | trägt das Gerät aus dem Projekt aus; war es der letzte Eintrag, entfällt das Gerät. Ohne `project_id` entfällt das Gerät mit allen Einträgen |
 
 Die MAC prüft und normalisiert der Aufrufer ([[arch_verbindung#Board identifizieren]]);
 der Store speichert, was er bekommt.

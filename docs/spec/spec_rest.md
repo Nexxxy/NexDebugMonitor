@@ -104,13 +104,16 @@ Jeder Fehler (HTTP-Status ≥ 400) hat denselben Body:
 
 `message` ist ein englischer, für Menschen gedachter Text; sein Wortlaut ist
 **nicht** Teil des Vertrags und kann sich ändern. Clients entscheiden anhand
-von HTTP-Status und `code` (und `held_by`), nie anhand der Meldung.
+von HTTP-Status und `code` (und `held_by`/`projects`), nie anhand der Meldung.
 
-Bei `device_owned` trägt `error` zusätzlich `held_by` mit `id` und `name`
-des Projekts, dem das Board bzw. die Verbindung gehört, und `mac`:
+Bei `device_owned` (das Board ist für andere Projekte eingetragen, aber nicht
+für das angefragte, [[spec_rest_geraete#Geräte und Projekte]]) trägt `error`
+zusätzlich `mac`, `projects` (alle Projekte des Geräts als `{ "id", "name" }`,
+das letzte zuerst) und `held_by` (das letzte Projekt, `= projects[0]`; für
+Clients, die nur ein Projekt je Gerät kennen):
 
 ```json
-{ "error": { "code": "device_owned", "message": "Board 24:0a:c4:12:34:56 belongs to project PV-EINK", "held_by": { "id": "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33", "name": "PV-EINK" }, "mac": "24:0a:c4:12:34:56" } }
+{ "error": { "code": "device_owned", "message": "Board 24:0a:c4:12:34:56 is registered for projects PV-EINK, pet-hwtest — not for wetterstation", "held_by": { "id": "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33", "name": "PV-EINK" }, "projects": [ { "id": "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33", "name": "PV-EINK" }, { "id": "0b5e7a9c-1d2f-4a6b-8c3d-9e0f1a2b3c4d", "name": "pet-hwtest" } ], "mac": "24:0a:c4:12:34:56" } }
 ```
 
 Alle anderen Fehler haben nur `code` und `message`.
@@ -120,10 +123,10 @@ Alle anderen Fehler haben nur `code` und `message`.
 | 400 | `invalid_param` | Parameter fehlt (auch `project`), falscher Typ (z. B. `session=abc`), ungültige Regex, Wert außerhalb des Bereichs, ungültiger Projektname, ungültige Projekt-`id` |
 | 404 | `not_found` | unbekanntes Projekt, unbekannte Sitzung oder unbekannter Pfad |
 | 4xx | `invalid_param` | weitere Client-Fehler der Web-Schicht (z. B. 405 bei falscher Methode) behalten ihren HTTP-Status |
-| 409 | `port_not_connected` | `send`/`reset` ohne verbundenen Port (auch im Zustand `identifying`) |
+| 409 | `port_not_connected` | `send`/`reset` ohne verbundenen Port (auch im Zustand `identifying`) oder im Zustand `standby` (die Verbindung ist einem anderen Projekt zugeordnet bzw. keinem, während mehrere Projekte den Port eintragen) |
 | 409 | `no_port_configured` | `acquire` bzw. `release` (mit `project`, ohne `port`), solange das Projekt keinen Port hat |
 | 409 | `port_released` | `identify` bzw. `assign` mit Neu-Öffnen, während die Verbindung freigegeben ist (Zustand `released`) |
-| 409 | `device_owned` | die MAC bzw. die Verbindung gehört einem anderen Projekt: `release` mit `project` ohne `force_flash`, `assign` bzw. `PUT /api/devices/{mac}` ohne `force`, `send`/`reset` auf eine Verbindung, die einem anderen Projekt zugeordnet ist ([[spec_rest_geraete]]) |
+| 409 | `device_owned` | die MAC ist nur für andere Projekte eingetragen (neue Kombination Gerät ↔ Projekt): `release` mit `project` ohne `force_flash`, `assign` bzw. `PUT /api/devices/{mac}` ohne `force` ([[spec_rest_geraete#Geräte und Projekte]]) |
 | 409 | `system_project` | `PATCH` oder `DELETE` des System-Projekts `Unknown` |
 | 409 | `name_taken` | ein Projekt mit diesem Namen existiert schon (auch der reservierte Name `Unknown`) |
 | 409 | `id_taken` | `PATCH` mit einer `id`, die ein anderes Projekt hat; `POST` oder `PATCH` mit der Null-UUID des System-Projekts |
@@ -179,7 +182,7 @@ Verbindungsverlust `warn`.
 |---|---|
 | `id` | UUID (String) in kanonischer Form mit Bindestrichen (36 Zeichen), kleingeschrieben; beim Anlegen optional vorgebbar, sonst erzeugt der Daemon eine zufällige UUID (Version 4); per `PATCH` änderbar |
 | `name` | 1–40 Zeichen (nach dem Entfernen von Leerraum am Anfang und Ende), ohne Beachtung von Groß-/Kleinschreibung eindeutig, ohne Steuerzeichen, sieht nicht wie eine UUID aus |
-| `state` | `connected`, `connecting`, `identifying`, `released` oder `no_port` (s. [[#Port-Zustände]]) |
+| `state` | `connected`, `standby`, `connecting`, `identifying`, `released` oder `no_port` (s. [[#Port-Zustände]]) |
 | `state_since` | Zeitpunkt des letzten Zustandswechsels |
 | `port`, `baud` | aktuelle Konfiguration des Projekts; `port` ist `null`, solange keiner gesetzt ist; `baud` Standard `115200` |
 | `session` | Nummer der laufenden Sitzung des Projekts, `null` vor der ersten |
@@ -188,13 +191,16 @@ Verbindungsverlust `warn`.
 | `last_error` | letzter Fehler beim Öffnen des Ports (Text des Betriebssystems, z. B. „Access is denied“), `null` wenn keiner; im Zustand `no_port` immer `null` |
 | `created` | Anlegezeitpunkt des Projekts |
 | `system` | `true` nur beim System-Projekt `Unknown` ([[spec_rest_geraete#Das Projekt „Unknown“]]) |
-| `devices` | Liste `{ "mac", "label", "port" }` der Geräte des Projekts; `port` ist der Port, an dem das Gerät gerade identifiziert steckt, sonst `null` |
+| `devices` | Liste `{ "mac", "label", "port" }` der Geräte, die für das Projekt eingetragen sind (auch solche, die zusätzlich für andere Projekte eingetragen sind, [[spec_rest_geraete#Geräte und Projekte]]); `port` ist der Port, an dem das Gerät gerade identifiziert steckt, sonst `null` |
 | `board` | was an der Verbindung des eingetragenen Ports hängt, aus Sicht dieses Projekts: `own` (Verbindung diesem Projekt zugeordnet), `other` (einem anderen Projekt zugeordnet), `unknown` (niemandem zugeordnet — auch solange für den eingetragenen Port noch keine Verbindung läuft), `null` (kein Port, Zustand `no_port`) |
 | `board_owner` | bei `other`: `{ "id", "name" }` des Projekts, dem die Verbindung zugeordnet ist; sonst `null` |
 
 `state`, `state_since`, `lease_remaining_s` und `last_error` beschreiben die
 Verbindung des eingetragenen Ports; Projekte mit demselben Port zeigen
-dieselben Werte. `session` ist projekteigen.
+dieselben Werte — mit einer Ausnahme: Ist die Verbindung `connected`, aber
+einem anderen Projekt zugeordnet (`board: "other"`) oder keinem, während
+mehrere Projekte den Port eintragen (`board: "unknown"`), zeigt das Projekt
+`standby` (s. [[#Port-Zustände]]). `session` ist projekteigen.
 
 **Verbindung** (`Connection`, eine je Port) und **Gerät** (`Device`) — die
 Objekte und ihre Regeln stehen in [[spec_rest_geraete#Datenobjekte]].
@@ -236,11 +242,14 @@ beendet sie. Die `counts` zählen nur
 ### Port-Zustände
 
 Jede Verbindung (je Port) hat ihren eigenen Zustand; ein Projekt zeigt den
-Zustand der Verbindung seines eingetragenen Ports.
+Zustand der Verbindung seines eingetragenen Ports — außer `standby`, den es
+nur aus Projekt-Sicht gibt (die `Connection` selbst steht dann auf
+`connected`).
 
 | Zustand | Bedeutung |
 |---|---|
-| `connected` | Port offen, Daten fließen |
+| `connected` | Port offen, Daten fließen; aus Projekt-Sicht: und die Verbindung ist diesem Projekt zugeordnet (`board: "own"`) — oder keinem (`board: "unknown"`), und das Projekt ist das einzige, das den Port einträgt (`Unknown` zählt nicht) |
+| `standby` | nur Projekt-Sicht: Port offen, aber die Verbindung ist einem anderen Projekt zugeordnet (`board: "other"`) oder keinem, während mehrere Projekte den Port eintragen (`board: "unknown"`, [[spec_rest_geraete#Zuordnung]]). Kommt ein Projekt an den Port dazu oder geht eines weg (anlegen, Port ändern bzw. entfernen, löschen), wechselt der Zustand der anderen entsprechend. `send`/`reset` sind 409 `port_not_connected`; `release` und `acquire` sind erlaubt (Flashen ist der Weg, das Board zu übernehmen), `lines`, `wait` und der Strom unverändert |
 | `connecting` | Port soll offen sein, ist es nicht (Board fehlt, Port belegt); der Daemon versucht es jede Sekunde erneut |
 | `identifying` | Port kurz geschlossen, `esptool` liest die MAC; das Board startet danach neu. Danach `connected` (bzw. `connecting`). `send`/`reset` sind 409 `port_not_connected` |
 | `released` | Port auf Anfrage freigegeben, der Daemon fasst ihn nicht an |

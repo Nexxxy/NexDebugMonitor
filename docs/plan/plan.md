@@ -39,11 +39,13 @@ Ideen und bewusst offene Folge-Tasks, noch nicht eingeplant:
 
 - **LAN/Telnet-Verbindung** — Gegenstück in der Lib (ein `LogOutInterface`
   für TCP) fehlt noch; Port-Freigabe entfällt dort.
-- **MAC im Boot-Marker der Lib** (`#NEXLOG BOOT reason=… mac=…`): würde die
-  Identität bei jedem Boot ohne `esptool` liefern, etwa nach einem
-  Daemon-Neustart bei laufendem Board. Zurückgestellt — das Popup deckt den
-  Fall ab, und eine Kern-Änderung zwingt alle Projekt-Kopien zum Abgleich
-  ([[spec_lib]]); abgeschlossenes Vorhaben: [[plan_geraete]].
+- **MAC im Boot-Marker der Lib** (`#NEXLOG BOOT reason=… project=… mac=…`):
+  Der Marker trägt inzwischen die Projekt-`id` (`project=`, [[spec_protokoll#Boot-Marker]]);
+  die MAC fehlt weiter. Sie würde die Identität bei jedem Boot ohne `esptool`
+  liefern, etwa nach einem Daemon-Neustart bei laufendem Board. Zurückgestellt —
+  das Popup und die Projekt-`id` im Marker decken den Fall weitgehend ab, und
+  eine Kern-Änderung zwingt alle Projekt-Kopien zum Abgleich ([[spec_lib]]);
+  abgeschlossenes Vorhaben: [[plan_geraete]].
 - **MCP-Wrapper** als dünne Schicht auf die REST-API, falls ein Modell
   ihn direkt nutzen soll.
 - **Lib-Fehler beheben** — u. a. fortgesetzte Zeilen nach Unterbrechung

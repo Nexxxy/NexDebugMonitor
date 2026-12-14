@@ -24,6 +24,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .projectfile import canonical_uuid
+
 LEVELS = ("debug", "info", "warn", "error")
 """Lib-Level in aufsteigender Rangfolge; ``raw`` steht außerhalb."""
 
@@ -38,7 +40,8 @@ _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
 _LIB_PREFIX_RE = re.compile(r"^(?P<ansi>(?:\x1b\[[0-?]*[ -/]*[@-~])*)(?P<ms>\d+) \] ")
 _SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
 _LIB_COLOR_RE = re.compile(r"(?:0;)?3([1247])")
-_BOOT_MARKER_RE = re.compile(r"^#NEXLOG BOOT reason=(?P<reason>\S.*?)\s*$")
+# Boot-Marker: nach dem Präfix Felder "key=value", durch Leerraum getrennt
+_BOOT_MARKER_PREFIX = "#NEXLOG BOOT "
 # exakte Lib-Sequenz (Lib-Farbe + "<millis> ] ") irgendwo in einer Zeile, auf Byte-Ebene
 _LIB_SEQ_RE = re.compile(rb"\x1b\[(?:0;)?3[1247]m\d+ \] ")
 
@@ -60,6 +63,9 @@ class ParsedLine:
     ``boot_reason`` ist der Wert aus dem Boot-Marker. Ist ``boot_reason`` gesetzt,
     ``session_start`` aber nicht, gehört der Marker zur laufenden Sitzung (die mit der
     ROM-Meldung desselben Boots begann) und ergänzt nur deren Boot-Grund.
+    ``project_id`` ist die Projekt-``id`` aus dem Feld ``project=`` des Boot-Markers
+    (kanonische UUID, kleingeschrieben); ``None`` ohne Marker, ohne das Feld oder bei
+    ungültigem Wert.
     """
 
     text: str
@@ -69,10 +75,31 @@ class ParsedLine:
     partial: bool = False
     session_start: str | None = None
     boot_reason: str | None = None
+    project_id: str | None = None
 
 
 def strip_ansi(s: str) -> str:
     return _ANSI_RE.sub("", s)
+
+
+def parse_boot_marker(text: str) -> tuple[str, str | None] | None:
+    """Boot-Marker im ``text`` einer ``info``-Lib-Zeile → ``(reason, project_id)``.
+
+    ``None``, wenn ``text`` kein Marker ist (anderes Präfix, ``reason`` fehlt oder ist
+    leer). ``project_id`` ist ``None`` ohne gültiges Feld ``project``. Unbekannte Felder
+    und Teile ohne ``=`` zählen nicht; bei doppelten Feldern gilt das erste.
+    """
+    if not text.startswith(_BOOT_MARKER_PREFIX):
+        return None
+    fields: dict[str, str] = {}
+    for part in text[len(_BOOT_MARKER_PREFIX):].split():
+        key, sep, value = part.partition("=")
+        if sep and key not in fields:
+            fields[key] = value
+    reason = fields.get("reason")
+    if not reason:
+        return None
+    return reason, canonical_uuid(fields.get("project"))
 
 
 def level_from_prefix(ansi: str) -> str:
@@ -177,14 +204,15 @@ class LineParser:
         level, text, device_ms = parse_line(raw)
         session_start: str | None = None
         boot_reason: str | None = None
+        project_id: str | None = None
 
         if device_ms is None:
             if text.lstrip("\x00 \t").startswith("rst:0x"):
                 session_start = REASON_ROM_RESET
         else:
-            marker = _BOOT_MARKER_RE.match(text) if level == "info" else None
+            marker = parse_boot_marker(text) if level == "info" else None
             if marker:
-                boot_reason = marker.group("reason")
+                boot_reason, project_id = marker
                 # ROM-Meldung und Marker desselben Boots ergeben eine Sitzung
                 if not (self._session_kind == REASON_ROM_RESET and not self._lib_seen):
                     session_start = REASON_BOOT_MARKER
@@ -210,6 +238,7 @@ class LineParser:
             partial=partial,
             session_start=session_start,
             boot_reason=boot_reason,
+            project_id=project_id,
         )
 
 

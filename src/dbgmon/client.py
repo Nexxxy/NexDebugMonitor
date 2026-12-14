@@ -153,8 +153,10 @@ class Client:
         """``PUT``; liefert ``(HTTP-Status, Body)`` — 201 angelegt, 200 geändert."""
         return self.request_status("PUT", path, body=body, timeout=timeout)
 
-    def delete(self, path: str, timeout: float = READ_TIMEOUT_S) -> Any:
-        return self.request("DELETE", path, timeout=timeout)
+    def delete(
+        self, path: str, query: dict[str, Any] | None = None, timeout: float = READ_TIMEOUT_S
+    ) -> Any:
+        return self.request("DELETE", path, query=query, timeout=timeout)
 
     # ------------------------------------------------------------------ WebSocket
 

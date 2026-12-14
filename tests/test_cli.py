@@ -281,7 +281,7 @@ def test_format_board_line() -> None:
     own["devices"][0]["port"] = None  # Gerät steckt nicht: keine MAC
     assert cli.format_board(own) == "board: own"
     other = {**PROJECT, "board": "other", "board_owner": {"id": "x", "name": "PV-EINK"}}
-    assert cli.format_board(other) == "board: belongs to project PV-EINK"
+    assert cli.format_board(other) == "board: assigned to project PV-EINK"
     assert cli.format_board({**PROJECT, "board": "unknown"}) == "board: unknown"
     assert cli.format_board({**PROJECT, "board": None}) == "board: -"
 
@@ -293,12 +293,17 @@ def test_format_devices_and_connections() -> None:
         "last_seen": "2026-11-13T14:01:58.003+01:00",
     }
     other = {**dev, "mac": "11:22:33:44:55:66", "label": "Küche", "port": None, "chip": None}
-    rows = cli.format_devices([dev, other])
-    assert rows[0].split() == ["MAC", "LABEL", "PROJECT", "PORT", "CHIP", "LAST", "SEEN"]
+    multi = {**other, "mac": "22:22:33:44:55:66", "projects": [
+        {"id": "y", "name": "pv", "added": "x", "last_used": "x"},
+        {"id": "x", "name": "wetter", "added": "x", "last_used": "x"},
+    ]}
+    rows = cli.format_devices([dev, other, multi])
+    assert rows[0].split() == ["MAC", "LABEL", "PROJECTS", "PORT", "CHIP", "LAST", "SEEN"]
     assert rows[1].split() == [
         "aa:bb:cc:dd:ee:ff", "-", "wetter", "COM3", "ESP32-D0WD-V3", "2026-11-13", "14:01:58",
     ]
     assert rows[2].split()[:5] == ["11:22:33:44:55:66", "Küche", "wetter", "-", "-"]
+    assert rows[3].split()[:3] == ["22:22:33:44:55:66", "Küche", "pv,wetter"]  # das letzte zuerst
     conn = {"port": "COM3", "state": "identifying", "identity": "identifying", "mac": None, "project": None}
     assert cli.format_connections([conn])[1].split() == ["COM3", "identifying", "identifying", "-"]
 
@@ -449,7 +454,8 @@ def test_status_connections_table_and_board_line(capsys, daemon, monkeypatch) ->
     assert rc == 0 and out.splitlines()[-1] == f"board: own ({MAC1})"
     daemon.manager.assign("COM4", "a")  # COM4 gehört jetzt a, b trägt ihn ein
     rc, out, _ = _run(capsys, "-p", "b", "status")
-    assert out.splitlines()[-1] == "board: belongs to project a"
+    assert out.splitlines()[-1] == "board: assigned to project a"
+    assert "standby" in out
 
     monkeypatch.delenv("DBGMON_PROJECT")
     rc, out, _ = _run(capsys, "status")
@@ -540,7 +546,7 @@ def test_handshake_board_line(capsys, daemon, monkeypatch, requests_log) -> None
     _board_of(daemon, daemon.b)  # COM3: Board von b — nach dem Identifizieren gehört die Verbindung b
     daemon.manager.identify("COM3")
     rc, out, _ = _run(capsys, "handshake")
-    assert out.splitlines()[-1] == "board: belongs to project b"
+    assert out.splitlines()[-1] == "board: assigned to project b"
     rc, out, _ = _run(capsys, "-p", "b", "handshake")  # b trägt COM4 ein, dort steckt keins von b
     assert out.splitlines()[-1] == "board: own"  # COM4 ist b zugeordnet (select)
 
@@ -1404,7 +1410,8 @@ def test_release_device_owned_exits_5_and_force_flash(capsys, daemon) -> None:
     rc, out, err = _run(capsys, "release")  # DBGMON_PROJECT=a, Port COM3
     assert rc == cli.EXIT_DEVICE_OWNED == 5
     assert out == ""
-    assert f"board {MAC1} belongs to project b" in err and "Ask the user before using --force-flash" in err
+    assert f"board {MAC1} is registered for project b (device_owned)" in err
+    assert "Ask the user before using --force-flash" in err
     conn = daemon.manager.connection("COM3")
     assert conn.link.status().state != "released" and conn.assigned == daemon.b
     assert daemon.store.get_device(MAC1)["project_id"] == daemon.b
@@ -1414,17 +1421,29 @@ def test_release_device_owned_exits_5_and_force_flash(capsys, daemon) -> None:
     resp = _json_lines(out)[0]
     assert resp["released"] is True and resp["forced"] is True
     assert resp["project"] == daemon.a and resp["mac"] == MAC1 and resp["port"] == "COM3"
-    assert daemon.store.get_device(MAC1)["project_id"] == daemon.a
+    dev = daemon.store.get_device(MAC1)
+    assert dev["project_id"] == daemon.a  # zusätzlich eingetragen, b behält das Gerät
+    assert [e["project_id"] for e in dev["projects"]] == [daemon.a, daemon.b]
     assert conn.assigned == daemon.a and conn.assigned_by == "device"
     assert daemon.macs.calls == ["COM3"]  # einmal identifiziert, danach bekannt
 
 
-def test_device_owned_exits_5_for_other_commands(capsys, daemon) -> None:
-    """``send`` auf eine Verbindung eines anderen Projekts: Exit 5 (zentral in ``main``)."""
-    daemon.manager.assign("COM4", "a")  # COM4 gehört jetzt a, b trägt ihn ein
+def test_release_force_flash_text(capsys, daemon) -> None:
+    _board_of(daemon, daemon.b)
+    rc, out, err = _run(capsys, "release", "--force-flash")
+    assert rc == 0
+    assert f"board {MAC1} also registered for project a (--force-flash)" in out + err
+
+
+def test_send_in_standby_exits_4(capsys, daemon) -> None:
+    """``send`` auf eine Verbindung, die einem anderen Projekt zugeordnet ist (Zustand
+    ``standby``): 409 ``port_not_connected``, Exit 4."""
+    daemon.manager.assign("COM4", "a")  # COM4 ist jetzt a zugeordnet, b trägt ihn ein
     rc, _, err = _run(capsys, "-p", "b", "send", "x")
-    assert rc == cli.EXIT_DEVICE_OWNED
-    assert "belongs to project a" in err and "device_owned" in err
+    assert rc == cli.EXIT_ERROR
+    assert "port_not_connected" in err and "standby" in err and "assigned to project a" in err
+    rc, _, err = _run(capsys, "-p", "b", "reset")
+    assert rc == cli.EXIT_ERROR and "port_not_connected" in err
 
 
 # ---------------------------------------------------------------- devices, device, identify, assign
@@ -1436,8 +1455,8 @@ def test_device_set_devices_and_rm(capsys, daemon, monkeypatch) -> None:
 
     rc, out, _ = _run(capsys, "device", "set", "24-0A-C4-12-34-56", "--label", "Küche")
     assert rc == 0, out
-    assert out.splitlines()[0] == f"Device {MAC1} created"
-    assert out.splitlines()[1].split()[:3] == ["MAC", "LABEL", "PROJECT"]
+    assert out.splitlines()[0] == f"Device {MAC1} added to project a"
+    assert out.splitlines()[1].split()[:3] == ["MAC", "LABEL", "PROJECTS"]
     assert out.splitlines()[2].split()[:3] == [MAC1, "Küche", "a"]
     dev = daemon.store.get_device(MAC1)
     assert dev["project_id"] == daemon.a and dev["label"] == "Küche"
@@ -1476,6 +1495,32 @@ def test_device_set_devices_and_rm(capsys, daemon, monkeypatch) -> None:
     assert rc == 0 and _json_lines(out) == [{"deleted": True}]
 
 
+def test_device_set_second_project_and_rm_with_project(capsys, daemon, monkeypatch, requests_log) -> None:
+    daemon.store.upsert_device(MAC1, daemon.b)
+    # schon für a eingetragen? nein, nur für b: --force trägt zusätzlich ein
+    rc, out, _ = _run(capsys, "device", "set", MAC1, "--force")  # DBGMON_PROJECT=a
+    assert rc == 0 and out.splitlines()[0] == f"Device {MAC1} added to project a"
+    assert out.splitlines()[2].split()[:3] == [MAC1, "-", "a,b"]  # das letzte Projekt zuerst
+    rc, out, _ = _run(capsys, "-p", "B", "device", "set", MAC1, "--label", "x")
+    assert rc == 0 and out.splitlines()[0] == f"Device {MAC1} updated"
+
+    # device rm nimmt DBGMON_PROJECT nicht: ohne -p das ganze Gerät — hier mit -p nur b
+    path = f"/api/devices/{MAC1.replace(':', '%3A')}"
+    requests_log.clear()
+    rc, out, _ = _run(capsys, "device", "rm", MAC1, "-p", "b")
+    assert rc == 0 and out.strip() == f"Device {MAC1} removed from project b"
+    assert requests_log == [("DELETE", path, {"project": "b"})]
+    dev = daemon.store.get_device(MAC1)
+    assert dev is not None and [e["project_id"] for e in dev["projects"]] == [daemon.a]
+    rc, _, err = _run(capsys, "device", "rm", MAC1, "-p", "b")
+    assert rc == cli.EXIT_ERROR and "not_found" in err
+    requests_log.clear()
+    rc, out, _ = _run(capsys, "device", "rm", MAC1)  # DBGMON_PROJECT=a gilt hier nicht
+    assert rc == 0 and out.strip() == f"Device {MAC1} released"
+    assert requests_log == [("DELETE", path, {"project": None})]  # ohne project-Parameter
+    assert daemon.store.get_device(MAC1) is None
+
+
 def test_device_set_errors(capsys, daemon) -> None:
     rc, _, err = _run(capsys, "device", "set", "kaputt")
     assert rc == cli.EXIT_ERROR and "invalid_param" in err
@@ -1490,10 +1535,13 @@ def test_device_set_owned_exits_5_and_force(capsys, daemon) -> None:
     daemon.store.upsert_device(MAC1, daemon.b)
     rc, out, err = _run(capsys, "device", "set", MAC1)  # DBGMON_PROJECT=a
     assert rc == cli.EXIT_DEVICE_OWNED and out == ""
-    assert f"board {MAC1} belongs to project b" in err and "Ask the user before using --force" in err
+    assert f"board {MAC1} is registered for project b (device_owned)" in err
+    assert "Ask the user before using --force" in err
     assert daemon.store.get_device(MAC1)["project_id"] == daemon.b
     rc, out, _ = _run(capsys, "device", "set", MAC1, "--force")
-    assert rc == 0 and daemon.store.get_device(MAC1)["project_id"] == daemon.a
+    dev = daemon.store.get_device(MAC1)
+    assert rc == 0 and dev["project_id"] == daemon.a
+    assert [e["project_id"] for e in dev["projects"]] == [daemon.a, daemon.b]  # b behält es
 
 
 def test_identify(capsys, daemon, requests_log) -> None:
@@ -1565,14 +1613,16 @@ def test_assign(capsys, daemon) -> None:
     daemon.manager.identify("COM3")
     rc, out, err = _run(capsys, "assign")  # DBGMON_PROJECT=a, Port COM3
     assert rc == cli.EXIT_DEVICE_OWNED and out == ""
-    assert f"board {MAC1} belongs to project b" in err and "Ask the user before using --force" in err
+    assert f"board {MAC1} is registered for project b (device_owned)" in err
+    assert "Ask the user before using --force" in err
     assert daemon.manager.connection("COM3").assigned == daemon.b
 
     rc, out, _ = _run(capsys, "assign", "--force", "--json")
     assert rc == 0
     (conn,) = _json_lines(out)
     assert conn["project"]["name"] == "a" and conn["assigned_by"] == "device" and conn["mac"] == MAC1
-    assert daemon.store.get_device(MAC1)["project_id"] == daemon.a
+    dev = daemon.store.get_device(MAC1)
+    assert dev["project_id"] == daemon.a and len(dev["projects"]) == 2  # zusätzlich eingetragen
     rc, out, _ = _run(capsys, "assign")
     assert out.strip() == f"Port COM3 assigned to project a (device, board {MAC1})"
 
@@ -1583,7 +1633,7 @@ def test_assign(capsys, daemon) -> None:
 def test_init_shows_board_line(capsys, daemon, monkeypatch) -> None:
     _fw_dir(monkeypatch)
     rc, out, _ = _run(capsys, "init", "--port", "COM3")
-    assert rc == 0 and out.splitlines()[-1] == "board: belongs to project a"
+    assert rc == 0 and out.splitlines()[-1] == "board: assigned to project a"
 
 
 def test_acquire_without_port_exits_4(capsys, daemon) -> None:
@@ -1777,16 +1827,19 @@ def test_flash_device_owned_does_not_run_command(capsys, daemon, tmp_path) -> No
     assert rc == cli.EXIT_DEVICE_OWNED
     assert not marker.exists()  # COMMAND lief nicht
     assert out == ""
-    assert f"board {MAC1} belongs to project b" in err and "Ask the user before using --force-flash" in err
+    assert f"board {MAC1} is registered for project b (device_owned)" in err
+    assert "Ask the user before using --force-flash" in err
     assert _host_texts(daemon) == [] and _host_texts(daemon, "b") == []  # keine Marker
     assert daemon.manager.connection("COM3").link.status().state != "released"
 
-    # nur nach Rückfrage beim Nutzer: --force-flash hängt das Board um und flasht
+    # nur nach Rückfrage beim Nutzer: --force-flash trägt das Board zusätzlich ein und flasht
     rc, _, err = _run(capsys, "flash", "--force-flash", "--", sys.executable, "-c", _CHILD, "a")
     assert rc == 3
-    assert f"board {MAC1} moved to project a" in err
+    assert f"board {MAC1} also registered for project a (--force-flash)" in err
     assert _host_texts(daemon) == ["flash start", "flash end rc=3"]
-    assert daemon.store.get_device(MAC1)["project_id"] == daemon.a
+    dev = daemon.store.get_device(MAC1)
+    assert dev["project_id"] == daemon.a
+    assert [e["project_id"] for e in dev["projects"]] == [daemon.a, daemon.b]
     wait_until(lambda: _state(daemon.manager, "a") == "connected")
 
 

@@ -40,7 +40,9 @@ letzte Zeile `dbgmon <version>`; mit
 Projekt zeigt es die Felder dieses Projekts (`Project`, `State`, `Port`,
 `Session`, `Last ID`, `Lease`, `Last error`) und eine Zeile `board:` —
 `board: own (24:0a:…)` (die MAC des eigenen Geräts am Port; ohne sie
-`board: own`), `board: belongs to project X`, `board: unknown` oder
+`board: own`), `board: assigned to project X` (Zustand `standby`),
+`board: unknown` (Zustand `connected`, wenn nur dieses Projekt den Port
+einträgt, sonst `standby`) oder
 `board: -` (nach `board`/`board_owner`, [[spec_rest#Datenobjekte]]). Dieselbe
 Zeile schließt jede Textausgabe, die die Felder eines Projekts zeigt
 (`init`, `project add`, `project set`, `acquire`, `reset`).

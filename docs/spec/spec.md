@@ -39,9 +39,11 @@ Zum Scope gehören:
   **Port** genau eine Verbindung, ihre Zeilen landen im zugeordneten
   Projekt (eigene Zeilen und Sitzungen je Projekt), alle Projekte in einer
   Datenbank.
-- Boards per MAC (`esptool`) erkennen, Geräte je Projekt führen und das
-  falsche Board nicht flashen (Flash-Schutz); Zeilen unbekannter Boards
-  sammelt das System-Projekt `Unknown` ([[spec_rest_geraete]]).
+- Boards per MAC (`esptool`) bzw. per Projekt-`id` im Boot-Marker der
+  Firmware erkennen, Geräte je Projekt führen (ein Board darf für mehrere
+  Projekte eingetragen sein) und das falsche Board nicht flashen
+  (Flash-Schutz); Zeilen unbekannter Boards sammelt das System-Projekt
+  `Unknown` ([[spec_rest_geraete]]).
 - Löschen des Verlaufs je Projekt (Clear) sowie Anlegen, Umbenennen und
   Löschen von Projekten.
 - Dasselbe Firmware-Projekt auf **mehreren Rechnern** (je eigener Daemon,

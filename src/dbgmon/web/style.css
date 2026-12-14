@@ -29,6 +29,7 @@
   --sep-border: #93acdb;
 
   --state-connected: #15803d;
+  --state-standby: #64748b;
   --state-connecting: #b45309;
   --state-released: #4b5d7a;
   --state-no_port: #6b7280;
@@ -36,8 +37,10 @@
   --state-system: #6d4fa3;
   --danger: #c81e1e;
 
-  /* Zustandspunkte der Projektauswahl: grün / gelb / grau */
+  /* Zustandspunkte der Projektauswahl: grün / gelb / grau; standby neutral (Port offen,
+     Board gehört gerade einem anderen bzw. keinem Projekt) */
   --dot-connected: #16a34a;
+  --dot-standby: #94a3b8;
   --dot-connecting: #eab308;
   --dot-released: #9ca3af;
   --dot-no_port: #d1d5db;
@@ -78,6 +81,7 @@
     --sep-border: #3d5a91;
 
     --state-connected: #16a34a;
+    --state-standby: #64748b;
     --state-connecting: #c27a0e;
     --state-released: #5b6f91;
     --state-no_port: #5b6370;
@@ -86,6 +90,7 @@
     --danger: #dc2626;
 
     --dot-connected: #22c55e;
+    --dot-standby: #64748b;
     --dot-connecting: #facc15;
     --dot-released: #8d95a0;
     --dot-no_port: #4b5260;
@@ -176,6 +181,7 @@ header { flex: none; border-bottom: 1px solid var(--border); background: var(--b
   background: var(--state-unknown);
 }
 .badge.state-connected { background: var(--state-connected); }
+.badge.state-standby { background: var(--state-standby); }
 .badge.state-connecting { background: var(--state-connecting); }
 .badge.state-released { background: var(--state-released); }
 .badge.state-no_port { background: var(--state-no_port); }
@@ -281,6 +287,7 @@ fieldset label.lvl-error { color: var(--lvl-error); }
   flex: none;
 }
 .dot.state-connected { background: var(--dot-connected); }
+.dot.state-standby { background: transparent; box-shadow: inset 0 0 0 2px var(--dot-standby); }
 .dot.state-connecting { background: var(--dot-connecting); }
 .dot.state-released { background: var(--dot-released); }
 .dot.state-no_port { background: var(--dot-no_port); }
@@ -288,9 +295,10 @@ fieldset label.lvl-error { color: var(--lvl-error); }
 header.stale .dot { opacity: 0.5; }
 
 /* Farbe in der aufgeklappten Liste (nicht jeder Browser zeigt sie; das Symbol
-   ●/◐/○ vor dem Namen trägt den Zustand auch ohne Farbe) */
+   ●/◎/◐/○ vor dem Namen trägt den Zustand auch ohne Farbe) */
 #project-select option { color: var(--fg); }
 #project-select option.state-connected { color: var(--dot-connected); }
+#project-select option.state-standby { color: var(--muted); }
 #project-select option.state-connecting { color: var(--lvl-warn); }
 #project-select option.state-released { color: var(--muted); }
 #project-select option.state-no_port { color: var(--muted); }
@@ -339,6 +347,7 @@ button.icon { padding: 3px 7px; min-width: 2.2em; }
 .dev-mac { font-family: var(--mono); }
 .dev-port { font-family: var(--mono); color: var(--state-connected); }
 .dev-chip { font-size: 11px; }
+.dev-also { font-size: 11px; font-style: italic; }
 button.dev-btn { padding: 0 5px; min-width: 0; border-color: transparent; background: transparent; }
 button.dev-btn:hover:not(:disabled) { border-color: var(--accent); }
 

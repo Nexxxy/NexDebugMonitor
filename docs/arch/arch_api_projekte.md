@@ -66,14 +66,17 @@ sortiert), `projects_on_port(port)`. Die Tabellen dahinter sind copy-on-write
   bzw. „Configuration: …“; `_sync_connections` öffnet neue und schließt
   verwaiste Verbindungen (ein Port, den kein Projekt mehr einträgt), danach
   setzt `_sync_port_baud` die Baudrate beider Ports neu (beendet dabei eine
-  Freigabe, `end_release`).
+  Freigabe, `end_release`). Weil der Zustand `standby` an der Zahl der Projekte
+  am Port hängt ([[arch_verbindung_geraete#Zustand standby]]), veröffentlicht
+  `_publish_port_status` bei einer Port-Änderung und beim Anlegen eines Projekts
+  mit Port `status` an die übrigen Projekte des alten und des neuen Ports.
 
 ## Umschlüsseln, Löschen, Clear
 
 - **Umschlüsseln:** `update` mit einer neuen `id` (`_rekey`, unter der Sperre
   des Managers; eine `id` eines anderen Projekts ist `id_taken`): Unter den
   Sperren aller Verbindungen wird der alte `Monitor` geschlossen, und
-  `Store.rekey_project` stellt Projekt, Zeilen, Sitzungen und Geräte in einer
+  `Store.rekey_project` stellt Projekt, Zeilen, Sitzungen und Geräte-Einträge in einer
   Transaktion um ([[arch_history#Projekte]]; `name`, `port`, `baud` und Port
   entfernen des Aufrufs gelten in derselben Transaktion). Ein neuer `Monitor`
   übernimmt an derselben Stelle der Reihenfolge, die Verbindungen übertragen
@@ -86,9 +89,12 @@ sortiert), `projects_on_port(port)`. Die Tabellen dahinter sind copy-on-write
 - **Löschen:** Unter den Sperren aller Verbindungen schließt `Monitor.close()`
   den Monitor — danach schreibt er keine Zeilen mehr, und jede Operation darauf
   endet mit `not_found` —, `Store.delete_project` löscht das Projekt samt
-  Zeilen, Sitzungen und Geräten, und die Verbindungen lösen ihre Zuordnung
+  Zeilen und Sitzungen und trägt seine Geräte aus (ein Gerät ohne weiteres
+  Projekt wird gelöscht), und die Verbindungen lösen ihre Zuordnung
   (`project_removed`; das Routing fällt auf `Unknown` zurück). Dann schließt
-  `_sync_connections` Ports ohne Projekt, `sync_baud` und ein Statusereignis
+  `_sync_connections` Ports ohne Projekt; eine Verbindung, die dem Projekt
+  zugeordnet war und weiterläuft, folgt über `device_changed` dem letzten
+  verbleibenden Projekt ihrer MAC. `sync_baud` und ein Statusereignis
   folgen für die übrigen; zuletzt geht `project_deleted` hinaus.
 - **Clear:** `ProjectManager.clear` löscht unter den Sperren aller Verbindungen
   Zeilen und Sitzungen (`Store.clear_project`), veröffentlicht `cleared` und
@@ -130,25 +136,31 @@ Die Endpunkte `/api/connections*` und `/api/devices*` sind daemonweit (kein
   `{identified, message, connection}`. Die Body-Modelle (`PortBody`,
   `AssignBody`) erlauben einen fehlenden Body; die Pflichtfelder prüft der
   Manager.
-- **Geräte:** `devices(project)` listet nach Projekt, dann `mac`;
-  `device_status` baut das `Device`-Objekt (Projekt als Verweis, `port` aus
+- **Geräte:** `devices(project)` listet nach dem letzten Projekt, dann `mac`
+  (mit `project`: die für dieses Projekt eingetragenen Geräte);
+  `device_status` baut das `Device`-Objekt (`projects` mit `added` und
+  `last_used`, `project` = das letzte Projekt, `port` aus
   `port_of_mac`, also der Port einer identifizierten Verbindung mit dieser
   MAC). `validate_mac` (über `normalize_mac`) und `validate_label` (Text bis
   `LABEL_MAX` = 40 Zeichen, `None` löscht, `KEEP` lässt es unverändert) werfen
   `invalid_param`. `DeviceBody` merkt sich über `model_fields_set`, ob `label`
   im Body stand (`label_value`): fehlt es, ist es `KEEP`, ein `null` löscht.
 - **`put_device`/`delete_device`** laufen unter der Manager-Sperre.
-  `put_device` lehnt das System-Projekt ab (`invalid_param`), prüft den
-  Besitzer (`device_owned` mit `held_by` und `mac`, außer mit `force`),
+  `put_device` lehnt das System-Projekt ab (`invalid_param`), prüft die
+  Einträge der MAC (eine neue Kombination mit schon vorhandenen anderen
+  Projekten ist `device_owned` über `device_owned_error`, außer mit `force`),
   schreibt über `Store.upsert_device` und liefert `(Device, angelegt)`; der
-  Server setzt daraus 201 bzw. 200. `delete_device` meldet eine unbekannte MAC
-  als `not_found`.
+  Server setzt daraus 201 bzw. 200. `delete_device(mac, project)` trägt mit
+  `project` nur diese Kombination aus, sonst das Gerät ganz; eine unbekannte
+  MAC, ein unbekanntes Projekt oder ein Gerät, das für das Projekt nicht
+  eingetragen ist, meldet es als `not_found`.
 - **`_device_changed(mac, *project_ids)`** (unter der Manager-Sperre, nach
   jeder Änderung): Jede Verbindung ruft `device_changed(mac)` und folgt damit
-  dem Store ([[arch_verbindung_geraete#Zuordnung]]); danach veröffentlicht der
-  Monitor jedes betroffenen Projekts seinen Status (`publish_status`) — bei
-  `put_device` das alte und das neue, bei `delete_device` das Projekt, dem
-  das Gerät gehörte, weil sich dessen `devices` geändert haben.
+  dem Store ([[arch_verbindung_geraete#Folgen von Geräteänderungen]]); danach
+  veröffentlicht der Monitor jedes betroffenen Projekts seinen Status
+  (`publish_status`) — bei `put_device` alle Projekte des Geräts vor der
+  Änderung und das angefragte, bei `delete_device` alle Projekte des Geräts, weil sich
+  deren `devices` geändert haben.
 - **Handshake:** `GET /api/handshake` nimmt den optionalen `project`; der
   Server löst ihn über den Manager auf (unbekannt: 404 `not_found`) und gibt
   `Monitor.status()` an `apiinfo.handshake` weiter ([[arch_api#Versionierung]]).

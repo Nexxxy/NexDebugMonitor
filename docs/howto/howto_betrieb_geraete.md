@@ -16,19 +16,22 @@ die Web-UI dabei hilft (Popup, Geräteleiste). Projekte selbst verwalten:
 ## Geräte und Verbindungen
 
 Der Daemon hält je COM-Port eine **Verbindung** und erkennt das Board daran
-über seine MAC; ein Projekt hat eine Liste solcher Geräte. `dbgmon status`
+über seine MAC; ein Projekt hat eine Liste solcher Geräte, und dasselbe Board
+darf für **mehrere** Projekte eingetragen sein (verschiedene, kompatible
+Firmwares auf einem Board). `dbgmon status`
 ohne Projektauswahl zeigt deshalb nach der Projekt-Tabelle eine zweite
 Tabelle der Verbindungen (`PORT`, `STATE`, `MAC`, `PROJECT`). Ist die MAC noch
 unbekannt, steht in `MAC` die Identität (`unknown`, `identifying`, `failed`),
 und `PROJECT` ist `-`, solange nichts zugeordnet ist.
 
 ```sh
-uv run dbgmon devices --all                      # alle Geräte (MAC, Label, Projekt, Port, Chip, zuletzt gesehen)
-uv run dbgmon devices -p wetter                  # nur die Geräte eines Projekts
+uv run dbgmon devices --all                      # alle Geräte (MAC, Label, Projekte, Port, Chip, zuletzt gesehen)
+uv run dbgmon devices -p wetter                  # nur die Geräte, die für ein Projekt eingetragen sind
 uv run dbgmon identify --port COM3               # MAC lesen (esptool); das Board startet neu, dauert bis etwa 20 s
 uv run dbgmon assign -p wetter --port COM3       # Verbindung dem Projekt zuordnen
 uv run dbgmon device set -p wetter 24:0a:c4:12:34:56 --label Wetter
-uv run dbgmon device rm 24:0a:c4:12:34:56        # Gerät freigeben
+uv run dbgmon device rm -p wetter 24:0a:c4:12:34:56   # Gerät nur aus diesem Projekt austragen
+uv run dbgmon device rm 24:0a:c4:12:34:56        # Gerät ganz freigeben (aus allen Projekten)
 ```
 
 - **Projekt `Unknown`:** Ein festes System-Projekt nimmt alle Zeilen auf, die
@@ -38,14 +41,29 @@ uv run dbgmon device rm 24:0a:c4:12:34:56        # Gerät freigeben
 - **Zeilen aus `Unknown` herausholen:** Sobald die Verbindung einem Projekt
   zugeordnet wird, wandern ihre Zeilen (seit dem Verbindungsbeginn) dorthin —
   `dbgmon assign -p <projekt>` ordnet von Hand zu, `dbgmon identify` liest die
-  MAC und ordnet zu, wenn sie einem Projekt gehört, `dbgmon device set` trägt
-  eine unbekannte MAC beim Projekt ein, und ein Flash über `dbgmon flash`
-  ordnet das Board dem flashenden Projekt zu. Ein Board, das einem anderen
-  Projekt gehört, wechselt nur mit `--force` bzw. `--force-flash` — **nur
-  nach Rückfrage beim Nutzer** (Exit 5 ohne das Flag).
+  MAC und ordnet zu, wenn sie für ein Projekt eingetragen ist (das zuletzt
+  genutzte), `dbgmon device set` trägt eine unbekannte MAC beim Projekt ein,
+  und ein Flash über `dbgmon flash` ordnet das Board dem flashenden Projekt zu.
+  Meldet die Firmware ihr Projekt im Boot-Marker (Lib mit `NEXLOG_PROJECT_ID`,
+  [[howto_api]]), ordnet der Daemon das Board nach dem Neustart des Boards
+  von selbst diesem Projekt zu und trägt die MAC ohne Rückfrage ein — auch
+  nach einem Flash auf einem anderen Rechner.
+- **Board für ein weiteres Projekt eintragen:** Ist ein Board nur für andere
+  Projekte eingetragen, lehnt der Daemon die Zuordnung zu einem neuen Projekt ab
+  (Exit 5). Mit `--force` bzw. `--force-flash` trägst du es **zusätzlich** ein;
+  es bleibt in seinen bisherigen Projekten. Das gehört **nur nach Rückfrage beim
+  Nutzer** (er entscheidet, ob die Firmware zum Board passt); danach gilt die
+  Kombination ohne Rückfrage.
 - `identify`, `assign` und `device set` brauchen ein Projekt (`-p`, Projekt-Datei);
   `identify --port` und `device rm` kommen ohne aus, `devices` ohne Projekt
-  listet alle Geräte.
+  listet alle Geräte. Bei `device rm` zählt nur ein ausdrückliches `-p` (nie
+  die Umgebungsvariable oder die Projekt-Datei).
+- **Zustand `standby`:** Teilen sich mehrere Projekte einen Port, steht nur das
+  Projekt, dem das Board zugeordnet ist, auf `connected`; die übrigen zeigen
+  `standby` (auch ein Projekt, dem das Board nicht zugeordnet ist, solange die
+  Verbindung einem anderen gehört). Trägt nur ein Projekt den Port ein und ist
+  das Board noch nicht zugeordnet, ist es `connected`. In `standby` sind
+  `send` und `reset` gesperrt (Exit 4); `release` und `acquire` gehen.
 
 ## Web-UI: Popup, Geräteleiste und Unknown
 
@@ -69,14 +87,18 @@ Die Web-UI bietet dieselben Aktionen wie die Befehle oben ([[arch_ui]]):
   - **Abort** verwirft die Frage bis zum Umstecken; die Zeilen bleiben in
     `Unknown`.
 - **Geräteleiste** unter der Steuerleiste: „Board“ zeigt, ob das Board am
-  Port dem Projekt gehört (`own board`), einem anderen (`belongs to project
-  X`), unbekannt ist oder das Projekt keinen Port hat (`none`). „Devices“
-  listet die Geräte des Projekts; ✎ ändert das Label, ✕ gibt das Gerät nach
-  Rückfrage frei. Die Portlisten nennen zu jedem Port Board (MAC) und Projekt.
-- **Rückfrage beim Umhängen:** Gehört ein Board einem anderen Projekt (Select,
-  Label ändern, Release), fragt die UI „Board <mac> belongs to project X —
-  move it to project Y?“ und wiederholt die Aktion nur bei Ja mit `force`
-  bzw. `force_flash`. Bei Nein bleibt alles, wie es ist.
+  Port dem Projekt gehört (`own board`), einem anderen zugeordnet ist (`board
+  of project X`, das Projekt steht dann in `standby`), unbekannt ist oder das
+  Projekt keinen Port hat (`none`). „Devices“ listet die für das Projekt
+  eingetragenen Geräte, bei weiteren Projekten mit „also in: …“; ✎ ändert das
+  Label, ✕ trägt das Gerät nach Rückfrage nur aus **diesem** Projekt aus. Die
+  Portlisten nennen zu jedem Port Board (MAC) und Projekt. In `standby` ist
+  Send gesperrt (Punkt grau, hohl).
+- **Rückfrage beim Eintragen:** Ist ein Board nur für andere Projekte
+  eingetragen (Select, Label ändern, Release), fragt die UI „Board <mac> is
+  registered for project(s) X — also register it for project Y?“ und
+  wiederholt die Aktion nur bei Ja mit `force` bzw. `force_flash`. Bei Nein
+  bleibt alles, wie es ist.
 - **Release und Acquire:** Release mit Projekt kann bis zu 45 s dauern (das
   Board wird erst identifiziert); Acquire nach der eigenen Freigabe holt genau
   den freigegebenen Port zurück.

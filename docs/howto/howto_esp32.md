@@ -63,7 +63,10 @@ Kommt keine Antwort, arbeite ohne Monitor weiter (nicht selbst starten, der
 Nutzer startet ihn). `spec_changed: true`: Spec durchsehen und Lib-Kopie
 prüfen ([[howto_api]], [[spec_lib]]), bevor du weiterarbeitest. `dbgmon status` listet in `projects` alle
 Projekte; `state` und `port` zeigen je Projekt, ob das Board verbunden ist;
-`state` ist `connected`, `connecting`, `released` oder `no_port`.
+`state` ist `connected`, `standby`, `connecting`, `released` oder `no_port`
+(`standby`: Port offen, aber das Board ist einem anderen Projekt zugeordnet
+bzw. keinem, während mehrere Projekte den Port eintragen — `send`/`reset` sind
+dann gesperrt).
 
 Mit `project=<id>` (CLI: Projektauswahl wie sonst) liefert der Handshake in
 `project` zusätzlich, ob **dein** Board steckt — auswerten vor dem Flashen:
@@ -139,17 +142,21 @@ dbgmon flash -- <Flash-Befehl mit Argumenten>             # Port des Projekts (P
   nie die Verbindung eines Projekts. Liefert die Projektauswahl (`-p`,
   `DBGMON_PROJECT`, `.dbgmon.json`) ein Projekt, schickt `flash` es mit, und der
   **Flash-Schutz** greift: Der Daemon erkennt das Board am Port (das Board
-  startet dafür kurz neu) und lässt nur ein Board frei, das diesem Projekt
-  gehört oder noch niemandem; ein neues Board trägt er beim flashenden
-  Projekt ein. Ohne Projekt geht nur der Port mit, dann gibt es keinen Schutz.
+  startet dafür kurz neu) und lässt nur ein Board frei, das für dieses
+  Projekt eingetragen ist oder für noch keins; ein neues Board trägt er beim
+  flashenden Projekt ein. Ohne Projekt geht nur der Port mit, dann gibt es
+  keinen Schutz.
 - Ohne `--port` nimmt `flash` den konfigurierten Port des Projekts aus der
   Projektauswahl. Fehlt jede Quelle, endet es mit Exit 4.
-- **Gehört das Board einem anderen Projekt**, startet der Flash-Befehl nicht
-  (Exit 5, Meldung mit besitzendem Projekt und MAC). Das ist kein Fehler,
-  sondern der Schutz vor dem falschen Board: Frag den Nutzer. **`--force-flash`
-  setzt du nur nach ausdrücklicher Rückfrage beim Nutzer, nie als Standardweg
-  und nie, um eine Meldung loszuwerden** — es hängt das Board dem flashenden
-  Projekt um, und alle künftigen Zeilen landen dort.
+- **Ist das Board nur für andere Projekte eingetragen**, startet der
+  Flash-Befehl nicht (Exit 5, Meldung mit den Projekten des Boards und der
+  MAC). Das ist kein Fehler, sondern der Schutz vor dem falschen Board: Frag
+  den Nutzer. **`--force-flash` setzt du nur nach ausdrücklicher Rückfrage beim
+  Nutzer, nie als Standardweg und nie, um eine Meldung loszuwerden** — es
+  trägt das Board zusätzlich für das flashende Projekt ein (die anderen
+  behalten es), und die Zeilen des Boards landen künftig dort, solange es das
+  zuletzt genutzte Projekt ist. Danach fragt der Daemon für diese Kombination
+  nicht mehr.
 - Kennt der Daemon das Projekt nicht (404, etwa auf einem neuen Rechner),
   gibt `flash` mit `--port` den Port ohne Schutz frei und weist auf
   `dbgmon init` hin.
@@ -179,8 +186,9 @@ curl.exe -s -X POST http://127.0.0.1:3333/api/port/acquire -H "Content-Type: app
 ```
 
 Mit `project` greift der Flash-Schutz; bei 409 `device_owned` flashe nicht
-(`held_by` nennt das besitzende Projekt). `"force_flash": true` im Body
-gibt das Board trotzdem frei und hängt es um — nur nach Rückfrage beim Nutzer.
+(`projects` nennt die Projekte, für die das Board eingetragen ist).
+`"force_flash": true` im Body gibt das Board trotzdem frei und trägt es
+zusätzlich für dein Projekt ein — nur nach Rückfrage beim Nutzer.
 Die Antwort nennt in `port` den freigegebenen Port (den gibst du an `acquire`
 zurück) und in `project` die `id` des betroffenen Projekts (für Marker)
 (`released: false`: kein Projekt hat diesen Port, dann entfällt `acquire`).
@@ -189,9 +197,11 @@ selbst zurück.
 
 ## 7. Boards und Geräte
 
-Der Daemon ordnet Zeilen über die MAC des Boards einem Projekt zu
-([[spec_rest_geraete]]). Folgende Befehle brauchst du, wenn das Board noch
-niemandem gehört (`board: unknown`) oder das Handshake eine Zuordnung
+Der Daemon ordnet Zeilen über die MAC des Boards einem Projekt zu — oder über
+die Projekt-`id`, die die Firmware im Boot-Marker meldet
+([[spec_rest_geraete#Zuordnung]]); ein Board darf für mehrere Projekte
+eingetragen sein. Folgende Befehle brauchst du, wenn das Board noch
+niemandem zugeordnet ist (`board: unknown`) oder das Handshake eine Zuordnung
 verlangt:
 
 ```sh
@@ -200,17 +210,20 @@ dbgmon devices --all                             # Geräte aller Projekte
 dbgmon identify                                  # MAC des Boards am Port lesen (esptool; das Board startet neu)
 dbgmon identify --port COM3                      # ohne Projekt, für einen bestimmten Port
 dbgmon assign                                    # Verbindung am Port dem Projekt zuordnen (Zeilen wandern aus „Unknown“)
-dbgmon device set 24:0a:c4:12:34:56 --label Wetter   # Gerät beim Projekt eintragen bzw. Label ändern
-dbgmon device rm 24:0a:c4:12:34:56               # Gerät freigeben (gehört keinem Projekt mehr)
+dbgmon device set 24:0a:c4:12:34:56 --label Wetter   # Gerät für das Projekt eintragen bzw. Label ändern
+dbgmon device rm -p wetter 24:0a:c4:12:34:56     # Gerät nur aus diesem Projekt austragen
+dbgmon device rm 24:0a:c4:12:34:56               # Gerät ganz freigeben (aus allen Projekten)
 ```
 
-- `identify` meldet Chip und Besitzer („project wetter“ bzw. „unknown
+- `identify` meldet Chip und Projekt („project wetter“ bzw. „unknown
   board“); Exit 1 heißt: nichts identifiziert (kein ESP32, Board antwortet
   nicht). Es dauert bis etwa 20 s und startet das Board neu.
-- `assign` und `device set` melden bei einem Board eines anderen Projekts
-  Exit 5 („Ask the user before using --force.“). **`--force` nur nach
-  ausdrücklicher Rückfrage beim Nutzer, nie als Standardweg** — es hängt das
-  Board dem eigenen Projekt um.
+- `assign` und `device set` melden bei einem Board, das nur für andere
+  Projekte eingetragen ist, Exit 5 („Ask the user before using --force.“).
+  **`--force` nur nach ausdrücklicher Rückfrage beim Nutzer, nie als
+  Standardweg** — es trägt das Board zusätzlich für das eigene Projekt ein.
+- `device rm` wertet nur ein ausdrückliches `-p` aus (nicht `DBGMON_PROJECT`,
+  nicht `.dbgmon.json`); ohne `-p` verschwindet das Gerät aus allen Projekten.
 - `device set` ohne `--label` lässt das Label unverändert; `--label ""` setzt
   ein leeres Label.
 - Alle Befehle haben `--json`; die Texte und Exit-Codes stehen in
@@ -251,8 +264,9 @@ als `--after` brauchbar.
   (oder `dbgmon handshake --known 0.4.0`). Keine Antwort → ohne Monitor
   weiterarbeiten.
 - Board auswerten (`project.board` der Handshake-Antwort bzw. Zeile `board:`):
-  `own` → weiterarbeiten; `other` → am Port steckt das Board eines anderen
-  Projekts (`project.board_owner`): **nicht flashen**, dem Nutzer melden;
+  `own` → weiterarbeiten; `other` → am Port steckt ein Board, das einem anderen
+  Projekt zugeordnet ist (`project.board_owner`, dein Projekt steht auf
+  `standby`): **nicht flashen**, dem Nutzer melden;
   `unknown` → dem Nutzer melden, dann `dbgmon identify` und `dbgmon assign`
   bzw. `dbgmon device set <MAC>`; `null` → das Projekt hat keinen Port.
 - `spec_changed: true` (Version geändert): **vor jeder weiteren Nutzung** dem
@@ -284,16 +298,21 @@ als `--after` brauchbar.
   .dbgmon.json>` und holt den Port per `POST /api/port/acquire` mit
   `{"port": "<port aus der release-Antwort>"}` zurück. Bei 409
   `device_owned` (Exit 5 bei `dbgmon flash`) **nicht flashen**: Das Board
-  gehört einem anderen Projekt — dem Nutzer melden und fragen.
-  `--force-flash` bzw. `force_flash: true` nur nach ausdrücklicher Rückfrage
-  beim Nutzer, nie als Standardweg.
+  ist nur für andere Projekte eingetragen — dem Nutzer melden und fragen.
+  `--force-flash` bzw. `force_flash: true` (trägt das Board zusätzlich für
+  dein Projekt ein) nur nach ausdrücklicher Rückfrage beim Nutzer, nie als
+  Standardweg.
 - Boards und Geräte: `dbgmon devices` (Geräte des Projekts; `--all` alle),
   `dbgmon identify` (MAC lesen, das Board startet neu; Exit 1 = nicht
   identifiziert), `dbgmon assign` (Verbindung dem Projekt zuordnen),
-  `dbgmon device set <MAC> [--label L]` und `dbgmon device rm <MAC>`. Bei Exit 5
-  (Board gehört einem anderen Projekt) nicht mit `--force` wiederholen:
-  `--force` nur nach ausdrücklicher Rückfrage beim Nutzer, nie als
-  Standardweg.
+  `dbgmon device set <MAC> [--label L]` und `dbgmon device rm <MAC> [-p PROJEKT]`.
+  Bei Exit 5 (Board nur für andere Projekte eingetragen) nicht mit `--force`
+  wiederholen: `--force` nur nach ausdrücklicher Rückfrage beim Nutzer, nie
+  als Standardweg.
+- Projekt-`id` in der Firmware: Die Lib kann sie im Boot-Marker melden
+  (Makro `NEXLOG_PROJECT_ID` = `id` aus `.dbgmon.json`, bei Bazel per
+  `dbgmon_project.bzl`, s. `howto_api` im debugMonitor-Repo); dann ordnet der
+  Daemon das Board dem Projekt von selbst zu.
 - Verlauf löschen (`dbgmon clear --yes`) nur auf Wunsch des Nutzers.
 - `dbgmon` = `uv run --project D:\projekte\arduino\debugMonitor dbgmon`
   (behält das Verzeichnis des Repos, sonst wird `.dbgmon.json` nicht gefunden).
@@ -331,18 +350,19 @@ als `--after` brauchbar.
   freigegeben oder belegt, oder das Projekt hat keinen Port (`no_port`);
   `dbgmon status` zeigt den Zustand, `dbgmon acquire` holt einen
   freigegebenen Port zurück, einen fehlenden setzt `dbgmon project set <name>
-  --port COMx`.
-- **`send`/`reset` melden 409 `device_owned`:** Das Board am Port ist einem
-  anderen Projekt zugeordnet (`held_by` nennt es); ein anderes Projekt darf
-  darauf nicht senden ([[spec_rest_geraete]]).
+  --port COMx`. Steht das Projekt auf `standby`, ist das Board am Port einem
+  anderen Projekt zugeordnet (oder keinem, während mehrere Projekte den Port
+  eintragen): Ein anderes Projekt darf darauf nicht senden; ordne das Board
+  zu (`dbgmon identify`, `dbgmon assign`) oder melde es dem Nutzer
+  ([[spec_rest_geraete]]).
 - **`release`/`flash` melden 409 `device_owned` (Exit 5):** Das Board am Port
-  gehört einem anderen Projekt; geflasht wird nicht. Melde es dem Nutzer —
-  vielleicht steckt das falsche Board, oder `.dbgmon.json` gehört zum
+  ist nur für andere Projekte eingetragen; geflasht wird nicht. Melde es dem
+  Nutzer — vielleicht steckt das falsche Board, oder `.dbgmon.json` gehört zum
   falschen Projekt. `--force-flash` nur nach seiner ausdrücklichen Rückfrage
   ([[spec_cli_geraete#Board eines anderen Projekts]]).
-- **`assign`/`device set` melden Exit 5:** Das Board gehört einem anderen
-  Projekt. Melde es dem Nutzer; `--force` nur nach seiner ausdrücklichen
-  Rückfrage ([[#7. Boards und Geräte]]).
+- **`assign`/`device set` melden Exit 5:** Das Board ist nur für andere
+  Projekte eingetragen. Melde es dem Nutzer; `--force` nur nach seiner
+  ausdrücklichen Rückfrage ([[#7. Boards und Geräte]]).
 - **`identify` endet mit Exit 1 („no ESP32 ID“):** Kein ESP32 oder das Board
   antwortet nicht; die Zeilen bleiben im Projekt `Unknown`, bis du sie mit
   `dbgmon assign` zuordnest.

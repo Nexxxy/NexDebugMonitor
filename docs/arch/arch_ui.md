@@ -61,7 +61,8 @@ hält die UI höchstens 20000 Zeilen; ältere werden entfernt.
 - **Auswahl:** Die Kopfzeile zeigt links ein Dropdown mit allen Projekten
   (Zustandssymbol und Name; ein Zustandspunkt zeigt den Zustand des
   gewählten, grün/gelb/grau für `connected`/`connecting`/`released`; der
-  Zustand `identifying` hat das Symbol ◌; ein
+  Zustand `identifying` hat das Symbol ◌, `standby` das Symbol ◎ und einen
+  grauen, hohlen Punkt; ein
   Projekt im Zustand `no_port` bekommt ein helleres Grau, das Abzeichen
   lautet „no port“ und die Portanzeige „no port configured“).
   Daneben stehen Knöpfe zum Anlegen, Ändern und Löschen. Das System-Projekt
@@ -160,24 +161,39 @@ Unter der Steuerleiste zeigt eine Leiste das Board des gewählten Projekts aus
 | Anzeige | Bedeutung |
 |---|---|
 | `own board <mac>` | die Verbindung am eingetragenen Port gehört dem Projekt |
-| `belongs to project X` | das Board am Port gehört einem anderen Projekt |
+| `board of project X` | das Board am Port ist einem anderen Projekt zugeordnet; dieses Projekt steht im Zustand `standby` |
 | `unknown board …` | nicht in einem Projekt (mit MAC), „no ESP32 ID“ oder „not identified“ |
 | `none (no port)` | das Projekt hat keinen Port |
 
 Daneben listet sie die Geräte des Projekts (`GET /api/devices?project=<id>`,
-geladen bei geänderter Geräteliste) mit MAC, Label, Port und Chip. ✎ ändert
+geladen bei geänderter Geräteliste) mit MAC, Label, Port und Chip. Ist ein
+Gerät auch für andere Projekte eingetragen, steht dahinter „also in: …“
+(`otherProjects`, aus `Device.projects`). ✎ ändert
 das Label über `window.prompt` per `PUT /api/devices/{mac}` (leer löscht es),
-✕ gibt das Gerät nach Rückfrage per `DELETE /api/devices/{mac}` frei.
+✕ trägt das Gerät nach Rückfrage nur aus **diesem** Projekt aus
+(`DELETE /api/devices/{mac}?project=<id>`); die Rückfrage nennt die übrigen
+Projekte, die es behalten.
 
-### Umhängen nur nach Rückfrage
+### Zustand standby
+
+Die UI folgt allein `Project.state` (kein eigener Zustand aus `board`).
+Im Zustand `standby` ist das Symbol ◎, der Punkt grau und hohl, das Abzeichen
+„standby“; Senden ist gesperrt (`applyControls`; ein Klick zeigt nur einen
+Hinweis), Reset wie in jedem anderen Zustand außer `connected`. Release und
+Acquire bleiben bedienbar.
+
+### Eintragen nur nach Rückfrage
 
 Antwortet eine Aktion mit 409 `device_owned` (Select, Label ändern, Release),
-fragt die UI über den Helfer `withMoveConfirm` „Board <mac> belongs to project
-X — move it to project Y?“. Nur bei Ja wiederholt sie die Anfrage mit
+fragt die UI über den Helfer `withRegisterConfirm` „Board <mac> is registered
+for project(s) X — also register it for project Y?“ (Namen aus `projects` des
+Fehlers, sonst `held_by`). Nur bei Ja wiederholt sie die Anfrage mit
 `force: true` (`assign`, `PUT /api/devices`) bzw. `force_flash: true`
-(`release`); bei Nein bleibt alles unverändert. Ohne Rückfrage geht nie ein
-`force` hinaus. Aktionen ohne Wiederholungsweg (Reset, Senden) zeigen bei
-`device_owned` nur die Meldung.
+(`release`); das Gerät wird zusätzlich eingetragen, kein Projekt verliert es.
+Bei Nein bleibt alles unverändert. Ohne Rückfrage geht nie ein
+`force` hinaus. Eine bekannte Kombination fragt nie. `send`/`reset` haben kein
+`device_owned` mehr (ein Projekt im Zustand `standby` bekommt
+`port_not_connected`).
 
 ## Unknown
 

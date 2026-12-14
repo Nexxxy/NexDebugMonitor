@@ -628,7 +628,13 @@ void Log::setGlobalOutputDev(HardwareSerial *hwsHandle)
         hwsHandle->print("\r\n");
         Log::lastLogOutput = nullptr;
     #endif
-        info << "#NEXLOG BOOT reason=" << resetReasonName(esp_reset_reason()) << endd;
+        info << "#NEXLOG BOOT reason=" << resetReasonName(esp_reset_reason());
+    #if defined(NEXLOG_PROJECT_ID)
+        // project id of the firmware: string literal from the build, e.g. the "id"
+        // of the project's .dbgmon.json; the debugMonitor maps the board by it
+        info << " project=" << NEXLOG_PROJECT_ID;
+    #endif
+        info << endd;
     }
 #endif
 }

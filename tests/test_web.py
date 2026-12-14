@@ -273,8 +273,12 @@ def test_app_js_no_port_and_states(client: TestClient) -> None:
     for rule in (
         ".badge.state-no_port", ".dot.state-no_port", "#project-select option.state-no_port",
         ".badge.state-identifying", ".dot.state-identifying", ".badge.state-system",
+        ".badge.state-standby", ".dot.state-standby", "#project-select option.state-standby",
     ):
         assert rule in css, rule
+    # standby: eigener Zustand mit Text und Symbol (nicht grün wie connected)
+    assert "standby: 'standby'" in source and "standby: '◎'" in source
+    assert "--dot-standby" in css
 
 
 def test_take_over_code_is_gone(client: TestClient) -> None:
@@ -356,23 +360,26 @@ def test_app_js_detect_popup() -> None:
 def test_app_js_device_owned_needs_confirmation() -> None:
     source = _app_js()
     code = _app_js_code()
-    # Rückfrage mit MAC, Besitzer und Ziel; erst danach erneut mit force
-    confirm = _function(code, "async function withMoveConfirm(")
+    # Rückfrage mit MAC, allen Projekten des Boards und Ziel; erst danach erneut mit force
+    confirm = _function(code, "async function withRegisterConfirm(")
     assert "e.code !== 'device_owned'" in confirm
-    assert "belongs to project ${owner} — move it to project ${targetName}?" in confirm
+    assert "is registered for ${owners} — also register it for project ${targetName}?" in confirm
+    assert "it stays registered for its other projects" in confirm  # force fügt hinzu
     assert confirm.index("window.confirm(question)") < confirm.index("send(true)")
     assert code.count("send(true)") == 1
-    # force wird nur im Rückruf von withMoveConfirm gesetzt, nie als Literal geschickt
+    assert "withMoveConfirm" not in code and "move it to project" not in code
+    # force wird nur im Rückruf von withRegisterConfirm gesetzt, nie als Literal geschickt
     assert code.count("if (force) body.force = true;") == 2  # assign, PUT /api/devices
     assert code.count("if (force) body.force_flash = true;") == 1  # release
     assert "force: true" not in code and "force_flash: true" not in code
     for name in ("detectSelect", "editDeviceLabel", "release"):
         head = f"async function {name}("
         body = _function(code, head)
-        assert "withMoveConfirm(" in body, head
-    # 409 device_owned ohne Rückfrage (z. B. reset, send): Meldung mit Besitzer
-    assert "e.code === 'device_owned'" in source and "belongs to project ${owner} (device_owned)" in source
-    assert "held.name" in code and "d.mac" in code
+        assert "withRegisterConfirm(" in body, head
+    # 409 device_owned ohne Rückfrage: Meldung mit allen Projekten (projects, sonst held_by)
+    owned = _function(code, "function ownedBy(")
+    assert "d.projects" in owned and "d.held_by" in owned and "d.mac" in owned
+    assert "e.code === 'device_owned'" in source and "is registered for ${owners} (device_owned)" in source
 
 
 def test_app_js_release_and_acquire_port() -> None:
@@ -425,9 +432,15 @@ def test_app_js_devices() -> None:
     # Label ändern (leer löscht, höchstens 40 Zeichen); Freigeben nur nach Rückfrage
     edit = _function(code, "async function editDeviceLabel(")
     assert "window.prompt(" in edit and "label: label || null" in edit and "LABEL_MAX" in edit
+    # Entfernen trägt nur aus diesem Projekt aus (DELETE ?project=), nur nach Rückfrage
     remove = _function(code, "async function removeDevice(")
-    assert remove.index("window.confirm(") < remove.index("api('DELETE', devicePath(d.mac))")
-    assert "Release board ${d.mac} from project ${name}?" in source
+    assert remove.index("window.confirm(") < remove.index("api('DELETE', pq(devicePath(d.mac), pid))")
+    assert "Remove board ${d.mac} from project ${name}?" in source
+    assert "api('DELETE', devicePath(" not in code  # nie das ganze Gerät
+    # weitere Projekte des Boards: „also in: …“
+    assert "also in: ${others.join(', ')}" in source
+    # board other: Board eines anderen Projekts, Projekt im standby
+    assert "is assigned to project ${owner}" in board and "standby" in board
 
 
 def test_app_js_system_project() -> None:
@@ -628,32 +641,41 @@ def test_ui_device_owned_and_devices_against_daemon(boards) -> None:
     c.post("/api/connections/identify", json={"port": "COM3"})
     assert _connection(c, "COM3")["project"]["id"] == a  # Autodetect: bekanntes Board
 
-    # assign an ein anderes Projekt: 409 mit held_by.name und mac; erst mit force umhängen
+    # assign an ein anderes Projekt: 409 mit projects/held_by und mac; erst mit force eintragen
     resp = c.post("/api/connections/assign", json={"port": "COM3", "project": b})
     assert resp.status_code == 409
     err = resp.json()["error"]
     assert err["code"] == "device_owned" and err["held_by"]["name"] == "a" and err["mac"] == MAC
+    assert [p["name"] for p in err["projects"]] == ["a"]
     resp = c.post("/api/connections/assign", json={"port": "COM3", "project": b, "force": True})
     assert resp.status_code == 200 and resp.json()["project"]["id"] == b
     pa = c.get(f"/api/projects/{a}").json()
-    assert pa["board"] == "other" and pa["board_owner"]["name"] == "b"
+    assert pa["board"] == "other" and pa["board_owner"]["name"] == "b" and pa["state"] == "standby"
+    # standby: send/reset sind 409 port_not_connected (die UI sperrt die Knöpfe)
+    resp = c.post(f"/api/send?project={a}", json={"text": "x"})
+    assert resp.status_code == 409 and resp.json()["error"]["code"] == "port_not_connected"
 
-    # release von a: das Board gehört b → 409; mit force_flash freigeben, Port merken
-    resp = c.post(f"/api/port/release?project={a}", json={"timeout_s": 30})
-    assert resp.status_code == 409 and resp.json()["error"]["code"] == "device_owned"
-    assert resp.json()["error"]["held_by"]["name"] == "b"
-    rel = c.post(f"/api/port/release?project={a}", json={"timeout_s": 30, "force_flash": True}).json()
-    assert rel["released"] and rel["forced"] and rel["port"] == "COM3" and rel["mac"] == MAC
+    # release von a: das Board ist (weiterhin) für a eingetragen → ohne Rückfrage, forced false
+    rel = c.post(f"/api/port/release?project={a}", json={"timeout_s": 30}).json()
+    assert rel["released"] and not rel["forced"] and rel["port"] == "COM3" and rel["mac"] == MAC
     st = c.post(f"/api/port/acquire?project={a}", json={"port": rel["port"]}).json()
     assert st["id"] == a and st["state"] in ("connected", "connecting")
 
-    # Geräteliste des Projekts (mit Chip), Label ändern und löschen, PUT device_owned
+    # Geräteliste des Projekts (mit Chip und allen Projekten), Label ändern und löschen
     devices = c.get("/api/devices", params={"project": a}).json()["devices"]
     assert [d["mac"] for d in devices] == [MAC] and devices[0]["chip"] and devices[0]["port"] == "COM3"
+    assert [p["name"] for p in devices[0]["projects"]] == ["a", "b"]  # „also in: b“
     assert c.put(f"/api/devices/{MAC}", json={"project": a, "label": "desk"}).json()["label"] == "desk"
     assert c.put(f"/api/devices/{MAC}", json={"project": a, "label": None}).json()["label"] is None
-    resp = c.put(f"/api/devices/{MAC}", json={"project": b, "label": "x"})
+    # PUT für ein drittes Projekt: device_owned mit allen Projekten
+    cid = c.post("/api/projects", json={"name": "c"}).json()["id"]
+    resp = c.put(f"/api/devices/{MAC}", json={"project": cid, "label": "x"})
     assert resp.status_code == 409 and resp.json()["error"]["code"] == "device_owned"
+    assert [p["name"] for p in resp.json()["error"]["projects"]] == ["a", "b"]
+    # Entfernen in der UI: nur aus diesem Projekt
+    assert c.delete(f"/api/devices/{MAC}", params={"project": b}).json() == {"deleted": True}
+    assert c.get("/api/devices", params={"project": b}).json()["devices"] == []
+    assert [d["mac"] for d in c.get("/api/devices", params={"project": a}).json()["devices"]] == [MAC]
     assert c.delete(f"/api/devices/{MAC}").json() == {"deleted": True}
     assert c.get("/api/devices", params={"project": a}).json()["devices"] == []
 

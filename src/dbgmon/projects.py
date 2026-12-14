@@ -16,6 +16,8 @@ URL-Ports eingeschlossen). Anlegen, Ändern und Löschen öffnen bzw. schließen
 Bedarf (``_sync_connections``). ``identify``, ``assign`` und ``dismiss`` wirken je Port auf
 eine Verbindung (``/api/connections/*``); ``put_device``/``delete_device`` ändern Geräte
 (``/api/devices/{mac}``) und lassen Verbindungen mit dieser MAC sofort dem Store folgen.
+Ein Gerät kann für mehrere Projekte eingetragen sein; ``device_owned_error`` baut den
+409 für eine neue Kombination ohne ``force``.
 
 **Baudrate-Regel** (``connection_baud``): Eine zugeordnete Verbindung läuft mit der
 ``baud`` ihres Projekts, sonst mit der des Projekts, das den Port zuletzt eingetragen
@@ -155,6 +157,11 @@ def validate_label(label: Any) -> Any:
 
 def _key(port: str) -> str:
     return port.casefold()
+
+
+def _project_ids(device: dict[str, Any] | None) -> list[str]:
+    """Projekte, für die ein Gerät eingetragen ist, das letzte zuerst (ohne Gerät: leer)."""
+    return [e["project_id"] for e in device["projects"]] if device is not None else []
 
 
 # ---------------------------------------------------------------------- Manager
@@ -362,32 +369,53 @@ class ProjectManager:
     # ------------------------------------------------------------------ Geräte
 
     def device_status(self, device: dict[str, Any]) -> dict[str, Any]:
-        """Das ``Device``-Objekt (spec_rest_geraete) zu einer Zeile des Stores."""
+        """Das ``Device``-Objekt (spec_rest_geraete) zu einem Gerät des Stores."""
+        projects = []
+        for entry in device["projects"]:
+            ref = self.project_ref(entry["project_id"])
+            if ref is not None:  # gerade gelöschtes Projekt
+                projects.append({**ref, "added": entry["added"], "last_used": entry["last_used"]})
         return {
             "mac": device["mac"],
-            "project": self.project_ref(device["project_id"]),
             "label": device["label"],
             "chip": device["chip"],
             "port": self.port_of_mac(device["mac"]),
             "first_seen": device["first_seen"],
             "last_seen": device["last_seen"],
+            "projects": projects,
+            "project": {"id": projects[0]["id"], "name": projects[0]["name"]} if projects else None,
         }
 
+    def device_owned_error(self, mac: str, project_ids: list[str], wanted: str) -> ProjectError:
+        """409 ``device_owned``: das Gerät ist für ``project_ids`` eingetragen (das letzte zuerst),
+        nicht für ``wanted``. Details: ``held_by`` (letztes Projekt), ``projects``, ``mac``."""
+        refs = [self.project_ref(pid) or {"id": pid, "name": pid} for pid in project_ids]
+        target = (self.project_ref(wanted) or {"name": wanted})["name"]
+        noun = "project" if len(refs) == 1 else "projects"
+        names = ", ".join(r["name"] for r in refs)
+        return ProjectError(
+            "device_owned",
+            f"Board {mac} is registered for {noun} {names} — not for {target}",
+            {"held_by": refs[0], "projects": refs, "mac": mac},
+        )
+
     def devices(self, project: str | None = None) -> list[dict[str, Any]]:
-        """``GET /api/devices``: alle Geräte bzw. die eines Projekts (nach Projekt, dann ``mac``)."""
+        """``GET /api/devices``: alle Geräte (nach letztem Projekt, dann ``mac``) bzw. die, die für
+        ein Projekt eingetragen sind (nach ``mac``)."""
         pid = self.get(project).project_id if project else None
         return [self.device_status(d) for d in self.store.list_devices(pid)]
 
     def put_device(
         self, mac: Any, project: Any, label: Any = KEEP, force: bool = False
     ) -> tuple[dict[str, Any], bool]:
-        """``PUT /api/devices/{mac}``: Gerät anlegen oder ändern — ``(Device, angelegt)``.
+        """``PUT /api/devices/{mac}``: Gerät für ein Projekt eintragen oder sein Label ändern —
+        ``(Device, Gerät angelegt)``.
 
         ``label``: ``KEEP`` lässt es unverändert (beim Anlegen ``null``), ``None`` löscht es.
-        Gehört das Gerät einem anderen Projekt, ist das ``device_owned`` — außer mit
-        ``force`` (das Gerät wandert). Steckt es gerade identifiziert an einer Verbindung,
-        folgt deren Zuordnung sofort (``Connection.device_changed``: Zeilen wandern, das
-        alte Projekt bekommt ``device_left``).
+        Ist das Gerät nur für andere Projekte eingetragen, ist das ``device_owned`` — außer
+        mit ``force`` (zusätzlich eintragen; die anderen behalten es). Eine neue Kombination
+        wird das letzte Projekt der MAC. Steckt das Gerät gerade identifiziert an einer
+        Verbindung, folgt deren Zuordnung (``Connection.device_changed``).
         """
         mac = validate_mac(mac)
         if not isinstance(project, str) or not project.strip():
@@ -399,29 +427,35 @@ class ProjectManager:
                 raise ProjectError(
                     "invalid_param", f"A device cannot belong to the system project {UNKNOWN_NAME}"
                 )
-            existing = self.store.get_device(mac)
-            previous = existing["project_id"] if existing is not None else None
-            if previous is not None and previous != mon.project_id and not force:
-                ref = self.project_ref(previous) or {"id": previous, "name": previous}
-                raise ProjectError(
-                    "device_owned",
-                    f"Board {mac} belongs to project {ref['name']}",
-                    {"held_by": ref, "mac": mac},
-                )
+            pids = _project_ids(self.store.get_device(mac))
+            if pids and mon.project_id not in pids and not force:
+                raise self.device_owned_error(mac, pids, mon.project_id)
             device, created = self.store.upsert_device(mac, mon.project_id, label=label)
-            self._device_changed(mac, previous, mon.project_id)
+            self._device_changed(mac, *pids, mon.project_id)
+            device = self.store.get_device(mac) or device  # nach einer Zuordnung (last_used)
             return self.device_status(device), created
 
-    def delete_device(self, mac: Any) -> None:
-        """``DELETE /api/devices/{mac}``: Gerät freigeben; eine Verbindung mit dieser MAC ist
-        danach nicht mehr zugeordnet. Unbekannte MAC: ``not_found``."""
+    def delete_device(self, mac: Any, project: Any = None) -> None:
+        """``DELETE /api/devices/{mac}``: mit ``project`` nur diese Kombination austragen (die
+        letzte: Gerät gelöscht), sonst das Gerät ganz. Verbindungen mit dieser MAC folgen
+        (``Connection.device_changed``). ``not_found``: unbekannte MAC, unbekanntes Projekt
+        oder Gerät nicht für das Projekt eingetragen."""
         mac = validate_mac(mac)
         with self._lock:
             existing = self.store.get_device(mac)
             if existing is None:
                 raise ProjectError("not_found", f"Device {mac} does not exist")
-            self.store.delete_device(mac)
-            self._device_changed(mac, existing["project_id"])
+            pids = _project_ids(existing)
+            if project:
+                mon = self.get(project)
+                if mon.project_id not in pids:
+                    raise ProjectError(
+                        "not_found", f"Device {mac} is not registered for project {mon.name}"
+                    )
+                self.store.delete_device(mac, mon.project_id)
+            else:
+                self.store.delete_device(mac)
+            self._device_changed(mac, *pids)
 
     def _device_changed(self, mac: str, *project_ids: str | None) -> None:
         """Nach dem Ändern eines Geräts (unter ``_lock``): Verbindungen mit dieser MAC folgen dem
@@ -483,7 +517,8 @@ class ProjectManager:
            Verwaltungsoperationen sollen solange nicht an ``_lock`` hängen.
         2. Unter ``_lock`` (kein ``assign`` dazwischen) prüft und ordnet
            ``Connection.release_for_flash`` unter der Verbindungs-Sperre atomar zu
-           (``device_owned``, ``force_flash``, unbekannte MAC eintragen) und schickt das
+           (``device_owned``, ``force_flash`` trägt zusätzlich ein, unbekannte MAC eintragen)
+           und schickt das
            Freigabe-Kommando an den Link, bevor ein anderes Kommando (etwa ein neues
            Identifizieren) dazwischenkommt. Gewartet wird außerhalb der Verbindungs-Sperre.
 
@@ -505,10 +540,10 @@ class ProjectManager:
                 )
                 if result is None:
                     continue
-                mac, taken = result
+                mac, forced = result
                 return {
                     "released": True, "project": mon.project_id, "port": conn.port, "mac": mac,
-                    "forced": taken is not None, "status": mon.status(),
+                    "forced": forced, "status": mon.status(),
                 }
         return dict(_NOT_RELEASED)  # Verbindung des Ports wurde ständig ersetzt
 
@@ -588,6 +623,7 @@ class ProjectManager:
                 mon.note(f"Project created, {mon.config_text()}")
                 self._sync_connections()
                 self._sync_port_baud(port)
+                self._publish_port_status(port, skip=mon)  # ein weiteres Projekt am Port: standby
             status = mon.status()
         return status, True
 
@@ -692,6 +728,15 @@ class ProjectManager:
         self._sync_port_baud(old_port)
         self._sync_port_baud(mon.port)
         mon.publish_status()
+        if port_changed:  # standby der anderen Projekte hängt an der Zahl der Projekte am Port
+            self._publish_port_status(old_port, mon.port, skip=mon)
+
+    def _publish_port_status(self, *ports: str | None, skip: Monitor | None = None) -> None:
+        """``status`` an alle Projekte, die einen der Ports eintragen (außer ``skip``)."""
+        for port in dict.fromkeys(p for p in ports if p):
+            for other in self.projects_on_port(port):
+                if other is not skip:
+                    other.publish_status()
 
     def _sync_port_baud(self, port: str | None) -> None:
         conn = self.connection(port)
@@ -748,13 +793,15 @@ class ProjectManager:
         return new
 
     def delete(self, ref: str) -> None:
-        """Projekt samt Zeilen, Sitzungen und Geräten löschen; seine Verbindungen sind danach
-        nicht zugeordnet, Ports ohne Projekt werden geschlossen."""
+        """Projekt samt Zeilen und Sitzungen löschen und seine Geräte austragen; eine
+        Verbindung, die ihm zugeordnet war, folgt dem letzten verbleibenden Projekt ihrer MAC
+        (sonst nicht zugeordnet). Ports ohne Projekt werden geschlossen."""
         with self._lock:
             mon = self.get(ref)
             _check_not_system(mon)
             pid = mon.project_id
             with self._all_connections_locked() as conns:
+                affected = [c for c in conns if c.assigned == pid]
                 mon.close()
                 self.store.delete_project(pid)
                 self._monitors = {k: v for k, v in self._monitors.items() if k != pid}
@@ -765,6 +812,11 @@ class ProjectManager:
                     del self._baud_source[key]
             if self._started:
                 self._sync_connections()
+            for conn in affected:  # nur, was noch läuft (der Port ist weiter eingetragen)
+                mac = conn.mac
+                if conn is self.connection(conn.port) and conn.identity == ID_KNOWN and mac is not None:
+                    conn.device_changed(mac)
+            if self._started:
                 for conn in self.connections():
                     self.sync_baud(conn)
                     self.connection_changed(conn)

@@ -98,7 +98,7 @@ Alle Fehler gehen durch Handler, die das Fehlerformat aus
 | Quelle | Antwort |
 |---|---|
 | `ApiError` (eigene Prüfungen: Regex, Level, Quelle, Zeitpunkt, Ganzzahl, Sitzung, fehlendes `project`) | Status und Code aus dem Fehler |
-| `ProjectError` (Projekt- und Verbindungsverwaltung, `errors.py`) | 400 `invalid_param`, 404 `not_found`, 409 `name_taken`, `id_taken`, `port_released`, `device_owned` und `system_project` (außerdem `no_port_configured` und `port_not_connected`, beide 409); `details` des Fehlers (`held_by` und `mac` bei `device_owned`) landen als zusätzliche Felder im `error`-Objekt |
+| `ProjectError` (Projekt- und Verbindungsverwaltung, `errors.py`) | 400 `invalid_param`, 404 `not_found`, 409 `name_taken`, `id_taken`, `port_released`, `device_owned` und `system_project` (außerdem `no_port_configured` und `port_not_connected`, beide 409); `details` des Fehlers (`mac`, `projects` und `held_by` bei `device_owned`) landen als zusätzliche Felder im `error`-Objekt |
 | `LinkError` | 409 für `port_not_connected`, `no_port_configured` und `port_released`, 404 für `not_found` (Projekt wurde gelöscht), sonst 500 `internal` |
 | `RequestValidationError` (FastAPI/Pydantic) | 400 `invalid_param` mit zusammengesetzter Meldung |
 | Starlette-`HTTPException` | 404 `not_found`; ab 500 `internal`; jeder andere Status (z. B. 405) bleibt erhalten, Code `invalid_param` |
@@ -243,7 +243,7 @@ Befehl ein dünner Client.
 
 - **Exit-Codes:** `main` bildet `Unreachable` auf 3, `ApiError` auf 4 (ein
   `ApiError` mit Code `device_owned` auf 5, `EXIT_DEVICE_OWNED`, mit einer
-  Meldung, die besitzendes Projekt und MAC nennt),
+  Meldung, die die Projekte des Boards und die MAC nennt),
   Strg+C auf 4 und `BrokenPipeError` auf 0 ab (stdout wird dann auf
   `devnull` gelegt, damit beim Beenden keine Folgefehler entstehen). Der
   eigene Parser (`CliParser`) beendet Parameterfehler mit 4 statt mit
@@ -269,6 +269,10 @@ Befehl ein dünner Client.
   brauchen es nicht zwingend: Mit `--port` wertet `_release_project`
   die Projektauswahl über `_given_project` aus (eine kaputte Projekt-Datei
   bleibt Exit 4) und schickt ein gefundenes Projekt mit, sonst nur den Port.
+  `device rm` wertet nur ein ausdrückliches `-p` aus (nie `DBGMON_PROJECT`
+  oder die Projekt-Datei): Mit `-p` trägt es das Gerät nur aus diesem
+  Projekt aus (`DELETE /api/devices/{mac}?project=`), ohne `-p` gibt es das
+  Gerät ganz frei.
 - **Projektbefehle:** `projects` listet, `project add`/`set`/`rm` rufen
   `POST`/`PATCH`/`DELETE /api/projects`; `project set` ohne Feld ist ein
   `UsageError`. `--id` ist ein Argumenttyp (`_uuid_arg`), der die kanonische
@@ -298,14 +302,18 @@ Befehl ein dünner Client.
   `identify` und `assign` bestimmen den Port über `_connection_port`
   (`--port`, sonst der per `GET /api/projects/{p}` gelesene Port des Projekts;
   keiner: `UsageError`). `device set` nutzt `Client.put`; `--label` geht nur
-  mit, wenn es angegeben ist (auch leer). 409 `device_owned` bei `assign` und
+  mit, wenn es angegeben ist (auch leer); den Ausgabetext „added to project …“
+  bzw. „updated“ wählt es nach einer Vorabfrage (`_registered_for`, `GET
+  /api/devices?project=`), ob das Gerät schon für das Projekt eingetragen war.
+  409 `device_owned` bei `assign` und
   `device set` fängt `_owned_exit` ab: Meldung mit Hinweis `FORCE_HINT`, Exit 5.
   `identify` endet bei `identified: false` mit `EXIT_NOT_IDENTIFIED` (1), auch
   mit `--json`.
 - **Textformate:** `format_board` (Zeile `board:` aus `board`/`board_owner`,
   die MAC aus dem Gerät am eingetragenen Port; auch für `status`, `init` und
   `handshake`), `format_connections` (PORT/STATE/MAC/PROJECT, `status` ohne
-  Projekt) und `format_devices` (MAC/LABEL/PROJECT/PORT/CHIP/LAST SEEN) bauen
+  Projekt) und `format_devices` (MAC/LABEL/PROJECTS/PORT/CHIP/LAST SEEN, die Projekte
+  kommagetrennt mit dem letzten zuerst) bauen
   Tabellen über den gemeinsamen Helfer `_table`; `format_projects` nutzt ihn
   ebenfalls.
 - **Ausgabe:** Die Klasse `Output` schreibt Text oder JSON-Zeilen
@@ -333,7 +341,7 @@ Befehl ein dünner Client.
   Port bekannt (`--port`), wiederholt es die Freigabe einmal nur mit dem Port
   und meldet das als Hinweis; jeder andere Fehler heißt „kein Monitor“ und
   wird nur gemeldet. `cmd_release` verhält sich ebenso (Fallback, Exit 5,
-  Meldung zu einem umgehängten Board auf stdout, bei `flash` als Hinweis auf
+  Meldung zu einem per `--force-flash` zusätzlich eingetragenen Board auf stdout, bei `flash` als Hinweis auf
   stderr). Hat der Daemon freigegeben (Antwort mit Projekt-`id` und Port),
   folgt Marker `flash start`; COMMAND (`subprocess.Popen` ohne Shell, aufgelöst
   mit `shutil.which`) läuft in jedem Fall. Im `finally`-Block stehen — nur nach

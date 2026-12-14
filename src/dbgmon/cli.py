@@ -5,7 +5,7 @@ Client der REST-API (``client.py``).
 Ein Befehl besteht aus einer ``_add_<name>``-Funktion für die Argumente und einem
 Handler ``cmd_<name>``, der den Exit-Code liefert. Fehler des Clients werden in
 ``main`` auf die Exit-Codes abgebildet (3 = Daemon nicht erreichbar, 4 = sonstiger
-Fehler, 5 = Board bzw. Verbindung gehört einem anderen Projekt, ``device_owned``);
+Fehler, 5 = Board nur für andere Projekte eingetragen, ``device_owned``);
 argparse-Fehler enden ebenfalls mit 4 (nicht mit argparse' 2, das bei ``wait``
 „Fehlschlag“ bedeutet).
 
@@ -71,7 +71,7 @@ EXIT_WAIT_TIMEOUT = 1
 EXIT_WAIT_FAIL = 2
 EXIT_UNREACHABLE = 3
 EXIT_ERROR = 4
-EXIT_DEVICE_OWNED = 5  # 409 device_owned: Board/Verbindung gehört einem anderen Projekt
+EXIT_DEVICE_OWNED = 5  # 409 device_owned: Board nur für andere Projekte eingetragen
 
 DEFAULT_BAUD = 115200
 DEFAULT_HTTP_PORT = 3333
@@ -94,8 +94,8 @@ FLASH_READ_TIMEOUT_S = 15.0
 RELEASE_READ_TIMEOUT_S = 45.0
 FORCE_FLASH_HINT = "Ask the user before using --force-flash."
 FORCE_FLASH_HELP = (
-    "release even if the board belongs to another project and move it to this project"
-    " — only after asking the user, never by default"
+    "release even if the board is registered only for other projects: also register it for this"
+    " project (it stays in its other projects) — only after asking the user, never by default"
 )
 WAIT_HTTP_MARGIN_S = 15.0
 FLASH_GRACE_S = 5.0
@@ -106,7 +106,8 @@ CONNECTION_READ_TIMEOUT_S = 45.0
 EXIT_NOT_IDENTIFIED = 1
 FORCE_HINT = "Ask the user before using --force."
 FORCE_HELP = (
-    "move the board even if it belongs to another project — only after asking the user, never by default"
+    "also register the board for this project (it stays in its other projects); ask the user first"
+    " — never by default"
 )
 
 # Beenden über POST /api/shutdown: uvicorn bricht noch laufende Anfragen nach
@@ -252,7 +253,7 @@ def format_board(st: dict[str, Any]) -> str:
         return f"board: own ({mac})" if mac else "board: own"
     if board == "other":
         owner = st.get("board_owner") or {}
-        return f"board: belongs to project {owner.get('name') or owner.get('id') or '?'}"
+        return f"board: assigned to project {owner.get('name') or owner.get('id') or '?'}"
     if board == "unknown":
         return "board: unknown"
     return "board: -"
@@ -319,15 +320,23 @@ def format_connections(conns: list[dict[str, Any]]) -> list[str]:
     return _table(rows)
 
 
+def _device_projects(d: dict[str, Any]) -> str:
+    """Namen aller Projekte eines Geräts, kommagetrennt, das letzte zuerst (sonst ``project``)."""
+    projects = d.get("projects")
+    if isinstance(projects, list) and projects:
+        return ",".join(_ref_name(p) for p in projects)
+    return _ref_name(d.get("project"))
+
+
 def format_devices(devices: list[dict[str, Any]]) -> list[str]:
-    """Geräte als Tabelle: MAC, Label, Projekt, Port, Chip, ``last_seen``."""
-    rows = [["MAC", "LABEL", "PROJECT", "PORT", "CHIP", "LAST SEEN"]]
+    """Geräte als Tabelle: MAC, Label, Projekte, Port, Chip, ``last_seen``."""
+    rows = [["MAC", "LABEL", "PROJECTS", "PORT", "CHIP", "LAST SEEN"]]
     for d in devices:
         rows.append(
             [
                 str(d.get("mac")),
                 str(d.get("label") or "-"),
-                _ref_name(d.get("project")),
+                _device_projects(d),
                 str(d.get("port") or "-"),
                 str(d.get("chip") or "-"),
                 _datetime(d.get("last_seen")) if d.get("last_seen") else "-",
@@ -1240,12 +1249,16 @@ def _release_project(args: argparse.Namespace) -> str | None:
 
 
 def _device_owned_text(exc: ApiError) -> str:
-    """Meldung zu 409 ``device_owned``: besitzendes Projekt und MAC."""
-    held = exc.details.get("held_by")
-    owner = (held.get("name") or held.get("id")) if isinstance(held, dict) else None
+    """Meldung zu 409 ``device_owned``: alle Projekte des Boards (sonst ``held_by``) und MAC."""
+    refs = exc.details.get("projects")
+    if not isinstance(refs, list) or not refs:
+        held = exc.details.get("held_by")
+        refs = [held] if isinstance(held, dict) else []
+    names = [_ref_name(r) for r in refs] or ["?"]
+    noun = "project" if len(names) == 1 else "projects"
     mac = exc.details.get("mac")
     what = f"board {mac}" if mac else "the board on this port"
-    return f"{what} belongs to project {owner or '?'} (device_owned)"
+    return f"{what} is registered for {noun} {', '.join(names)} (device_owned)"
 
 
 def _post_release(
@@ -1277,7 +1290,7 @@ def _post_release(
 
 def _forced_text(resp: dict[str, Any]) -> str:
     st = resp.get("status") or {}
-    return f"board {resp.get('mac') or '?'} moved to project {st.get('name')} (--force-flash)"
+    return f"board {resp.get('mac') or '?'} also registered for project {st.get('name')} (--force-flash)"
 
 
 def _add_release(sub: SubParsers) -> None:
@@ -1381,8 +1394,13 @@ def _add_device(sub: SubParsers) -> None:
     put.add_argument("mac", metavar="MAC", help="MAC address, e.g. 24:0a:c4:12:34:56")
     put.add_argument("--label", metavar="L", help="free text, 0–40 characters (omitted: unchanged)")
     put.add_argument("--force", action="store_true", help=FORCE_HELP)
-    rm = _add(dsub, "rm", "release the device (it no longer belongs to any project)", cmd_device_rm,
-              project_flag=True)
+    rm = _add(
+        dsub,
+        "rm",
+        "remove the device from the project given with -p, or release it completely (without -p)",
+        cmd_device_rm,
+        project_flag=True,
+    )
     rm.add_argument("mac", metavar="MAC", help="MAC address, e.g. 24:0a:c4:12:34:56")
 
 
@@ -1394,21 +1412,46 @@ def _owned_exit(exc: ApiError, what: str) -> int:
     return EXIT_DEVICE_OWNED
 
 
+def _registered_for(client: Client, mac: str, project: str) -> bool:
+    """Ist das Gerät schon für das Projekt eingetragen? (für den Text von ``device set``)"""
+    try:
+        wanted = normalize_mac(mac)
+    except ValueError:
+        return False  # ungültige MAC: der PUT meldet den Fehler
+    devices = client.get("/api/devices", {"project": project}).get("devices") or []
+    return any(d.get("mac") == wanted for d in devices)
+
+
 def cmd_device_set(args: argparse.Namespace) -> int:
     out = _output(args)
-    body: dict[str, Any] = {"project": _require_project(args)}
+    project = _require_project(args)
+    body: dict[str, Any] = {"project": project}
     if args.label is not None:
         body["label"] = args.label
     if args.force:
         body["force"] = True
+    client = Client()
+    known = _registered_for(client, args.mac, project)
     try:
-        status, device = Client().put(device_path(args.mac), body, timeout=CONNECTION_READ_TIMEOUT_S)
+        _status, device = client.put(device_path(args.mac), body, timeout=CONNECTION_READ_TIMEOUT_S)
     except ApiError as exc:
         return _owned_exit(exc, "device not changed")
     if out.as_json:
         out.json(device)
         return EXIT_OK
-    out.text(f"Device {device.get('mac')} {'created' if status == 201 else 'updated'}")
+    if known:
+        out.text(f"Device {device.get('mac')} updated")
+    else:
+        key = project.casefold()
+        name = next(
+            (
+                str(p.get("name"))
+                for p in device.get("projects") or []
+                if key in (str(p.get("id")).casefold(), str(p.get("name")).casefold())
+            ),
+            project,
+        )
+        out.text(f"Device {device.get('mac')} added to project {name}")
     for row in format_devices([device]):
         out.text(row)
     return EXIT_OK
@@ -1416,10 +1459,17 @@ def cmd_device_set(args: argparse.Namespace) -> int:
 
 def cmd_device_rm(args: argparse.Namespace) -> int:
     out = _output(args)
-    # daemonweit: braucht kein Projekt
-    resp = Client().delete(device_path(args.mac), timeout=CONNECTION_READ_TIMEOUT_S)
+    # daemonweit: braucht kein Projekt; nur ein ausdrückliches -p trägt aus einem Projekt aus
+    # (nie DBGMON_PROJECT oder die Projekt-Datei)
+    given = getattr(args, "project", None)
+    project = given.strip() if isinstance(given, str) and given.strip() else None
+    resp = Client().delete(
+        device_path(args.mac), {"project": project}, timeout=CONNECTION_READ_TIMEOUT_S
+    )
     if out.as_json:
         out.json(resp)
+    elif project is not None:
+        out.text(f"Device {normalize_mac(args.mac)} removed from project {project}")
     else:
         out.text(f"Device {normalize_mac(args.mac)} released")  # der Daemon hat die MAC geprüft
     return EXIT_OK
@@ -1460,7 +1510,7 @@ def cmd_identify(args: argparse.Namespace) -> int:
     elif identified:
         conn = resp.get("connection") or {}
         chip = f" ({conn['chip']})" if conn.get("chip") else ""
-        owner = conn.get("project") if conn.get("assigned_by") == "device" else None
+        owner = conn.get("project") if conn.get("assigned_by") in ("device", "firmware", "flash") else None
         who = f"project {_ref_name(owner)}" if owner else "unknown board"
         out.text(f"Board {conn.get('mac')}{chip} on {conn.get('port')}: {who}")
     else:

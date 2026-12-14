@@ -11,7 +11,7 @@ class ProjectError(Exception):
     ``code`` ist u. a. ``invalid_param``, ``not_found``, ``name_taken``, ``id_taken``,
     ``system_project``, ``no_port_configured``, ``port_not_connected``,
     ``port_released`` oder ``device_owned``. ``details`` sind zusätzliche Felder des
-    Fehlerobjekts (``held_by`` und ``mac`` bei ``device_owned``).
+    Fehlerobjekts (``mac``, ``projects`` und ``held_by`` bei ``device_owned``).
     """
 
     def __init__(self, code: str, message: str, details: dict[str, Any] | None = None):

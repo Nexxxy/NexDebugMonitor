@@ -320,6 +320,102 @@ def test_boot_marker_needs_info_level(parser: LineParser) -> None:
     assert line.session_start is None and line.boot_reason is None
 
 
+# ---------------------------------------------------------------- Boot-Marker: Felder
+
+PROJECT = "9724747f-bb3f-462e-9ddf-e3cb56604ef1"
+
+
+def _marker(parser: LineParser, fields: str):
+    (line,) = parser.feed(b"\x1b[0;32m21 ] #NEXLOG BOOT " + fields.encode() + b"\r\n")
+    return line
+
+
+def test_boot_marker_without_project(parser: LineParser) -> None:
+    line = _marker(parser, "reason=ESP_RST_POWERON")
+    assert (line.session_start, line.boot_reason, line.project_id) == ("boot_marker", "ESP_RST_POWERON", None)
+
+
+def test_boot_marker_with_project(parser: LineParser) -> None:
+    line = _marker(parser, f"reason=ESP_RST_POWERON project={PROJECT}")
+    assert line.session_start == "boot_marker"
+    assert line.boot_reason == "ESP_RST_POWERON"  # nur der reason-Wert
+    assert line.project_id == PROJECT
+    assert line.text == f"#NEXLOG BOOT reason=ESP_RST_POWERON project={PROJECT}"  # Text unverändert
+
+
+def test_boot_marker_project_upper_case_is_normalized(parser: LineParser) -> None:
+    line = _marker(parser, f"reason=ESP_RST_SW project={PROJECT.upper()}")
+    assert (line.boot_reason, line.project_id) == ("ESP_RST_SW", PROJECT)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "kaputt",
+        PROJECT.replace("-", ""),  # nicht kanonisch
+        "{" + PROJECT + "}",
+        PROJECT[:-1] + "g",  # keine Hex-Ziffer
+        PROJECT + "0",  # zu lang
+    ],
+)
+def test_boot_marker_invalid_project_counts_as_missing(parser: LineParser, value: str) -> None:
+    line = _marker(parser, f"reason=ESP_RST_PANIC project={value}")
+    assert (line.session_start, line.boot_reason, line.project_id) == ("boot_marker", "ESP_RST_PANIC", None)
+
+
+def test_boot_marker_unknown_fields_are_ignored(parser: LineParser) -> None:
+    line = _marker(parser, f"zukunft=1 reason=ESP_RST_PANIC  ohne_gleich project={PROJECT} mac=aa:bb  ")
+    assert (line.session_start, line.boot_reason) == ("boot_marker", "ESP_RST_PANIC")
+    assert line.project_id == PROJECT
+
+
+def test_boot_marker_first_field_wins(parser: LineParser) -> None:
+    other = "00000000-0000-0000-0000-000000000000"
+    line = _marker(parser, f"reason=A project={PROJECT} reason=B project={other}")
+    assert (line.boot_reason, line.project_id) == ("A", PROJECT)
+
+
+@pytest.mark.parametrize("fields", ["", "project=" + PROJECT, "reason=", "grund=X"])
+def test_boot_marker_needs_reason(parser: LineParser, fields: str) -> None:
+    line = _marker(parser, fields)
+    assert (line.session_start, line.boot_reason, line.project_id) == (None, None, None)
+
+
+def test_no_project_without_marker(parser: LineParser) -> None:
+    """``project=`` zählt nur im Boot-Marker, nicht in anderen Zeilen oder Leveln."""
+    lines = parser.feed(
+        b"\x1b[0;32m10 ] reason=X project=" + PROJECT.encode() + b"\n"
+        b"\x1b[0;31m20 ] #NEXLOG BOOT reason=X project=" + PROJECT.encode() + b"\n"
+        b"#NEXLOG BOOT reason=X project=" + PROJECT.encode() + b"\n"
+    )
+    assert [x.project_id for x in lines] == [None, None, None]
+    assert [x.boot_reason for x in lines] == [None, None, None]
+
+
+def test_boot_marker_with_project_after_garbage(parser: LineParser) -> None:
+    """Marker mit ``project=`` hinter Fremdtext ohne Zeilenende: Teilung, Felder bleiben."""
+    marker = f"\x1b[0;32m21 ] #NEXLOG BOOT reason=ESP_RST_POWERON project={PROJECT.upper()}\r\n".encode()
+    garbage, line = parser.feed(GARBAGE + marker)
+    assert garbage.level == "raw" and garbage.project_id is None and garbage.session_start is None
+    assert (line.level, line.device_ms) == ("info", 21)
+    assert (line.session_start, line.boot_reason) == ("boot_marker", "ESP_RST_POWERON")
+    assert line.project_id == PROJECT
+    assert line.raw == marker.decode().removesuffix("\r\n")
+
+
+def test_boot_marker_with_project_after_rom_reset_joins_that_session(parser: LineParser) -> None:
+    lines = parser.feed(
+        b"rst:0x1 (POWERON_RESET)\r\n\x1b[0;32m25 ] #NEXLOG BOOT reason=ESP_RST_POWERON project="
+        + PROJECT.encode()
+        + b"\r\n"
+    )
+    assert [(x.session_start, x.boot_reason, x.project_id) for x in lines] == [
+        ("rom_reset", None, None),
+        (None, "ESP_RST_POWERON", PROJECT),
+    ]
+
+
 def test_levels_at_least() -> None:
     assert levels_at_least("warn") == ("warn", "error")
     assert levels_at_least("debug") == ("debug", "info", "warn", "error")

@@ -111,11 +111,14 @@ cd D:\projekte\arduino\<neues-firmware-repo>
 dbgmon init --port COM3                              # Projekt entsteht neu oder gab es schon
 ```
 
-Welches Projekt die Zeilen bekommt, entscheidet das Board am Port: Gehört es
-einem Projekt, gehen die Zeilen dorthin, sonst ins System-Projekt `Unknown`
+Welches Projekt die Zeilen bekommt, entscheidet das Board am Port: Meldet die
+Firmware ihr Projekt im Boot-Marker oder ist das Board für ein Projekt
+eingetragen, gehen die Zeilen dorthin, sonst ins System-Projekt `Unknown`
 (`dbgmon tail -p Unknown`); sie wandern ins Projekt, sobald das Board
-zugeordnet wird. Ein Flash über `dbgmon flash` ordnet das Board dem
-flashenden Projekt zu; ohne Flash geht es per `dbgmon identify` und
+zugeordnet wird. Dasselbe Board darf für mehrere Projekte eingetragen sein;
+ein neues Projekt braucht dafür einmal die Rückfrage beim Nutzer
+(`--force-flash` bzw. `--force`). Ein Flash über `dbgmon flash` ordnet das
+Board dem flashenden Projekt zu; ohne Flash geht es per `dbgmon identify` und
 `dbgmon assign` bzw. `dbgmon device set` ([[howto_esp32#7. Boards und Geräte]]).
 Die Regeln stehen in [[spec_rest_geraete]]. Ältere Anleitungen mit
 `--take-over`: Das Flag gibt es nicht mehr.

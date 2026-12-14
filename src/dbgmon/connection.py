@@ -19,14 +19,27 @@ ihres Links und verteilt alles, was der Link und der Parser liefern, an das
   ``Unknown``, und alles Weitere direkt dort. Schließt der Port vorher, wird der Puffer
   sofort geschrieben.
 
+Zuordnung (spec_rest_geraete#Zuordnung), ``assigned_by``: ``firmware`` (Boot-Marker mit
+``project=``, ``_firmware_assignment``), ``flash`` (Freigabe zum Flashen), ``device``
+(über den Geräte-Eintrag der MAC: letztes Projekt, bzw. Auswahl/Freigabe mit bekannter
+MAC), ``select`` (Auswahl ohne bekannte MAC). Ein Gerät kann für mehrere Projekte
+eingetragen sein (``device_projects``); eine neue Kombination ist ohne ``force``
+``device_owned`` — außer beim Boot-Marker, der ohne Rückfrage einträgt.
+
 Threads und Sperren: Die Link-Callbacks laufen im Link-Thread, Zuordnen/Identifizieren
 in API-Threads. ``_lock`` (RLock) macht Routing, Parser, Puffer und Zuordnung atomar;
 darunter nimmt der ``Monitor`` des Ziel-Projekts kurz seine eigene Sperre und der
 ``Store`` seine. Unter ``_lock`` wird **nie** auf ein Link-Future gewartet (der Link-Thread
 braucht ``_lock`` für seine Callbacks) — Neu-Öffnen mit anderer Baudrate und das
-Identifizieren warten außerhalb. ``_info`` ist eine Blatt-Sperre nur zum Lesen der
-Statusfelder (``status()`` aus beliebigen Threads, auch aus Callbacks anderer
-Verbindungen) und wird nie zusammen mit einer anderen Sperre angefordert.
+Identifizieren warten außerhalb. Ordnet ein Boot-Marker im Link-Thread zu, merkt sich
+``_handle_parsed`` das nur (``_deferred``); nach dem Verlassen von ``_lock`` meldet der
+Callback den Status und stößt die Baudrate nur an (``sync_baud(wait=False)``), ohne zu
+warten — das Neu-Öffnen erledigt derselbe Link-Thread danach. Die Projekt-Tabellen des
+Managers werden dabei ohne Manager-Sperre gelesen (copy-on-write); Löschen und
+Umschlüsseln eines Projekts halten die Sperren aller Verbindungen, ein Projekt kann also
+nicht verschwinden, während ``_lock`` gehalten wird. ``_info`` ist eine Blatt-Sperre nur
+zum Lesen der Statusfelder (``status()`` aus beliebigen Threads, auch aus Callbacks
+anderer Verbindungen) und wird nie zusammen mit einer anderen Sperre angefordert.
 """
 
 from __future__ import annotations
@@ -42,7 +55,7 @@ from .errors import ProjectError
 from .identify import DEFAULT_READER, IdentifyError, MacReader, normalize_mac
 from .link import RELEASED, Link, LinkError, PortLister, SerialFactory, system_ports
 from .parser import REASON_CLEAR, REASON_CONNECT, LineParser, ParsedLine
-from .store import END_DEVICE_LEFT, REASON_ASSIGN, UNKNOWN_ID, iso, now_local
+from .store import END_DEVICE_LEFT, KEEP, REASON_ASSIGN, UNKNOWN_ID, iso, now_local
 
 if TYPE_CHECKING:
     from .projects import ProjectManager
@@ -56,6 +69,7 @@ ID_KNOWN = "known"
 ID_FAILED = "failed"
 
 # Herkunft der Zuordnung (Feld ``assigned_by``)
+BY_FIRMWARE = "firmware"
 BY_DEVICE = "device"
 BY_SELECT = "select"
 BY_FLASH = "flash"
@@ -114,6 +128,9 @@ class Connection:
         self._buffer_count = 0
         self._last_touch = 0.0
         self._identify_future: Future[tuple[bool, str]] | None = None
+        # Zuordnung per Boot-Marker im Link-Thread: Projekte (vorher zugeordnet), deren Status
+        # nach dem Verlassen von _lock zu melden ist; None = nichts offen
+        self._deferred: list[str | None] | None = None
 
     # ------------------------------------------------------------------ Lebenszyklus
 
@@ -259,81 +276,91 @@ class Connection:
         return True, f"Board {normalize_mac(found.mac)}{chip} on {self.port}"
 
     def set_identity(self, mac: str, chip: str | None) -> None:
-        """Identität ``known`` setzen; gehört die MAC einem Projekt, folgt die Zuordnung dorthin
-        (``device``, ``last_seen`` aktualisiert). Eine unbekannte MAC ordnet nichts zu; eine
-        Auswahl (``select``/``flash``) bleibt dann bestehen.
+        """Identität ``known`` setzen; die Zuordnung folgt spec_rest_geraete#Zuordnung:
 
-        Das Gerät wird unter ``_lock`` gelesen: Ein gleichzeitiges ``PUT``/``DELETE`` eines
-        Geräts (``device_changed`` danach) kann so nicht von einem veralteten Stand überholt
-        werden."""
+        - per ``firmware`` oder ``flash`` an P zugeordnet: bleibt P; das Gerät wird für P
+          eingetragen, falls es fehlt;
+        - per Auswahl an ein Projekt, für das das Gerät eingetragen ist: bleibt (``device``);
+        - sonst, hat die MAC Einträge: ihr letztes Projekt (``device``);
+        - ohne Einträge: eine Auswahl (``select``) bleibt, eine ``device``-Zuordnung (anderes
+          Board) endet.
+
+        Die Zuordnung setzt ``last_used`` der Kombination (und ``last_seen``). Das Gerät wird
+        unter ``_lock`` gelesen: Ein gleichzeitiges ``PUT``/``DELETE`` eines Geräts
+        (``device_changed`` danach) kann so nicht von einem veralteten Stand überholt werden."""
         mac = normalize_mac(mac)
         with self._lock:
             before = self._assigned
-            device = self._store.get_device(mac)
             self._set_info(identity=ID_KNOWN, mac=mac, chip=chip)
-            if device is not None:
-                self._store.touch_device(mac, chip)
-                self._last_touch = self._clock()
-                self._set_assignment(device["project_id"], BY_DEVICE)
-            elif self._assigned_by == BY_DEVICE:  # anderes Board ohne Gerät: Zuordnung endet
-                self._set_assignment(None, None)
+            pids = _project_ids(self._store.get_device(mac))
+            target, by = self._assigned, self._assigned_by
+            if target is not None and by in (BY_FIRMWARE, BY_FLASH):
+                self._store.upsert_device(mac, target, chip=chip if chip is not None else KEEP)
+            elif target is not None and target in pids:
+                by = BY_DEVICE
+            elif pids:
+                target, by = pids[0], BY_DEVICE
+            elif by == BY_DEVICE:  # anderes Board ohne Eintrag: Zuordnung endet
+                target, by = None, None
+            self._set_assignment(target, by)
+            self._store.touch_device(mac, chip, project_id=target)
+            self._last_touch = self._clock()
         self._after_assignment(before)
 
     # ------------------------------------------------------------------ Zuordnung
 
     def assign(
         self, project_id: str, by: str = BY_SELECT, force: bool = False, check_released: bool = True
-    ) -> str | None:
+    ) -> bool:
         """Verbindung dem Projekt zuordnen (Auswahl, Flash).
 
-        Identität ``known``: Gehört die MAC niemandem, wird das Gerät beim Projekt
-        eingetragen (``device``); gehört sie einem anderen Projekt, ist das
-        ``device_owned`` — außer mit ``force`` (das Gerät wandert). Sonst gilt ``by``.
+        Identität ``known`` (dann ``device``): Ist das Gerät für das Projekt eingetragen oder
+        für gar keins, wird zugeordnet (bzw. zuerst eingetragen). Ist es nur für andere
+        Projekte eingetragen, ist das ``device_owned`` — außer mit ``force``: Dann wird es
+        **zusätzlich** eingetragen, die anderen Projekte behalten es. Sonst gilt ``by``.
+        Die Zuordnung macht das Projekt zum letzten der MAC (``last_used``).
         Weicht die Baudrate ab, öffnet der Link neu; während einer Freigabe ist das
         ``port_released`` (nichts ändert sich) — ohne ``check_released`` (Freigabe zum
         Flashen) gilt die Zuordnung trotzdem, die Baudrate folgt beim ``acquire``.
 
-        Ergebnis: ``id`` des Projekts, dem das Gerät per ``force`` genommen wurde, sonst ``None``.
+        Ergebnis: ``True``, wenn per ``force`` eine neue Kombination eingetragen wurde.
         """
         with self._lock:
-            before, taken = self._assign_locked(project_id, by, force, check_released)
-        self._after_assignment(before, [taken] if taken is not None else [])
-        return taken
+            before, forced = self._assign_locked(project_id, by, force, check_released)
+        self._after_assignment(before)
+        return forced
 
     def _assign_locked(
         self, project_id: str, by: str, force: bool, check_released: bool
-    ) -> tuple[str | None, str | None]:
-        """Kern von ``assign`` (unter ``_lock``): ``(vorher zugeordnet, Gerät genommen von)``."""
+    ) -> tuple[str | None, bool]:
+        """Kern von ``assign`` (unter ``_lock``): ``(vorher zugeordnet, per force eingetragen)``."""
         if project_id == UNKNOWN_ID:
             raise ProjectError("invalid_param", "A connection cannot be assigned to the system project")
         mon = self._manager.monitor(project_id)
         if mon is None:
             raise ProjectError("not_found", f"Project {project_id} does not exist")
         before = self._assigned
-        taken: str | None = None
+        forced = False
         st = self.link.status()
         if check_released and before != project_id and mon.baud != st.baud and st.state == RELEASED:
             raise ProjectError(
                 "port_released",
                 f"Port {self.port} is currently released — the baud rate cannot change now",
             )
-        if self._identity == ID_KNOWN and self._mac is not None:
-            device = self._store.get_device(self._mac)
-            if device is not None and device["project_id"] != project_id:
-                owner = device["project_id"]
-                if not force:
-                    ref = self._manager.project_ref(owner) or {"id": owner, "name": owner}
-                    raise ProjectError(
-                        "device_owned",
-                        f"Board {self._mac} belongs to project {ref['name']}",
-                        {"held_by": ref, "mac": self._mac},
-                    )
-                taken = owner
-            if device is None or device["project_id"] != project_id:
-                self._store.upsert_device(self._mac, project_id, chip=self._chip)
+        mac = self._mac if self._identity == ID_KNOWN else None
+        if mac is not None:
+            pids = _project_ids(self._store.get_device(mac))
+            if project_id not in pids:
+                if pids and not force:
+                    raise self._manager.device_owned_error(mac, pids, project_id)
+                forced = bool(pids)
+                self._store.upsert_device(mac, project_id, chip=self._chip if self._chip else KEEP)
             by = BY_DEVICE
         self._set_assignment(project_id, by)
-        return before, taken
+        if mac is not None:
+            self._store.touch_device(mac, project_id=project_id)
+            self._last_touch = self._clock()
+        return before, forced
 
     # ------------------------------------------------------------------ Freigabe zum Flashen
 
@@ -359,29 +386,30 @@ class Connection:
 
     def release_for_flash(
         self, project_id: str, force: bool, timeout_s: float, final: bool = False
-    ) -> tuple[str | None, str | None] | None:
+    ) -> tuple[str | None, bool] | None:
         """Flash-Schutz und Freigabe (der Aufrufer hält die Manager-Sperre).
 
         Unter ``_lock`` atomar: Zuordnung zum Projekt wie ``assign`` mit ``flash``
-        (``device_owned`` ohne ``force``, sonst wandert das Gerät; eine unbekannte MAC wird
-        eingetragen) und das Freigabe-Kommando an den Link. Gewartet wird außerhalb von
-        ``_lock``; die Baudrate folgt beim ``acquire``.
+        (``device_owned`` für eine neue Kombination ohne ``force``, mit ``force`` wird sie
+        zusätzlich eingetragen; eine unbekannte MAC wird eingetragen) und das
+        Freigabe-Kommando an den Link. Gewartet wird außerhalb von ``_lock``; die Baudrate
+        folgt beim ``acquire``.
 
         Läuft gerade ein Ermitteln der Identität, ist das Ergebnis ``None`` (der Aufrufer
         wartet es ab und versucht es erneut) — außer mit ``final``. Sonst
-        ``(mac, Gerät genommen von)``; ``mac`` ist die Identität zum Zeitpunkt der Freigabe.
+        ``(mac, per force eingetragen)``; ``mac`` ist die Identität zum Zeitpunkt der Freigabe.
         """
         with self._lock:
             if self._identity == ID_IDENTIFYING and not final:
                 return None
-            before, taken = self._assign_locked(project_id, BY_FLASH, force, check_released=False)
+            before, forced = self._assign_locked(project_id, BY_FLASH, force, check_released=False)
             mac = self._mac if self._identity == ID_KNOWN else None
             fut = self.link.release(timeout_s)
         try:
             fut.result(COMMAND_TIMEOUT_S)
         finally:
-            self._after_assignment(before, [taken] if taken is not None else [])
-        return mac, taken
+            self._after_assignment(before)
+        return mac, forced
 
     def dismiss(self) -> None:
         """Popup verwerfen: ``needs_assignment`` bleibt ``false``, bis der Port verschwindet."""
@@ -390,16 +418,23 @@ class Connection:
         self._changed()
 
     def device_changed(self, mac: str) -> None:
-        """Ein Gerät wurde angelegt, umgehängt oder gelöscht: die Zuordnung folgt dem Store."""
+        """Die Einträge eines Geräts haben sich geändert (``PUT``/``DELETE``, Projekt gelöscht).
+
+        Ist die Verbindung per ``device`` oder gar nicht zugeordnet, folgt sie dem letzten
+        Projekt der MAC (ohne Einträge: nicht zugeordnet). ``firmware``, ``flash`` und
+        ``select`` bleiben."""
         mac = normalize_mac(mac)
         with self._lock:
             before = self._assigned
             if self._identity != ID_KNOWN or self._mac != mac:
                 return
-            device = self._store.get_device(mac)
-            if device is not None:
-                self._set_assignment(device["project_id"], BY_DEVICE)
-            elif self._assigned_by == BY_DEVICE:
+            if before is not None and self._assigned_by != BY_DEVICE:
+                return
+            pids = _project_ids(self._store.get_device(mac))
+            if pids:
+                self._set_assignment(pids[0], BY_DEVICE)
+                self._store.touch_device(mac, project_id=pids[0])
+            else:
                 self._set_assignment(None, None)
         self._after_assignment(before)
 
@@ -439,14 +474,19 @@ class Connection:
             self._apply(project_id, ("session", REASON_CLEAR, None, now_local()))
             return self._sessions.get(project_id)
 
-    def _set_assignment(self, new: str | None, by: str | None) -> None:
+    def _set_assignment(self, new: str | None, by: str | None, session_follows: bool = False) -> str | None:
         """Zuordnung wechseln (unter ``_lock``): altes Projekt bekommt eine system-Zeile und
         ``device_left``, die Strecke aus ``Unknown`` wandert ins neue Projekt (bzw. eine
-        Sitzung ``assign`` beginnt), ein aktiver Puffer wird ins neue Ziel geschrieben."""
+        Sitzung ``assign`` beginnt), ein aktiver Puffer wird ins neue Ziel geschrieben.
+
+        ``session_follows`` (Boot-Marker, der eine Sitzung beginnt): Ohne Strecke beginnt keine
+        Sitzung ``assign`` — die des Markers folgt sofort —, und die system-Zeile „assigned“
+        schreibt nicht diese Methode: Sie liefert ihren Text, der Aufrufer schreibt ihn nach
+        dem Sitzungsbeginn. Sonst ist das Ergebnis ``None``."""
         old = self._assigned
         if old == new:
             self._set_info(assigned_by=by if new is not None else None)
-            return
+            return None
         board = self._mac or "unknown"
         if old is not None:
             mon_a = self._manager.monitor(old)
@@ -464,16 +504,20 @@ class Connection:
         self._set_info(assigned=new, assigned_by=by if new is not None else None)
         if new is None:
             self._begin_unknown_stretch()
-            return
+            return None
         mon_b = self._manager.monitor(new)
         assert mon_b is not None
         if self._stretch:
             self._move_stretch(new)
-        elif self._buffer is None and self.link.status().open_port is not None:
+        elif self._buffer is None and self.link.status().open_port is not None and not session_follows:
             self._apply(new, ("session", REASON_ASSIGN, None, now_local()))
         if self._buffer is not None:
             self._flush_buffer()
-        mon_b.system_line(f"Board {board} on {self.port} assigned ({by})", session=self._sessions.get(new))
+        text = f"Board {board} on {self.port} assigned ({by})"
+        if session_follows:
+            return text
+        mon_b.system_line(text, session=self._sessions.get(new))
+        return None
 
     def _move_stretch(self, new: str) -> None:
         """Die Strecke dieser Verbindung aus ``Unknown`` ins Projekt verschieben (unter ``_lock``)."""
@@ -571,21 +615,72 @@ class Connection:
             )
 
     def _handle_parsed(self, pl: ParsedLine) -> None:
+        """Eine Zeile vom Board verteilen (unter ``_lock``, im Link-Thread).
+
+        Meldet der Boot-Marker ein Projekt, wechselt die Zuordnung **vor** dem Schreiben der
+        Marker-Sitzung und der Marker-Zeile (``_firmware_assignment``); beide landen so
+        schon im neuen Projekt."""
         when = now_local()
+        note = None
+        if pl.project_id is not None:
+            note = self._firmware_assignment(pl.project_id, session_follows=pl.session_start is not None)
         if pl.session_start is not None:
             self._emit(("session", pl.session_start, pl.boot_reason, when))
         elif pl.boot_reason is not None:
             self._emit(("boot", pl.boot_reason))
+        if note is not None:
+            self._system(*note)
         self._emit(("line", "device", pl.level, pl.text, pl.raw, pl.device_ms, pl.partial, when))
         if not self._saw_device_lines:
             self._set_info(saw_device_lines=True)
             if self._assigned is None:  # needs_assignment kann jetzt true sein
                 self._changed()
-        if self._assigned_by == BY_DEVICE and self._mac is not None:
+        if self._assigned is not None and self._identity == ID_KNOWN and self._mac is not None:
             now = self._clock()
             if now - self._last_touch >= DEVICE_TOUCH_S:
                 self._last_touch = now
-                self._store.touch_device(self._mac)
+                self._store.touch_device(self._mac, project_id=self._assigned)
+
+    def _firmware_assignment(self, project_id: str, session_follows: bool) -> tuple[str, str] | None:
+        """Boot-Marker mit ``project=`` (unter ``_lock``, im Link-Thread).
+
+        Kennt der Daemon das Projekt, wird die Verbindung ihm zugeordnet (``firmware``) und —
+        bei bekannter MAC — das Gerät ohne Rückfrage dafür eingetragen; Status und Baudrate
+        folgen nach dem Verlassen von ``_lock`` (``_run_deferred``). Ein unbekanntes Projekt
+        ändert nichts; die Null-UUID des System-Projekts wird ignoriert.
+
+        Ergebnis: eine system-Zeile ``(text, level)``, die der Aufrufer nach dem
+        Sitzungsbeginn schreibt (``assigned (firmware)`` bzw. die Warnung), sonst ``None``.
+        """
+        if project_id == UNKNOWN_ID:
+            return None
+        if self._manager.monitor(project_id) is None:
+            return f"Board reports project {project_id}, which is not known here", "warn"
+        mac = self._mac if self._identity == ID_KNOWN else None
+        if mac is not None:
+            self._store.upsert_device(mac, project_id, chip=self._chip if self._chip else KEEP)
+        before = self._assigned
+        changed = before != project_id or self._assigned_by != BY_FIRMWARE
+        text = self._set_assignment(project_id, BY_FIRMWARE, session_follows=session_follows)
+        if mac is not None:
+            self._store.touch_device(mac, project_id=project_id)
+            self._last_touch = self._clock()
+        if changed or mac is not None:  # Status (auch devices des Projekts), ggf. Baudrate
+            self._deferred = [*(self._deferred or []), before]
+        return (text, "info") if text is not None else None
+
+    def _run_deferred(self) -> None:
+        """Nach einem Link-Callback, außerhalb von ``_lock``: Status an die Betroffenen einer
+        Zuordnung per Boot-Marker, Baudrate nur anstoßen (wir sind im Link-Thread)."""
+        with self._lock:
+            pending, self._deferred = self._deferred, None
+        if pending is None:
+            return
+        try:
+            self._changed([p for p in pending if p is not None])
+            self._manager.sync_baud(self, wait=False)
+        except Exception:  # den Link-Thread nicht beenden
+            log.exception("Error after a boot marker assignment")
 
     def _system(self, text: str, level: str) -> None:
         self._emit(("line", "system", level, text, None, None, False, now_local()))
@@ -607,11 +702,13 @@ class Connection:
                 self._handle_parsed(pl)
             if self._buffer is not None:
                 self._flush_buffer()
+        self._run_deferred()
 
     def link_data(self, data: bytes) -> None:
         with self._guard():
             for pl in self.parser.feed(data):
                 self._handle_parsed(pl)
+        self._run_deferred()
 
     def link_idle(self) -> None:
         if not self.parser.pending and self._buffer is None:
@@ -620,6 +717,7 @@ class Connection:
             for pl in self.parser.tick():
                 self._handle_parsed(pl)
             self._check_buffer()
+        self._run_deferred()
 
     def link_event(self, text: str, level: str, status_changed: bool) -> None:
         with self._guard():
@@ -658,6 +756,11 @@ class Connection:
         return _Guard(self._lock)
 
 
+def _project_ids(device: dict[str, Any] | None) -> list[str]:
+    """Projekte, für die ein Gerät eingetragen ist, das letzte zuerst (ohne Gerät: leer)."""
+    return [e["project_id"] for e in device["projects"]] if device is not None else []
+
+
 class _Guard:
     """``_lock`` halten; Fehler protokollieren statt den Link-Thread zu beenden."""
 
@@ -679,6 +782,7 @@ __all__ = [
     "BUFFER_LINES",
     "BUFFER_SECONDS",
     "BY_DEVICE",
+    "BY_FIRMWARE",
     "BY_FLASH",
     "BY_SELECT",
     "COMMAND_TIMEOUT_S",

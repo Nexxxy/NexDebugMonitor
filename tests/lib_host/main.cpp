@@ -2,7 +2,8 @@
 //
 // Built on the host with g++ from the UNCHANGED lib sources (lib/NexLogMonitor: Log.cpp,
 // LogOutInterface.cpp, LogOut_ESP32.cpp) plus the stubs in stubs/ (Arduino.h,
-// esp_system.h, SoftwareSerial.h), defines __ESP32__ and __LOG_LEVEL_DEBUG. Writes a
+// esp_system.h, SoftwareSerial.h), defines __ESP32__ and __LOG_LEVEL_DEBUG (a second
+// build also NEXLOG_PROJECT_ID: the boot marker then ends with " project=<id>"). Writes a
 // deterministic sequence of log lines as raw bytes to stdout; millis() is set before
 // each step. The expected lines are listed in tests/test_lib_loopback.py (EXPECTED) -
 // change both together. Compile from this directory so that __FILE__ is "main.cpp".

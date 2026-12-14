@@ -10,10 +10,11 @@ werden aus dem Thread aufgerufen, in dem das Ereignis entsteht, und dürfen nich
 blockieren.
 
 ``send``/``reset`` gehen an die Verbindung des eingetragenen Ports: ohne Port bzw.
-Verbindung ``port_not_connected``; ist sie einem anderen Projekt zugeordnet,
-``device_owned``. ``status()`` baut das ``Project``-Objekt: Zustand, Freigabe und Fehler
-aus der Verbindung des eingetragenen Ports, ``board``/``board_owner`` aus deren
-Zuordnung, ``devices`` aus dem Store.
+Verbindung und im Zustand ``standby`` ``port_not_connected``. ``status()`` baut das
+``Project``-Objekt: Zustand, Freigabe und Fehler aus der Verbindung des eingetragenen
+Ports, ``board``/``board_owner`` aus deren Zuordnung, ``devices`` aus dem Store. Ist die
+Verbindung ``connected``, aber einem anderen Projekt zugeordnet — oder niemandem, während
+mehrere Projekte den Port eintragen —, zeigt das Projekt ``standby`` (nur Projekt-Sicht).
 
 Die Sperre ``_lock`` ist eine Blatt-Sperre (außer dem Store wird darunter nichts
 gesperrt, auf keinen Link gewartet): Sie macht „Sitzung beginnen + Sitzungszeile“ und
@@ -30,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 from .connection import COMMAND_TIMEOUT_S
 from .errors import ProjectError
-from .link import CONNECTING, NO_PORT, NO_PORT_TEXT
+from .link import CONNECTED, CONNECTING, NO_PORT, NO_PORT_TEXT
 from .store import LATEST, UNKNOWN_ID, Store, iso, now_local
 
 if TYPE_CHECKING:
@@ -42,6 +43,9 @@ log = logging.getLogger(__name__)
 Listener = Callable[[str, dict[str, Any]], None]
 
 CLEARED_TEXT = "History cleared"
+
+# Projekt-Zustand: Port offen, aber die Verbindung ist nicht diesem Projekt zugeordnet
+STANDBY = "standby"
 
 
 class Monitor:
@@ -113,6 +117,8 @@ class Monitor:
             else:
                 board = "other"
                 owner = self._manager.project_ref(assigned)
+            if state == CONNECTED and not self._may_use(conn):
+                state = STANDBY
         if self.port is not None and conn is None:
             board = "unknown"
         return {
@@ -132,6 +138,15 @@ class Monitor:
             "board": board,
             "board_owner": owner,
         }
+
+    def _may_use(self, conn: Connection) -> bool:
+        """Darf dieses Projekt die Verbindung bedienen (``send``/``reset``, Zustand nicht
+        ``standby``)? Ja, wenn sie ihm zugeordnet ist — oder wenn sie niemandem zugeordnet ist
+        und es als einziges Projekt ihren Port einträgt."""
+        assigned = conn.assigned
+        if assigned is not None:
+            return assigned == self.project_id
+        return [m.project_id for m in self._manager.projects_on_port(conn.port)] == [self.project_id]
 
     def _devices(self) -> list[dict[str, Any]]:
         if self.system:
@@ -226,21 +241,24 @@ class Monitor:
         return self.system_line(f"Daemon shutting down ({reason})")
 
     def _own_connection(self) -> Connection:
-        """Verbindung für ``send``/``reset``: vorhanden und nicht einem anderen Projekt zugeordnet."""
+        """Verbindung für ``send``/``reset``: vorhanden und diesem Projekt zugeordnet — sonst
+        ``port_not_connected`` (die Meldung nennt Zustand und Zuordnung)."""
         self._check_open()
         conn = self.connection()
         if conn is None:
             where = f"Port {self.port}" if self.port else "No port"
             raise ProjectError("port_not_connected", f"{where} is not connected (state: {self.state})")
         assigned = conn.assigned
-        if assigned is not None and assigned != self.project_id:
-            ref = self._manager.project_ref(assigned) or {"id": assigned, "name": assigned}
-            mac = conn.mac
-            board = f"Board {mac}" if mac else f"The board on {conn.port}"
+        if not self._may_use(conn):
+            board = f"board {conn.mac}" if conn.mac else f"the board on {conn.port}"
+            if assigned is None:
+                detail = f"{board} is not assigned to any project and several projects use this port"
+            else:
+                ref = self._manager.project_ref(assigned) or {"id": assigned, "name": assigned}
+                detail = f"{board} is assigned to project {ref['name']}"
             raise ProjectError(
-                "device_owned",
-                f"{board} is assigned to project {ref['name']}",
-                {"held_by": ref, "mac": mac},
+                "port_not_connected",
+                f"Port {conn.port} is not connected for project {self.name} (state: {self.state}) — {detail}",
             )
         return conn
 
@@ -249,4 +267,4 @@ class Monitor:
             raise ProjectError("not_found", f"Project {self.name} was deleted")
 
 
-__all__ = ["CLEARED_TEXT", "COMMAND_TIMEOUT_S", "Monitor"]
+__all__ = ["CLEARED_TEXT", "COMMAND_TIMEOUT_S", "STANDBY", "Monitor"]

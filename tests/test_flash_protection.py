@@ -67,14 +67,15 @@ def test_release_device_owned_releases_nothing(ctx) -> None:
     with pytest.raises(ProjectError) as exc:
         m.release("a", None, 30)
     assert exc.value.code == "device_owned"
-    assert exc.value.details == {"held_by": {"id": ctx.c, "name": "c"}, "mac": MAC1}
+    ref_c = {"id": ctx.c, "name": "c"}
+    assert exc.value.details == {"held_by": ref_c, "projects": [ref_c], "mac": MAC1}
     conn = m.connection("COM3")
     assert conn.identity == "known" and conn.assigned == ctx.c  # das Identifizieren ordnete c zu
     assert store.get_device(MAC1)["project_id"] == ctx.c
     wait_until(lambda: _state(m) == "connected")  # nichts freigegeben
 
 
-def test_force_flash_moves_device_then_releases(ctx) -> None:
+def test_force_flash_adds_device_then_releases(ctx) -> None:
     m, store = ctx.manager, ctx.store
     store.upsert_device(MAC1, ctx.c)
     ctx.macs.macs["COM3"] = MAC1
@@ -87,13 +88,20 @@ def test_force_flash_moves_device_then_releases(ctx) -> None:
     r = m.release("a", None, 30, force_flash=True)
     assert r["released"] is True and r["forced"] is True and r["project"] == ctx.a and r["mac"] == MAC1
     assert ctx.macs.calls == ["COM3"]  # schon bekannt: nicht erneut identifiziert
-    assert store.get_device(MAC1)["project_id"] == ctx.a
+    dev = store.get_device(MAC1)
+    # zusätzlich für a eingetragen (das letzte Projekt), c behält das Gerät
+    assert dev["project_id"] == ctx.a and [e["project_id"] for e in dev["projects"]] == [ctx.a, ctx.c]
     assert conn.assigned == ctx.a and conn.assigned_by == "device"
     assert _state(m) == "released"
     # system-Zeilen in beiden Projekten, das alte bekommt device_left
     assert f"Board {MAC1} on COM3 now assigned to project a" in _texts(store, ctx.c)
     assert store.get_session(ctx.c, session_c)["end_reason"] == "device_left"
     assert f"Board {MAC1} on COM3 assigned (device)" in _texts(store, ctx.a)
+
+    # beide Kombinationen sind bekannt: c gibt ohne force_flash frei, forced ist false
+    r = m.release("c", None, 30)
+    assert r["released"] is True and r["forced"] is False and r["project"] == ctx.c
+    assert conn.assigned == ctx.c and store.get_device(MAC1)["project_id"] == ctx.c
 
 
 def test_force_flash_on_own_board_is_not_forced(ctx) -> None:
@@ -235,6 +243,7 @@ def test_rest_device_owned_and_force_flash(api) -> None:
     assert resp.status_code == 409, resp.text
     err = resp.json()["error"]
     assert err["code"] == "device_owned" and err["held_by"] == {"id": api.c, "name": "c"}
+    assert err["projects"] == [{"id": api.c, "name": "c"}]
     assert err["mac"] == MAC1 and "project c" in err["message"]
 
     resp = api.client.post(
@@ -247,3 +256,5 @@ def test_rest_device_owned_and_force_flash(api) -> None:
     assert api.store.get_device(MAC1)["project_id"] == api.a
     [conn] = api.client.get("/api/status").json()["connections"]
     assert conn["project"] == {"id": api.a, "name": "a"} and conn["assigned_by"] == "device"
+    [dev] = api.client.get("/api/devices?project=c").json()["devices"]  # c behält das Gerät
+    assert [p["name"] for p in dev["projects"]] == ["a", "c"]

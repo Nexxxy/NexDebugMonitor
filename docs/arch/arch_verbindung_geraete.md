@@ -26,16 +26,29 @@ RAM-Puffer und ist der `LinkListener` ihres Links
 |---|---|
 | `Connection` | Routing der Zeilen, Identität, Zuordnung, RAM-Puffer, `status()` als `Connection`-Objekt |
 | `Monitor` (je Projekt, auch `Unknown`) | Verlauf des Projekts: schreibt `host`-Zeilen und Projektmeldungen selbst, die `device`- und `system`-Zeilen einer Verbindung auf deren Anweisung; verteilt Ereignisse an Listener; baut das `Project`-Objekt |
-| `ProjectError` (`errors.py`) | Fehler der Projekt- und Verbindungsverwaltung mit API-Code und optionalen `details` (`held_by`, `mac`) |
+| `ProjectError` (`errors.py`) | Fehler der Projekt- und Verbindungsverwaltung mit API-Code und optionalen `details` (bei `device_owned`: `mac`, `projects`, `held_by`) |
 
 Der `Monitor` kennt keinen Link. `send` und `reset` gehen über die Verbindung
 des eingetragenen Ports: ohne Port bzw. ohne Verbindung (auch im Projekt
-`Unknown`) `port_not_connected`; ist die Verbindung einem anderen Projekt
-zugeordnet, `device_owned` mit `held_by` und `mac`. `Monitor.status()` liest
-Zustand, Freigabe und Fehler aus der Verbindung des eingetragenen Ports;
+`Unknown`) und im Zustand `standby` `port_not_connected`. `Monitor.status()`
+liest Zustand, Freigabe und Fehler aus der Verbindung des eingetragenen Ports;
 `board` ist `own`, `other` oder `unknown` nach deren Zuordnung, `null` ohne
 Port. Ein Projekt mit Port, für den noch keine Verbindung läuft (Daemon nicht
 gestartet), meldet `connecting` und `board: "unknown"`.
+
+### Zustand standby
+
+`standby` gibt es nur in der Sicht des Projekts; die `Connection` selbst bleibt
+`connected`. `Monitor.status()` ersetzt `connected` durch `standby`, wenn
+`Monitor._may_use(conn)` verneint: Das Projekt darf eine Verbindung bedienen,
+wenn sie ihm zugeordnet ist — oder wenn sie niemandem zugeordnet ist und es als
+einziges Projekt (ohne `Unknown`) ihren Port einträgt
+(`ProjectManager.projects_on_port`). Derselbe Test sperrt `send` und `reset`.
+Der Zustand hängt damit an der Zahl der Projekte am Port: Wo sie sich ändert
+(Projekt anlegen, Port ändern oder entfernen, Projekt löschen), veröffentlicht
+der Manager `status` an die übrigen Projekte des Ports
+(`_publish_port_status`). Der Vertrag steht in
+[[spec_rest#Port-Zustände]].
 
 ## Identität
 
@@ -59,13 +72,17 @@ Die Felder `identity` (`unknown`, `identifying`, `known`, `failed`), `mac` und
   bestehende Zuordnung bleibt unverändert. Scheitert der Link-Befehl selbst
   (`port_released`, `no_port_configured`), setzt die Verbindung die Identität auf
   den Wert vor dem Aufruf zurück und reicht den Fehler weiter.
-- **`set_identity(mac, chip)`:** setzt `known`. Gehört die MAC einem Projekt, folgt
-  die Zuordnung dorthin (`device`, `last_seen` aktualisiert). Eine unbekannte MAC
-  ordnet nichts zu; eine Auswahl (`select`, `flash`) bleibt bestehen, eine
-  Zuordnung `device` zu einem anderen Board endet. Das Gerät liest sie unter
-  `_lock` aus dem Store (wie `device_changed`): Ein gleichzeitiges `PUT` oder
-  `DELETE` auf das Gerät kann so nicht von einem veralteten Stand überholt
-  werden.
+- **`set_identity(mac, chip)`:** setzt `known`; die Zuordnung folgt
+  [[spec_rest_geraete#Zuordnung]]. Ist die Verbindung per `firmware` oder
+  `flash` einem Projekt P zugeordnet, bleibt sie bei P, und das Gerät wird für P
+  eingetragen, falls es fehlt. Eine Auswahl auf ein Projekt, für das die MAC
+  eingetragen ist, bleibt (als `device`). Sonst folgt die Zuordnung dem letzten
+  Projekt der MAC (`device`). Hat die MAC keine Einträge, bleibt eine Auswahl
+  (`select`) bestehen, eine Zuordnung `device` zu einem anderen Board endet. Die
+  Zuordnung setzt `last_used` der Kombination und `last_seen`. Das Gerät liest
+  sie unter `_lock` aus dem Store (wie `device_changed`): Ein gleichzeitiges `PUT`
+  oder `DELETE` auf das Gerät kann so nicht von einem veralteten Stand
+  überholt werden.
 - **Port verschwindet** (`link_port_vanished`): Identität `unknown`, MAC, Chip und
   Zuordnung weg, `dismissed` und „Gerätezeilen gesehen“ zurückgesetzt. Das
   zugeordnete Projekt bekommt eine `system`-Zeile („… unplugged — no longer
@@ -85,20 +102,26 @@ Verbindung nie von selbst.
 ## Zuordnung
 
 `assign(project_id, by, force, check_released)` ordnet die Verbindung einem
-Projekt zu (`by`: `select`, `flash`; `device` entsteht aus der MAC):
+Projekt zu (`by`: `select`, `flash`; `device` entsteht aus der MAC, `firmware`
+aus dem Boot-Marker, s. u.):
 
 - Das System-Projekt ist `invalid_param`, ein unbekanntes Projekt `not_found`.
 - Mit `check_released` und abweichender Baudrate des Zielprojekts ist eine
   freigegebene Verbindung `port_released` (nichts ändert sich). Die Freigabe
   zum Flashen ruft ohne `check_released`: Die Zuordnung gilt trotzdem, die
   Baudrate folgt beim `acquire`.
-- Bei Identität `known` prüft sie den Store: Gehört die MAC einem anderen
-  Projekt, ist das `device_owned` (mit `held_by`, `mac`), außer mit `force` —
-  dann wandert das Gerät, und das abgebende Projekt bekommt sein Statusereignis.
-  Sonst trägt sie das Gerät beim Projekt ein; `assigned_by` ist dann `device`.
-- Ergebnis ist die `id` des Projekts, dem das Gerät per `force` genommen wurde
-  (`taken`), sonst `None`. Der Kern läuft als `_assign_locked` unter `_lock`;
-  `assign` ruft danach `_after_assignment`.
+- Bei Identität `known` prüft sie den Store (`_project_ids`: die Projekte der
+  MAC, das letzte zuerst): Ist das Gerät für das Projekt eingetragen oder für
+  gar keins, wird zugeordnet (bzw. zuerst eingetragen). Ist es nur für andere
+  Projekte eingetragen, ist das `device_owned`
+  (`ProjectManager.device_owned_error`, mit `mac`, `projects`, `held_by`),
+  außer mit `force` — dann trägt sie das Gerät **zusätzlich** ein, und die
+  anderen Projekte behalten es. `assigned_by` ist dann `device`; die
+  Zuordnung setzt `last_used` der Kombination, das Projekt wird zum letzten der
+  MAC.
+- Ergebnis ist `True`, wenn per `force` eine neue Kombination eingetragen
+  wurde. Der Kern läuft als `_assign_locked` unter `_lock`; `assign` ruft
+  danach `_after_assignment`.
 - `_set_assignment` wechselt unter `_lock`: Das alte Projekt bekommt eine
   `system`-Zeile, und die Sitzung dieser Verbindung dort endet mit
   `device_left`. Wird zugeordnet, wandert die Strecke ([[#Strecke und Puffer]]),
@@ -108,9 +131,41 @@ Projekt zu (`by`: `select`, `flash`; `device` entsteht aus der MAC):
 - Danach, außerhalb von `_lock` (`_after_assignment`): `status` an alle
   Betroffenen und `sync_baud`.
 
-`dismiss` setzt `needs_assignment` auf `false`, `device_changed(mac)` lässt
-die Zuordnung dem Store folgen, wenn ein Gerät angelegt, umgehängt oder gelöscht
-wurde; es liest das Gerät und die Zuordnung vor der Änderung unter `_lock`. `project_removed` und `project_rekeyed` (der Manager hält dafür die
+### Zuordnung per Boot-Marker
+
+Meldet der Boot-Marker ein Projekt ([[spec_protokoll#Boot-Marker]],
+`ParsedLine.project_id`), ordnet `_firmware_assignment` die Verbindung diesem
+Projekt zu (`assigned_by` `firmware`) — vor dem Schreiben der Marker-Sitzung und
+der Marker-Zeile, damit beide schon im neuen Projekt stehen. Das ist die höchste
+Priorität der Zuordnung ([[spec_rest_geraete#Zuordnung]]).
+
+- `_handle_parsed` läuft im Link-Thread unter `_lock`. Ist die Identität
+  `known`, trägt die Verbindung das Gerät für das Projekt ein, falls es fehlt —
+  **ohne Rückfrage** — und setzt `last_used`.
+- Ein unbekanntes Projekt ändert nichts; stattdessen schreibt die Verbindung
+  eine `system`-Zeile (`warn`) ins aktuelle Ziel. Die Null-UUID des
+  System-Projekts wird ignoriert.
+- `_set_assignment(…, session_follows=True)` lässt die Sitzung `assign` weg
+  (die des Markers folgt sofort) und liefert den Text „… assigned (firmware)“;
+  `_handle_parsed` schreibt ihn nach dem Sitzungsbeginn.
+- Status und Baudrate wirken nicht unter `_lock`: `_firmware_assignment` merkt
+  die bis dahin zugeordneten Projekte in `_deferred`, und `_run_deferred` (nach
+  dem Verlassen von `_lock` in jedem Link-Callback) meldet den Status und stößt
+  die Baudrate mit `sync_baud(wait=False)` nur an — im Link-Thread darf nicht
+  auf ein Link-Future gewartet werden. Die Projekt-Tabellen des Managers liest
+  die Verbindung dabei ohne Manager-Sperre (copy-on-write, [[#Der ProjectManager und die Verbindungen]]);
+  Löschen und Umschlüsseln halten die Sperren aller Verbindungen, ein Projekt
+  verschwindet also nicht, solange `_lock` gehalten wird.
+
+### Folgen von Geräteänderungen
+
+`dismiss` setzt `needs_assignment` auf `false`. `device_changed(mac)` lässt die
+Zuordnung dem Store folgen, wenn sich die Einträge eines Geräts ändern
+(`PUT`, `DELETE`, ein Projekt wird gelöscht): Ist die Verbindung per `device`
+oder gar nicht zugeordnet, folgt sie dem letzten Projekt der MAC (ohne Einträge:
+nicht zugeordnet); `firmware`, `flash` und `select` bleiben. Es liest das Gerät
+und die Zuordnung vor der Änderung unter `_lock`. `project_removed` und
+`project_rekeyed` (der Manager hält dafür die
 Sperre) beenden bzw. übertragen Zuordnung und Sitzung; `after_clear` vergisst
 die Sitzung im geleerten Projekt und beginnt, wenn das Projekt Routing-Ziel
 und der Port offen ist, sofort eine Sitzung `clear`. Der `ProjectManager` bietet
@@ -126,14 +181,16 @@ Aufrufer hält die Sperre des Managers.
 - Läuft gerade ein Identifizieren und ist `final` nicht gesetzt, ist das
   Ergebnis `None`: Der Aufrufer wartet es ab und beginnt eine neue Runde.
 - Sonst ordnet es unter `_lock` mit `_assign_locked` (Art `flash`, ohne
-  `check_released`) zu — `device_owned` ohne `force`, mit `force` wandert das
-  Gerät, eine unbekannte MAC wird beim Projekt eingetragen — und reiht das
+  `check_released`) zu — eine neue Kombination ist `device_owned` ohne `force`,
+  mit `force` wird sie zusätzlich eingetragen, eine für kein Projekt
+  eingetragene MAC wird beim Projekt eingetragen — und reiht das
   Freigabe-Kommando beim Link ein, **bevor** die Sperre fällt, damit kein
   neues Identifizieren dazwischenkommt. Gewartet wird danach außerhalb von
   `_lock`; `_after_assignment` verteilt die Statusereignisse. Die Baudrate
   folgt beim `acquire`.
-- Ergebnis `(mac, taken)`: `mac` ist die Identität zum Zeitpunkt der Freigabe
-  (nur bei `known`), `taken` das abgebende Projekt bei `force`.
+- Ergebnis `(mac, forced)`: `mac` ist die Identität zum Zeitpunkt der Freigabe
+  (nur bei `known`), `forced` ist `True`, wenn `force` eine neue Kombination
+  eingetragen hat.
 
 ## Routing
 
@@ -149,14 +206,15 @@ als Tupel mit ihrer Originalzeit durch `_emit` und erreichen über `_apply` das
   ([[arch_history#Sitzungen je Verbindung]]).
 - Gibt es das Ziel-Projekt nicht mehr (gerade gelöscht), landet das Ereignis in
   `Unknown`.
-- **Zuordnung endet bei offenem Port** (Projekt gelöscht, Gerät freigegeben oder
-  umgehängt): Das Routing fällt auf `Unknown` zurück, und dort beginnt sofort
+- **Zuordnung endet bei offenem Port** (Projekt gelöscht, Gerät ausgetragen oder
+  einem anderen Projekt zugeordnet): Das Routing fällt auf `Unknown` zurück, und dort beginnt sofort
   eine neue Sitzung `assign` (`_begin_unknown_stretch`), damit die Zeilen
   nicht in die Sitzung einer anderen Strecke fallen.
 - Der Parser ([[arch_protokoll]]) gehört der Verbindung, nicht dem Projekt;
   `link_opened` setzt ihn zurück.
-- `last_seen` des zugeordneten Geräts aktualisiert die Verbindung aus
-  `device`-Zeilen höchstens alle 60 s (`DEVICE_TOUCH_S`).
+- `last_seen` des zugeordneten Geräts und `last_used` der Kombination mit dem
+  zugeordneten Projekt aktualisiert die Verbindung aus `device`-Zeilen
+  höchstens alle 60 s (`DEVICE_TOUCH_S`).
 
 ### Strecke und Puffer
 
@@ -197,6 +255,12 @@ als Tupel mit ihrer Originalzeit durch `_emit` und erreichen über `_apply` das
   Ports frei, ohne zuzuordnen; `force_flash` hat keine Wirkung. Ohne Verbindung
   ist die Antwort `released: false`. Die Antwort nennt das zugeordnete bzw.
   älteste Projekt auf dem Port.
+- **Gerät ausgetragen, Projekt gelöscht:** `delete` merkt sich die Verbindungen,
+  die dem Projekt zugeordnet waren, und lässt sie nach dem Löschen über
+  `Connection.device_changed` dem letzten verbleibenden Projekt ihrer MAC folgen
+  (sonst nicht zugeordnet). `delete_device` (mit oder ohne `project`) und
+  `put_device` rufen `device_changed` für die Verbindungen aller betroffenen
+  MAC-Einträge.
 - **`release` mit Flash-Schutz:** Mit Projekt (nicht `Unknown`) läuft `_release_protected` in
   höchstens `_RELEASE_ROUNDS` (3) Runden:
   1. Ohne Sperre `Connection.prepare_flash` — das Identifizieren dauert
@@ -209,8 +273,8 @@ als Tupel mit ihrer Originalzeit durch `_emit` und erreichen über `_apply` das
      begann zwischen den Schritten ein anderes Identifizieren, beginnt die Runde neu; in
      der letzten Runde geht die Freigabe mit `final` durch. Wird die
      Verbindung in allen Runden ersetzt, ist die Antwort `released: false`.
-  Die Antwort nennt das Projekt, den Port, die MAC, `forced` (Gerät per
-  `force_flash` umgehängt) und den `Project`-Status.
+  Die Antwort nennt das Projekt, den Port, die MAC, `forced` (per
+  `force_flash` eine neue Kombination eingetragen) und den `Project`-Status.
 - **`acquire`:** Mit Port gilt dieser Port auch dann, wenn zusätzlich ein
   Projekt angegeben ist (das Ergebnis ist dann das angegebene Projekt, sonst
   das der Verbindung); nur mit Projekt gilt dessen eingetragener Port. Auf

@@ -15,8 +15,9 @@ Verbindung daraus Sitzungen macht. Was dabei verbindlich gilt, steht in
 | Teil | Aufgabe |
 |---|---|
 | `LineParser` | inkrementeller Parser: `feed(bytes)`, `tick()`, `flush()`, `reset()` |
-| `ParsedLine` | unveränderlicher Datensatz einer fertigen Zeile: `text`, `raw`, `level`, `device_ms`, `partial`, `session_start`, `boot_reason` |
+| `ParsedLine` | unveränderlicher Datensatz einer fertigen Zeile: `text`, `raw`, `level`, `device_ms`, `partial`, `session_start`, `boot_reason`, `project_id` |
 | `parse_line`, `strip_ansi`, `level_from_prefix` | reine Funktionen für Lib-Präfix, ANSI-Bereinigung und Level |
+| `parse_boot_marker` | reine Funktion: Text einer `info`-Lib-Zeile → `(reason, project_id)` oder `None`, wenn kein Marker |
 | `levels_at_least` | Mindest-Level-Regel der Filter (`raw` liefert nur `raw`) |
 
 Der Parser legt **keine** Sitzungen an. Er meldet in `session_start` den
@@ -79,8 +80,14 @@ Je Zeile gilt, in dieser Reihenfolge:
 1. **Zeile ohne Lib-Format:** Beginnt der ANSI-bereinigte Text nach
    Entfernen führender NUL, Leerzeichen und Tabs mit `rst:0x`, beginnt eine
    Sitzung `rom_reset`.
-2. **Lib-Zeile mit Level `info` und Boot-Marker-Text:** Der Grund wandert in
-   `boot_reason`. Eine Sitzung `boot_marker` beginnt, es sei denn, die
+2. **Lib-Zeile mit Level `info` und Boot-Marker-Text:** `parse_boot_marker`
+   prüft das Präfix `#NEXLOG BOOT ` und zerlegt den Rest in `key=value`-Felder
+   (unbekannte Felder und Teile ohne `=` zählen nicht, bei doppelten Feldern
+   gilt das erste). Ohne nicht-leeres `reason` ist die Zeile kein Marker. Der
+   Grund wandert in `boot_reason`; die Projekt-`id` aus `project=` (nur wenn
+   `projectfile.canonical_uuid` sie als kanonische UUID liest, kleingeschrieben)
+   in `project_id`. Der Parser wertet sie nicht aus — die Zuordnung entscheidet
+   die `Connection` ([[arch_verbindung_geraete#Zuordnung per Boot-Marker]]). Eine Sitzung `boot_marker` beginnt, es sei denn, die
    laufende Sitzung begann mit `rom_reset` und danach kam noch keine
    Lib-Zeile — dann gehört der Marker zu demselben Boot, `session_start` bleibt leer und
    nur `boot_reason` wird ergänzt.
@@ -98,7 +105,9 @@ nach dem Clear beginnt dann wie nach dem Öffnen eine eigene Sitzung.
 
 Die `Connection` behandelt jede fertige Zeile unter ihrer Sperre
 (`_handle_parsed`) und schickt sie ans Routing-Ziel
-([[arch_verbindung_geraete#Routing]]):
+([[arch_verbindung_geraete#Routing]]). Trägt sie eine `project_id`, wechselt
+zuerst die Zuordnung (`_firmware_assignment`), damit Sitzung und Zeile schon im
+neuen Projekt stehen. Dann:
 
 1. Hat die Zeile einen `session_start`, legt sie die Sitzung im Ziel-Projekt an
    (`Monitor.start_session` → `Store.start_session`), schreibt die

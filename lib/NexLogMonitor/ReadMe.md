@@ -53,8 +53,10 @@ Log::info << "Zähler " << 42 << Log::endd;
 
 Auf dem ESP32 schreibt `Log::setGlobalOutputDev()` beim ersten Aufruf mit einem Gerät
 einmal pro Boot als erste Zeile im info-Kanal den Boot-Marker
-`#NEXLOG BOOT reason=<ESP_RST_*>` (Name des Werts von `esp_reset_reason()`, z. B.
-`ESP_RST_POWERON`). Der debugMonitor erkennt daran den Boot und den Reset-Grund. Vor
+`#NEXLOG BOOT reason=<ESP_RST_*> project=<uuid>` (`reason`: Name des Werts von
+`esp_reset_reason()`, z. B. `ESP_RST_POWERON`; `project`: die Projekt-`id` der Firmware,
+nur wenn beim Bauen das Makro `NEXLOG_PROJECT_ID` gesetzt ist, s. unten). Der
+debugMonitor erkennt daran den Boot, den Reset-Grund und das Projekt. Vor
 dem Marker schreibt die Lib einmal `\r\n` direkt aufs Gerät, damit der Marker am
 Zeilenanfang steht, auch wenn davor Text ohne Zeilenende kam (z. B. die ROM-Meldung
 des ESP32 mit 74880 Baud, die bei 115200 Baud als Müll ankommt). Ist der info-Kanal
@@ -67,6 +69,35 @@ beendet keine Log-Zeile.
 Die Makros `LOG_ERROR(text)`, `LOG_DEBUG(text)`, `LOG_WARN(text)` und
 `LOG_INFO(text)` hängen Funktion, Datei und Zeile an und beenden die Zeile; sie sind
 voll qualifiziert und brauchen kein `using`.
+
+### Projekt-id im Boot-Marker
+
+`NEXLOG_PROJECT_ID` ist ein String-Literal mit der Projekt-`id` aus `.dbgmon.json` des
+Firmware-Projekts (UUID in kanonischer Form), z. B.
+`-DNEXLOG_PROJECT_ID="\"9724747f-bb3f-462e-9ddf-e3cb56604ef1\""` (beim Compiler muss
+`-DNEXLOG_PROJECT_ID="<id>"` ankommen). Ohne das Makro endet der Marker nach `reason`.
+Mit der `id` ordnet der debugMonitor das Board nach dem Start dem Projekt zu, auch
+nach einem Flash auf einem anderen Rechner.
+
+Bei Bazel liefert die Vorlage `dbgmon_project.bzl` (nicht Teil des Kerns) das Define aus
+`.dbgmon.json`: In `MODULE.bazel`
+
+```starlark
+dbgmon_project = use_repo_rule("//libs/NexLogMonitor:dbgmon_project.bzl", "dbgmon_project")
+dbgmon_project(name = "dbgmon_project")
+```
+
+und in `libs/NexLogMonitor/BUILD.bazel`
+
+```starlark
+load("@dbgmon_project//:defs.bzl", "NEXLOG_DEFINES")
+# ...
+local_defines = ["__LOG_LEVEL_DEBUG"] + NEXLOG_DEFINES,
+```
+
+Das Wurzelpaket braucht eine `BUILD.bazel` (darf leer sein). Mit
+`--lockfile_mode=error` einmal `MODULE.bazel.lock` aktualisieren
+(`--lockfile_mode=update`). Einzelheiten: `docs/spec/spec_lib.md` im debugMonitor-Repo.
 
 ### Zeilenfluss
 

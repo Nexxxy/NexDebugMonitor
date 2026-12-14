@@ -19,9 +19,11 @@ freigeben will, startet hier:
   [Zeilen](docs/spec/spec_rest_zeilen.md),
   [Port](docs/spec/spec_rest_port.md) und
   [Stream](docs/spec/spec_rest_stream.md)
-- Boards und Geräte: Der Daemon erkennt ein Board an seiner MAC und ordnet
-  die Zeilen dem Projekt zu, dem es gehört (Port teilen geht, Flash-Schutz
-  gegen das falsche Board): [docs/spec/spec_rest_geraete.md](docs/spec/spec_rest_geraete.md),
+- Boards und Geräte: Der Daemon erkennt ein Board an seiner MAC (oder an der
+  Projekt-`id`, die die Firmware im Boot-Marker meldet) und ordnet die Zeilen
+  dem Projekt zu, für das es eingetragen ist; ein Board darf für mehrere
+  Projekte eingetragen sein (Port teilen geht, Flash-Schutz gegen das falsche
+  Board): [docs/spec/spec_rest_geraete.md](docs/spec/spec_rest_geraete.md),
   Einstieg in [docs/howto/howto_api.md](docs/howto/howto_api.md)
 - CLI und Exit-Codes: [docs/spec/spec_cli.md](docs/spec/spec_cli.md)
 - Zeilenformat und Level: [docs/spec/spec_protokoll.md](docs/spec/spec_protokoll.md)

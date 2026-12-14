@@ -11,7 +11,7 @@ Teil der CLI-Spec ([[spec_cli]]: Projektauswahl, Projekt-Datei, Textformat,
 Befehlstabelle, Exit-Codes). Hier stehen die Befehle, die den COM-Port
 freigeben oder zurückholen (`release`, `flash`), und die Befehle rund um
 Geräte und Verbindungen (`devices`, `device`, `identify`, `assign`), samt
-dem Verhalten bei einem Board, das einem anderen Projekt gehört (Exit 5,
+dem Verhalten bei einem Board, das nur für andere Projekte eingetragen ist (Exit 5,
 `--force-flash`, `--force`). Die Endpunkte dazu stehen in [[spec_rest_port]]
 und [[spec_rest_geraete]].
 
@@ -30,8 +30,9 @@ Antwortet er mit 404 `not_found` auf das Projekt und ist ein Port bekannt
 ohne Flash-Schutz, frei und meldet das zuerst auf stderr
 `project <ref> is unknown to the daemon — releasing by port without flash protection (run dbgmon init)`.
 Mit `--force-flash` schickt es `force_flash` mit (nur zusammen mit einem
-Projekt wirksam); wanderte dadurch ein Board, steht danach auf stdout
-`board <mac> moved to project <name> (--force-flash)`.
+Projekt wirksam); wurde dadurch ein Board zusätzlich eingetragen
+(`forced: true`), steht danach auf stdout
+`board <mac> also registered for project <name> (--force-flash)`.
 
 ## Flashen (flash)
 
@@ -48,8 +49,9 @@ nicht erreichbar, läuft COMMAND trotzdem (mit Hinweiszeile). Antwortet er mit
 409 `device_owned`, startet `flash` COMMAND **nicht** (Exit 5,
 [[#Board eines anderen Projekts]]). Antwortet er mit 404 `not_found` auf das
 Projekt und ist ein Port bekannt (`--port`), wiederholt `flash` das `release`
-einmal nur mit dem Port, mit demselben Hinweis wie `release`; wanderte ein
-Board per `--force-flash`, meldet `flash` das als Hinweis auf stderr. Hat der Daemon
+einmal nur mit dem Port, mit demselben Hinweis wie `release`; wurde ein
+Board per `--force-flash` zusätzlich eingetragen, meldet `flash` das als
+Hinweis auf stderr. Hat der Daemon
 freigegeben, holt `flash` den Port **immer** zurück — auch wenn COMMAND
 fehlschlägt oder abgebrochen wird. Marker schreibt es nur, wenn der Daemon
 freigegeben hat: `flash start` nach der erfolgreichen Freigabe und
@@ -74,24 +76,35 @@ dürfen in jedem dort erlaubten Format stehen.
 - `dbgmon devices [--all]` listet Geräte. Mit `--all` alle; ohne `--all` die
   des Projekts aus der Projektauswahl, **und liefert die Projektauswahl keins,
   ebenfalls alle** (kein Fehler). Text: Tabelle mit den Spalten `MAC`,
-  `LABEL`, `PROJECT`, `PORT`, `CHIP`, `LAST SEEN` (fehlende Werte als `-`);
-  ohne Geräte die Zeile `no devices`. `--json` gibt die API-Antwort aus.
-- `dbgmon device set MAC [--label L] [--force]` trägt das Gerät beim Projekt
-  aus der Projektauswahl ein bzw. ändert es (`PUT /api/devices/{mac}`).
-  Ohne `--label` bleibt das Label unverändert, `--label ""` setzt ein leeres
-  Label; Löschen ist über die CLI nicht möglich (nur API: `"label": null`).
-  Text: `Device <mac> created` (201) bzw. `Device <mac> updated` (200), danach
-  die Geräte-Tabelle mit der einen Zeile; `--json` gibt das `Device` aus.
-- `dbgmon device rm MAC` gibt das Gerät frei (`DELETE /api/devices/{mac}`).
-  Text: `Device <mac> released` (die MAC normalisiert), `--json` die
-  API-Antwort.
+  `LABEL`, `PROJECTS`, `PORT`, `CHIP`, `LAST SEEN` (fehlende Werte als `-`;
+  `PROJECTS` sind die Namen aller Projekte des Geräts, durch `,` ohne
+  Leerzeichen getrennt, das letzte zuerst); ohne Geräte die Zeile
+  `no devices`. `--json` gibt die
+  API-Antwort aus.
+- `dbgmon device set MAC [--label L] [--force]` trägt das Gerät für das
+  Projekt aus der Projektauswahl ein bzw. ändert sein Label
+  (`PUT /api/devices/{mac}`). Ohne `--label` bleibt das Label unverändert,
+  `--label ""` setzt ein leeres Label; Löschen ist über die CLI nicht möglich
+  (nur API: `"label": null`). Text: `Device <mac> added to project <name>`,
+  wenn die Kombination neu ist (auch beim Anlegen, 201), sonst
+  `Device <mac> updated`; danach die Geräte-Tabelle mit der einen Zeile;
+  `--json` gibt das `Device` aus. Ist das Gerät nur für andere Projekte
+  eingetragen, endet der Befehl ohne `--force` mit Exit 5
+  ([[#Board eines anderen Projekts]]).
+- `dbgmon device rm MAC [-p PROJECT]` trägt das Gerät aus
+  (`DELETE /api/devices/{mac}`): mit `-p`/`--project` nur aus diesem Projekt
+  (`?project=`), ohne ganz. Das Projekt kommt hier **nur** aus `-p`, nie aus
+  `DBGMON_PROJECT` oder der Projekt-Datei — `device rm` braucht kein
+  Projekt. Text: `Device <mac> removed from project <name>` bzw.
+  `Device <mac> released` (die MAC normalisiert), `--json` die API-Antwort.
 - `dbgmon identify [--port COMn]` ermittelt die MAC des Boards am Port
   (`POST /api/connections/identify`). Ohne `--port` ist es der eingetragene
   Port des Projekts aus der Projektauswahl (`GET /api/projects/{p}`); hat das
   Projekt keinen, ist es ein Parameterfehler (Exit 4). Text:
   `Board <mac> (<chip>) on <port>: project <name>` bzw. `… : unknown board`
-  (der Projektname steht nur, wenn die Zuordnung über das Gerät erfolgte,
-  `assigned_by: device`; der Chip entfällt, wenn er unbekannt ist) oder
+  (der Projektname steht nur, wenn die Zuordnung über das Gerät, den
+  Boot-Marker oder eine Flash-Freigabe erfolgte, `assigned_by` `device`,
+  `firmware` oder `flash`; der Chip entfällt, wenn er unbekannt ist) oder
   `no ESP32 ID: <message>`; `--json` gibt die API-Antwort aus. Exit 0, wenn
   das Board identifiziert wurde, sonst 1 — mit und ohne `--json`.
 - `dbgmon assign [--port COMn] [--force]` ordnet die Verbindung des Ports dem
@@ -106,15 +119,23 @@ anderer Baudrate kommt hinzu).
 
 ## Board eines anderen Projekts
 
-Antwortet der Daemon mit 409 `device_owned` (bei jedem Befehl, z. B.
-`release`, `flash`, `assign`, `device set`, `send`, `reset`), endet der Befehl
-mit Exit 5. Die Meldung nennt das besitzende Projekt und die MAC; bei
-`release` und `flash` (dort startet COMMAND nicht) sagt sie zusätzlich:
-„Ask the user before using --force-flash“, bei `assign` und `device set`
-„Ask the user before using --force.“
+Antwortet der Daemon mit 409 `device_owned` (das Board ist nur für andere
+Projekte eingetragen; bei `release`, `flash`, `assign` und `device set`),
+endet der Befehl mit Exit 5. Die Meldung nennt alle Projekte des Boards und
+die MAC; bei `release` und `flash` (dort startet COMMAND nicht) sagt sie
+zusätzlich: „Ask the user before using --force-flash“, bei `assign` und
+`device set` „Ask the user before using --force.“
 
 **`--force-flash` (`release`, `flash`) und `--force` (`assign`,
-`device set`) gelten nie als Standard.** Sie hängen ein fremdes Board um und
-dürfen nur nach ausdrücklicher Rückfrage beim Nutzer gesetzt werden. Das
-Lese-Timeout von `release` und `flash` beträgt 45 s, ebenso das der Befehle
-aus [[#Geräte und Zuordnung]].
+`device set`) gelten nie als Standard.** Sie tragen das Board zusätzlich für
+dieses Projekt ein (es bleibt in seinen anderen Projekten) und dürfen nur
+nach ausdrücklicher Rückfrage beim Nutzer gesetzt werden — der Nutzer
+entscheidet, ob die Firmware zum Board passt. Das Lese-Timeout von `release`
+und `flash` beträgt 45 s, ebenso das der Befehle aus
+[[#Geräte und Zuordnung]].
+
+`send` und `reset` an ein Projekt im Zustand `standby` (die Verbindung ist
+einem anderen Projekt zugeordnet bzw. keinem, während mehrere Projekte den
+Port eintragen, [[spec_rest#Port-Zustände]]) sind 409 `port_not_connected`
+und enden mit Exit 4. Trägt nur ein Projekt den Port ein, gehen sie auch ohne
+Zuordnung.
