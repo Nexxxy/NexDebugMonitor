@@ -136,10 +136,19 @@ Projekts geschrieben.
 **Request:**
 
 ```json
-{ "text": "status", "eol": "\r\n" }
+{ "text": "status", "eol": "\r\n", "obfuscate": false }
 ```
 
 `eol` optional, Standard `"\r\n"`; `""` sendet ohne Zeilenende.
+
+`obfuscate` optional (Bool, Standard `false`), für Geheimnisse wie Passwörter
+oder Schlüssel. Bei `true` gehen `text + eol` unverändert ans Board und
+`sent_bytes` ist die echte Byte-Anzahl, aber die host-Zeile in History, DB,
+Stream und Response trägt den festen Platzhalter `text: "***"` (unabhängig
+von der Länge des Geheimnisses) und `raw: "***" + eol`. Ein Nicht-Bool ist
+400 `invalid_param`. Gibt die Firmware empfangene Befehle als Echo aus,
+landet das Geheimnis trotzdem als `device`-Zeile im Verlauf — das kann der
+Host nicht verhindern.
 
 **Response 200:** `{ "sent_bytes": 8, "line": { /* Line der host-Zeile */ } }`
 

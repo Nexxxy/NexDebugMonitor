@@ -44,6 +44,9 @@ Listener = Callable[[str, dict[str, Any]], None]
 
 CLEARED_TEXT = "History cleared"
 
+# Text der host-Zeile bei ``send(obfuscate=True)`` — fest, unabhängig vom Geheimnis
+OBFUSCATED_TEXT = "***"
+
 # Projekt-Zustand: Port offen, aber die Verbindung ist nicht diesem Projekt zugeordnet
 STANDBY = "standby"
 
@@ -226,11 +229,17 @@ class Monitor:
     def mark(self, text: str) -> dict[str, Any]:
         return self.add_line("host", "info", text)
 
-    def send(self, text: str, eol: str = "\r\n") -> tuple[int, dict[str, Any]]:
+    def send(self, text: str, eol: str = "\r\n", obfuscate: bool = False) -> tuple[int, dict[str, Any]]:
+        """``text + eol`` ans Board senden und als host-Zeile speichern.
+
+        ``obfuscate``: die echten Bytes gehen ans Board, gespeichert und veröffentlicht wird
+        nur ``OBFUSCATED_TEXT`` (für Geheimnisse); ``sent_bytes`` bleibt die echte Anzahl.
+        """
         conn = self._own_connection()
         data = (text + eol).encode("utf-8")
         n = conn.link.send(data).result(COMMAND_TIMEOUT_S)
-        return n, self.add_line("host", "info", text, raw=text + eol)
+        logged = OBFUSCATED_TEXT if obfuscate else text
+        return n, self.add_line("host", "info", logged, raw=logged + eol)
 
     def reset(self) -> dict[str, Any]:
         self._own_connection().link.reset().result(COMMAND_TIMEOUT_S)
@@ -267,4 +276,4 @@ class Monitor:
             raise ProjectError("not_found", f"Project {self.name} was deleted")
 
 
-__all__ = ["CLEARED_TEXT", "COMMAND_TIMEOUT_S", "STANDBY", "Monitor"]
+__all__ = ["CLEARED_TEXT", "COMMAND_TIMEOUT_S", "OBFUSCATED_TEXT", "STANDBY", "Monitor"]

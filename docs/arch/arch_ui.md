@@ -278,6 +278,18 @@ Zeilenende („Line ending“: CRLF, LF oder none) und blättert mit ↑/↓ im 
 der letzten 50 Eingaben. Der Knopf heißt „Send“. „Marker“ schreibt den Text per `POST /api/mark?project=<id>` in
 die History des Projekts.
 
+Rechts neben „Line ending“ steht die Checkbox „Obfuscate log data“. Ist sie
+an, wird das Eingabefeld zum Passwortfeld und `send` schickt `obfuscate: true`
+([[spec_rest_zeilen#`POST /api/send`]]): Der Verlauf zeigt nur `***`. Der
+gesendete Text kommt nicht in den ↑/↓-Verlauf, und ↑/↓ blättert nicht. Der
+Marker-Knopf ist gesperrt (Tooltip erklärt den Grund), weil ein Marker im
+Klartext geloggt würde. Ausschalten leert das Eingabefeld, damit ein noch
+nicht gesendetes Geheimnis nicht sichtbar wird. Der Zustand wird wie das
+Zeilenende in den Einstellungen gespeichert ([[#Einstellungen im Browser]]).
+Die Checkbox ist nur bei gestopptem Daemon bzw. ohne Projekt gesperrt; beim
+System-Projekt `Unknown` bleibt sie bedienbar, damit der dort gesperrte
+Marker nicht ohne Ausweg bleibt.
+
 ### Zustand „stopped“
 
 Nach der Antwort auf `POST /api/shutdown` verbindet die UI nicht von
@@ -291,7 +303,7 @@ Im Zustand „stopped“ ist der WebSocket geschlossen, der Verbindungszustand
 lautet „Daemon: stopped“, das Zustandsabzeichen „stopped“, und ein Banner
 nennt den Neustart mit `./run.sh` bzw. `run.bat`. Alle Bedienelemente, die die API brauchen
 (Projektwahl und -verwaltung, Portwahl, Release, Acquire, Reset,
-Apply, Clear, Send, Marker, Sitzungsauswahl, Geräteknöpfe, Stop daemon), sind
+Apply, Clear, Send, Marker, Obfuscate-Checkbox, Sitzungsauswahl, Geräteknöpfe, Stop daemon), sind
 gesperrt, ein offenes Popup schließt sich, die Projektliste lädt nicht mehr
 nach. „Reconnect“ prüft
 `/api/status`; nur bei einer Antwort kehrt die UI in die Live-Ansicht
@@ -301,7 +313,7 @@ zeigt den Leerzustand), sonst erscheint ein Hinweis.
 
 ## Einstellungen im Browser
 
-Level- und Quellenfilter, Zeilenende, Freigabe-Timeout und die Projektwahl
+Level- und Quellenfilter, Zeilenende, Obfuscate-Checkbox, Freigabe-Timeout und die Projektwahl
 (`project`, `projectName`) liegen in `localStorage` (ein Schlüssel). Fehlt der
 Speicher, funktioniert die UI ohne diese Merkhilfe. Die Projektwahl steht
 zusätzlich im URL-Hash ([[#Projekte]]). Alles andere (Suche, Ansicht) beginnt

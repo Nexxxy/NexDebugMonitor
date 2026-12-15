@@ -460,6 +460,26 @@ def test_app_js_system_project() -> None:
     assert "if (p.system)" in select and "(system)" in select and "dom.systemTag.hidden = !sys;" in select
 
 
+def test_obfuscate_send(client: TestClient) -> None:
+    html = client.get("/").text
+    assert 'id="obfuscate-check" type="checkbox"' in html and "Obfuscate log data" in html
+    code = _app_js_code()
+    send = _function(code, "async function send(")
+    assert "obfuscate: true" in send and "if (!obfuscate) pushHistory(text);" in send
+    assert "dom.sendInput.type = dom.obfuscate.checked ? 'password' : 'text';" in _function(
+        code, "function syncObfuscate("
+    )
+    # Marker gesperrt (Knopf und Funktion), kein ↑/↓-Blättern ins Passwortfeld
+    controls = _function(code, "function applyControls(")
+    assert "if (dom.obfuscate.checked) dom.btnMark.disabled = true;" in controls
+    assert "dom.obfuscate]" in controls  # Checkbox nur bei beendetem Daemon / ohne Projekt gesperrt
+    assert "if (!S.projectId || dom.obfuscate.checked) return;" in _function(code, "async function mark(")
+    assert "dom.obfuscate.checked) return;" in _function(code, "function onSendKey(")
+    # Zustand in den prefs
+    assert "dom.obfuscate.checked = prefs.obfuscate === true;" in _function(code, "function restorePrefs(")
+    assert "prefs.obfuscate = dom.obfuscate.checked;" in code
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="node nicht installiert")
 def test_app_js_syntax() -> None:
     node = shutil.which("node")

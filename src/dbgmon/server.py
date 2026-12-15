@@ -311,6 +311,7 @@ class ProjectPatchBody(_NoTakeOver):
 class SendBody(BaseModel):
     text: str
     eol: str = "\r\n"
+    obfuscate: bool = False  # Text ans Board, in den Verlauf nur "***" (Geheimnisse)
 
 
 class MarkBody(BaseModel):
@@ -734,7 +735,7 @@ def create_app(
 
     @app.post("/api/send")
     def post_send(mon: ProjectDep, body: SendBody) -> dict[str, Any]:
-        n, line = mon.send(body.text, body.eol)
+        n, line = mon.send(body.text, body.eol, obfuscate=body.obfuscate)
         return {"sent_bytes": n, "line": line}
 
     @app.post("/api/mark")

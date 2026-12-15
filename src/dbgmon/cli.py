@@ -1188,6 +1188,9 @@ def _add_send(sub: SubParsers) -> None:
     p = _add(sub, "send", "send text to the board", cmd_send, project_flag=True)
     p.add_argument("text", metavar="TEXT")
     p.add_argument("--no-eol", action="store_true", help="no line ending (default: \\r\\n)")
+    p.add_argument(
+        "--obfuscate", action="store_true", help="log '***' instead of the text (for secrets)"
+    )
 
 
 def cmd_send(args: argparse.Namespace) -> int:
@@ -1196,6 +1199,8 @@ def cmd_send(args: argparse.Namespace) -> int:
     body: dict[str, Any] = {"text": args.text}
     if args.no_eol:
         body["eol"] = ""
+    if args.obfuscate:
+        body["obfuscate"] = True
     resp = Client().post("/api/send", body, pq)
     if out.as_json:
         out.json(resp)

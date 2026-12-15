@@ -131,7 +131,7 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 | `dbgmon wait PATTERN [--timeout S] [--fail RE] [--fail-on-error] [--after ID]` | `GET /api/wait` |
 | `dbgmon sessions [--last N]` | `GET /api/sessions` |
 | `dbgmon session NR\|current` | `GET /api/sessions/{nr}` |
-| `dbgmon send TEXT [--no-eol]` | `POST /api/send` |
+| `dbgmon send TEXT [--no-eol] [--obfuscate]` | `POST /api/send` (`--obfuscate` setzt `obfuscate: true`) |
 | `dbgmon mark TEXT` | `POST /api/mark` |
 | `dbgmon release [--timeout S] [--port COMn] [--force-flash]` | `POST /api/port/release` |
 | `dbgmon acquire` | `POST /api/port/acquire` |
@@ -154,6 +154,10 @@ Befehl) steht in den Teil-Notes:
 `lines`, `sessions`, `session`, `send`, `mark`, `acquire`, `reset`, `ports`
 und `projects` haben über die Tabelle und [[spec_rest_zeilen]],
 [[spec_rest_port]] und [[spec_rest_projekte]] hinaus keine eigene Regel.
+
+`send --obfuscate` loggt statt des Textes nur `***` ([[spec_rest_zeilen#`POST /api/send`]]).
+Das Argument `TEXT` selbst steht trotzdem in der Shell-History und in der
+Prozessliste.
 
 ### Lib-Kern prüfen
 

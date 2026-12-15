@@ -1302,6 +1302,19 @@ def test_send(capsys, daemon) -> None:
     assert resp["sent_bytes"] == 1 and resp["line"]["text"] == "x"
 
 
+def test_send_obfuscate(capsys, daemon) -> None:
+    rc, out, _ = _run(capsys, "send", "hunter2", "--obfuscate")
+    assert rc == 0
+    assert out.strip().endswith("INFO  <host> ***")
+    assert "hunter2" not in out
+    assert bytes(_ser(daemon).written).endswith(b"hunter2\r\n")
+    assert "hunter2" not in [x["text"] for x in _all_lines(daemon)]
+    rc, out, _ = _run(capsys, "send", "pw", "--obfuscate", "--json")
+    resp = _json_lines(out)[0]
+    assert resp["sent_bytes"] == 4 and resp["line"]["text"] == "***"
+    assert resp["line"]["raw"] == "***\r\n"
+
+
 def test_send_not_connected_exits_4(capsys, daemon) -> None:
     daemon.manager.release("a", None, 60)
     rc, _, err = _run(capsys, "send", "status")

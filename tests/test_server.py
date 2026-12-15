@@ -12,7 +12,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from conftest import FakeFactory, assign, make_manager, wait_until
 from dbgmon import server as server_mod
-from dbgmon.monitor import Monitor
+from dbgmon.monitor import OBFUSCATED_TEXT, Monitor
 from dbgmon.server import create_app
 from dbgmon.store import UNKNOWN_ID, Store
 
@@ -276,6 +276,39 @@ def test_send(ctx) -> None:
     assert r["sent_bytes"] == 2
     assert bytes(ctx.factory.current.written) == b"status\r\nab"
     _assert_error(ctx.client.post(q("/api/send"), json={"eol": ""}), 400, "invalid_param")
+
+
+SECRET = "s3cr3t-T0ken"
+
+
+def test_send_obfuscate(ctx) -> None:
+    c = ctx.client
+    with c.websocket_connect(q("/api/stream?source=host")) as ws:
+        assert ws.receive_json()["type"] == "status"
+        r = c.post(q("/api/send"), json={"text": SECRET, "obfuscate": True}).json()
+        msg = ws.receive_json()
+    assert r["sent_bytes"] == len(SECRET) + 2
+    assert r["line"]["source"] == "host" and r["line"]["text"] == OBFUSCATED_TEXT == "***"
+    assert r["line"]["raw"] == "***\r\n"
+    assert msg["type"] == "line" and msg["line"]["text"] == "***" and msg["line"]["raw"] == "***\r\n"
+    assert SECRET not in str(msg)
+    # das Board bekommt die echten Bytes
+    assert bytes(ctx.factory.current.written) == SECRET.encode() + b"\r\n"
+    # ohne Zeilenende: Platzhalter ohne eol, sent_bytes echt
+    r = c.post(q("/api/send"), json={"text": SECRET, "eol": "", "obfuscate": True}).json()
+    assert r["sent_bytes"] == len(SECRET) and r["line"]["raw"] == "***"
+    # weder über die API noch in der SQLite-Datei (inkl. WAL) im Klartext
+    body = c.get(q("/api/lines?last=10000&raw=true")).text
+    assert SECRET not in body
+    assert SECRET not in c.get(q("/api/lines?grep=s3cr3t")).text
+    db_files = [p for p in ctx.store.path.parent.iterdir() if p.name.startswith(ctx.store.path.name)]
+    assert db_files
+    for p in db_files:
+        assert SECRET.encode() not in p.read_bytes(), p.name
+    # obfuscate false = wie bisher
+    r = c.post(q("/api/send"), json={"text": "plain", "obfuscate": False}).json()
+    assert r["line"]["text"] == "plain" and r["line"]["raw"] == "plain\r\n"
+    _assert_error(c.post(q("/api/send"), json={"text": "x", "obfuscate": "kaputt"}), 400, "invalid_param")
 
 
 def test_mark_works_while_released(ctx) -> None:

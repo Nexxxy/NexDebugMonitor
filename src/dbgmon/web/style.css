@@ -556,6 +556,8 @@ main {
 footer.send-bar { flex: none; border-top: 1px solid var(--border); background: var(--bg-bar); flex-wrap: nowrap; }
 .send-label { font-weight: 600; }
 #send-input { flex: 1; min-width: 20ch; font-family: var(--mono); }
+.send-check { cursor: pointer; }
+.send-check:has(input:disabled) { opacity: 0.45; cursor: default; }
 
 /* ------------------------------------------------------------------ Toasts */
 

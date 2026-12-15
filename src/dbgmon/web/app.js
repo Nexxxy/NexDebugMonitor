@@ -87,6 +87,8 @@
     assign: 'board assigned',
   };
   const EOL = { crlf: '\r\n', lf: '\n', none: '' };
+  const MARK_TITLE = 'Write the text as a marker into the history (not sent)';
+  const MARK_TITLE_OBFUSCATED = 'Disabled while "Obfuscate log data" is on – a marker is written into the log in plain text';
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i; // kanonische Form
   const SHUTDOWN_CONFIRM =
     'Stop the daemon? All COM ports will be released and the web UI will no longer be reachable. Restart with ./run.sh or run.bat';
@@ -217,6 +219,7 @@
     newLines: $('new-lines'),
     sendInput: $('send-input'),
     eol: $('eol-select'),
+    obfuscate: $('obfuscate-check'),
     btnSend: $('btn-send'),
     btnMark: $('btn-mark'),
     toasts: $('toasts'),
@@ -1718,7 +1721,9 @@
     const stopped = S.stopped;
     const off = stopped || !S.projectId;
     const sys = isSystemSelected();
-    for (const c of [dom.sessionSel, dom.btnMark, dom.btnClear]) {
+    // Obfuscate wirkt auch auf den Marker: auch beim System-Projekt abschaltbar, sonst bliebe
+    // der Marker dort gesperrt
+    for (const c of [dom.sessionSel, dom.btnMark, dom.btnClear, dom.obfuscate]) {
       c.disabled = off;
     }
     for (const c of [
@@ -1744,6 +1749,9 @@
     // standby: Port offen, aber das Board ist einem anderen Projekt zugeordnet bzw. keinem,
     // während mehrere Projekte den Port eintragen (send/reset wären 409)
     if (st && st.state === 'standby') dom.btnSend.disabled = true;
+    // Obfuscate: ein Marker stünde im Klartext im Verlauf – Geheimnis nie versehentlich markieren
+    if (dom.obfuscate.checked) dom.btnMark.disabled = true;
+    dom.btnMark.title = dom.obfuscate.checked ? MARK_TITLE_OBFUSCATED : MARK_TITLE;
     for (const b of dom.deviceList.querySelectorAll('button')) b.disabled = stopped;
   }
 
@@ -2034,18 +2042,27 @@
     }
     const text = dom.sendInput.value;
     const eol = EOL[dom.eol.value] ?? '\r\n';
+    // obfuscate: Text geht ans Board, in den Verlauf schreibt der Daemon nur "***"
+    const obfuscate = dom.obfuscate.checked;
+    const body = obfuscate ? { text, eol, obfuscate: true } : { text, eol };
     dom.btnSend.disabled = true;
-    const r = await run(() => api('POST', pq('/api/send'), { text, eol }));
+    const r = await run(() => api('POST', pq('/api/send'), body));
     applyControls();
     if (r) {
-      pushHistory(text);
+      if (!obfuscate) pushHistory(text); // Geheimnisse nie in den ↑/↓-Verlauf
       dom.sendInput.value = '';
     }
     dom.sendInput.focus();
   }
 
+  /** Checkbox „Obfuscate log data“ → Eingabefeld als Passwortfeld (Marker sperrt applyControls). */
+  function syncObfuscate() {
+    dom.sendInput.type = dom.obfuscate.checked ? 'password' : 'text';
+    S.historyPos = -1;
+  }
+
   async function mark() {
-    if (!S.projectId) return;
+    if (!S.projectId || dom.obfuscate.checked) return;
     const typed = dom.sendInput.value.trim();
     const text = typed || `Marker ${new Date().toLocaleTimeString('en-GB')}`;
     const r = await run(() => api('POST', pq('/api/mark'), { text }));
@@ -2061,7 +2078,8 @@
       ev.preventDefault();
       send();
     } else if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
-      if (S.history.length === 0) return;
+      // im Obfuscate-Modus kein Blättern: das Passwortfeld zeigt nie Verlaufseinträge
+      if (S.history.length === 0 || dom.obfuscate.checked) return;
       ev.preventDefault();
       if (ev.key === 'ArrowUp') {
         S.historyPos = S.historyPos < 0 ? S.history.length - 1 : Math.max(0, S.historyPos - 1);
@@ -2230,6 +2248,8 @@
       }
     }
     if (prefs.eol && Object.hasOwn(EOL, prefs.eol)) dom.eol.value = prefs.eol;
+    dom.obfuscate.checked = prefs.obfuscate === true;
+    syncObfuscate();
     if (Number.isFinite(prefs.releaseTimeout)) dom.releaseTimeout.value = String(prefs.releaseTimeout);
   }
 
@@ -2323,6 +2343,15 @@
     dom.eol.addEventListener('change', () => {
       prefs.eol = dom.eol.value;
       savePrefs();
+    });
+    dom.obfuscate.addEventListener('change', () => {
+      // beim Ausschalten ein getipptes, noch nicht gesendetes Geheimnis nicht sichtbar machen
+      if (!dom.obfuscate.checked) dom.sendInput.value = '';
+      syncObfuscate();
+      applyControls();
+      prefs.obfuscate = dom.obfuscate.checked;
+      savePrefs();
+      dom.sendInput.focus();
     });
 
     setInterval(() => {

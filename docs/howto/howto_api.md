@@ -172,7 +172,7 @@ Auswahl und Flash-Freigabe. Das Makro gehört zum Lib-Kern: Nach einer Aktualisi
 | Allgemeines, Fehlerformat, Datenobjekte, Port-Zustände | [[spec_rest]] |
 | Projekte anlegen, ändern, löschen | [[spec_rest_projekte]] |
 | Welches Board an einem Port steckt, wem es gehört, wohin die Zeilen gehen (Projekt `Unknown`) | [[spec_rest_geraete]] |
-| Zeilen lesen, suchen, warten; Sitzungen; senden | [[spec_rest_zeilen]] |
+| Zeilen lesen, suchen, warten; Sitzungen; senden (Geheimnisse mit `obfuscate` senden, damit nur `***` im Verlauf steht) | [[spec_rest_zeilen]] |
 | Port freigeben, wieder holen, Flash-Hook | [[spec_rest_port]] |
 | Live-Stream (WebSocket) | [[spec_rest_stream]] |
 | CLI-Befehle, Exit-Codes, Projekt-Datei | [[spec_cli]] |
