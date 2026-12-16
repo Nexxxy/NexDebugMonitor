@@ -2055,12 +2055,6 @@
     dom.sendInput.focus();
   }
 
-  /** Checkbox „Obfuscate log data“ → Eingabefeld als Passwortfeld (Marker sperrt applyControls). */
-  function syncObfuscate() {
-    dom.sendInput.type = dom.obfuscate.checked ? 'password' : 'text';
-    S.historyPos = -1;
-  }
-
   async function mark() {
     if (!S.projectId || dom.obfuscate.checked) return;
     const typed = dom.sendInput.value.trim();
@@ -2078,7 +2072,7 @@
       ev.preventDefault();
       send();
     } else if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
-      // im Obfuscate-Modus kein Blättern: das Passwortfeld zeigt nie Verlaufseinträge
+      // im Obfuscate-Modus kein Blättern: ein Geheimnis soll nicht zwischen Verlaufseinträgen landen
       if (S.history.length === 0 || dom.obfuscate.checked) return;
       ev.preventDefault();
       if (ev.key === 'ArrowUp') {
@@ -2249,7 +2243,6 @@
     }
     if (prefs.eol && Object.hasOwn(EOL, prefs.eol)) dom.eol.value = prefs.eol;
     dom.obfuscate.checked = prefs.obfuscate === true;
-    syncObfuscate();
     if (Number.isFinite(prefs.releaseTimeout)) dom.releaseTimeout.value = String(prefs.releaseTimeout);
   }
 
@@ -2345,9 +2338,9 @@
       savePrefs();
     });
     dom.obfuscate.addEventListener('change', () => {
-      // beim Ausschalten ein getipptes, noch nicht gesendetes Geheimnis nicht sichtbar machen
-      if (!dom.obfuscate.checked) dom.sendInput.value = '';
-      syncObfuscate();
+      // Obfuscate wirkt nur auf den Verlauf (Daemon schreibt "***") – das Eingabefeld bleibt
+      // lesbar; Marker sperrt applyControls, ↑/↓-Blättern beginnt danach neu
+      S.historyPos = -1;
       applyControls();
       prefs.obfuscate = dom.obfuscate.checked;
       savePrefs();

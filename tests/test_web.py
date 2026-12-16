@@ -466,10 +466,10 @@ def test_obfuscate_send(client: TestClient) -> None:
     code = _app_js_code()
     send = _function(code, "async function send(")
     assert "obfuscate: true" in send and "if (!obfuscate) pushHistory(text);" in send
-    assert "dom.sendInput.type = dom.obfuscate.checked ? 'password' : 'text';" in _function(
-        code, "function syncObfuscate("
-    )
-    # Marker gesperrt (Knopf und Funktion), kein ↑/↓-Blättern ins Passwortfeld
+    # nur der Verlauf wird verschleiert, das Eingabefeld bleibt lesbar (kein Passwortfeld)
+    assert "password" not in code and "sendInput.type" not in code
+    assert 'id="send-input" type="text"' in html
+    # Marker gesperrt (Knopf und Funktion), kein ↑/↓-Blättern bei aktiver Checkbox
     controls = _function(code, "function applyControls(")
     assert "if (dom.obfuscate.checked) dom.btnMark.disabled = true;" in controls
     assert "dom.obfuscate]" in controls  # Checkbox nur bei beendetem Daemon / ohne Projekt gesperrt

@@ -279,12 +279,14 @@ der letzten 50 Eingaben. Der Knopf heißt „Send“. „Marker“ schreibt den 
 die History des Projekts.
 
 Rechts neben „Line ending“ steht die Checkbox „Obfuscate log data“. Ist sie
-an, wird das Eingabefeld zum Passwortfeld und `send` schickt `obfuscate: true`
-([[spec_rest_zeilen#`POST /api/send`]]): Der Verlauf zeigt nur `***`. Der
-gesendete Text kommt nicht in den ↑/↓-Verlauf, und ↑/↓ blättert nicht. Der
+an, schickt `send` `obfuscate: true`
+([[spec_rest_zeilen#`POST /api/send`]]): Der Verlauf zeigt nur `***`. Die
+Eingabezeile bleibt lesbar (normales Textfeld, kein Passwortfeld) und wird beim
+Ausschalten nicht geleert — verschleiert wird nur, was in History, DB und
+Stream landet ([[decisions]]). Der gesendete Text kommt nicht in den
+↑/↓-Verlauf, und ↑/↓ blättert nicht. Der
 Marker-Knopf ist gesperrt (Tooltip erklärt den Grund), weil ein Marker im
-Klartext geloggt würde. Ausschalten leert das Eingabefeld, damit ein noch
-nicht gesendetes Geheimnis nicht sichtbar wird. Der Zustand wird wie das
+Klartext geloggt würde. Der Zustand wird wie das
 Zeilenende in den Einstellungen gespeichert ([[#Einstellungen im Browser]]).
 Die Checkbox ist nur bei gestopptem Daemon bzw. ohne Projekt gesperrt; beim
 System-Projekt `Unknown` bleibt sie bedienbar, damit der dort gesperrte
