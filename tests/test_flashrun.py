@@ -409,11 +409,17 @@ def test_invalid_job_is_rc_1() -> None:
 
 
 def _run_module(stdin: str) -> subprocess.CompletedProcess[str]:
+    # wie der Daemon (flash._child_env/Popen): Kind schreibt UTF-8, wir lesen UTF-8 —
+    # sonst hängt das Ergebnis von PYTHONIOENCODING und der Codepage der Umgebung ab
+    env = {**os.environ, "NO_COLOR": "1", "PYTHONIOENCODING": "utf-8"}
     return subprocess.run(
         [sys.executable, "-m", "dbgmon.flashrun"],
         input=stdin,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
         timeout=60,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )

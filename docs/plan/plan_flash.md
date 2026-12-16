@@ -190,8 +190,8 @@ fremder Webseiten im Browser.
 | F6 | **REST + WebSocket** (implementer): Endpunkte und WS-Typ `flash` in `server.py` laut Spec aus F2. | erledigt | 2026-12-16, `server.py` `/api/flash`, WS-Typ `flash` |
 | F7 | **Host-/Origin-Middleware** (implementer): in `server.py`; Tests (TestClient-Host anpassen), CLI und Web-UI laufen unverändert. | erledigt | 2026-12-16, `server.py` `_LocalOnly`, Tests über `LocalClient` |
 | F8 | **CLI `dbgmon esp-flash`** (implementer): `cli.py`, Abfrage per `GET /api/flash/{job}`, Fortschrittszeile, Exit-Codes. | erledigt | 2026-12-16, `cli.py` `cmd_esp_flash` |
-| F9 | **Web-UI** (implementer): `app.js`/`style.css` — Balken (~15 cm, füllt sich, Prozent dahinter) direkt in der Log-Zeile `start_line_id`, kein weiteres UI-Element; Wiederherstellung über `Project.flash`, Sperren während `flashing`. | erledigt (Sichtprüfung im Browser offen, F10) | 2026-12-16, `app.js` `makeRow`/`onFlash`, `style.css` |
-| F10 | **Abnahme alter Weg**: bestehende Tests zu release/acquire/`dbgmon flash` (`test_flash_protection.py`, `test_cli.py`, `test_projects.py`) laufen unverändert; manueller Test am echten Board **durch den Nutzer** (eigener Port/DB). | teilweise — bestehende Tests des alten Wegs unverändert grün (2026-12-16); Test am echten Board durch den Nutzer offen | |
+| F9 | **Web-UI** (implementer): `app.js`/`style.css` — Balken (~15 cm, füllt sich, Prozent dahinter) direkt in der Log-Zeile `start_line_id`, kein weiteres UI-Element; Wiederherstellung über `Project.flash`, Sperren während `flashing`. | erledigt (Sichtprüfung im Browser in F10 bestätigt) | 2026-12-16, `app.js` `makeRow`/`onFlash`, `style.css` |
+| F10 | **Abnahme alter Weg**: bestehende Tests zu release/acquire/`dbgmon flash` (`test_flash_protection.py`, `test_cli.py`, `test_projects.py`) laufen unverändert; manueller Test am echten Board **durch den Nutzer** (eigener Port/DB). | erledigt | 2026-12-16, bestehende Tests des alten Wegs unverändert; Hardwaretest am echten ESP32 bestanden: 3 Dateien, 512544 Bytes in 10,6 s, Reset nach dem Flash und vollständige Startausgabe erfasst, Inline-Balken in der Web-UI vom Nutzer bestätigt. Befund „leere `connect`-Sitzung nach dem Wiederöffnen“ behoben: `flash_end` beginnt keine Sitzung ([[decisions]]) |
 | F11 | **Doku nachziehen** (doc-sync): [[arch_verbindung]], [[arch_api]], [[arch_ui]], [[howto_esp32]] (neuer Weg neben dem alten), [[howto_api]], Entscheidungen in [[decisions]]. | erledigt | 2026-12-16, [[arch_api_flash]] (neu), [[arch_verbindung#Flashen durch den Daemon]], [[arch_ui#Flash-Fortschritt]], [[arch_api]], [[arch_system]], [[howto_esp32]], [[howto_api]], [[howto_betrieb]], Spec an den Code angeglichen ([[spec_rest_flash]] u. a.), Einträge in [[decisions]] |
 | F12 | **Release** (release-agent): Patch-Bump. | offen | |
 
@@ -244,7 +244,8 @@ Belegt am esptool-5.7-/esp-pylib-1.2-Code und mit Fakes (ohne Hardware):
   ein Vertragstest dagegen macht Drift nach esptool-Updates sichtbar. Für
   Daemon-Tests ein austauschbarer Fake-Runner, der JSON-Zeilen ausgibt.
 - **Nicht mit Hardware geprüft**: Reset nach `no-reset` bei USB-OTG und
-  USB-Serial-JTAG, sofortiges Wiederöffnen unter Windows — F10.
+  USB-Serial-JTAG. Reset und sofortiges Wiederöffnen unter Windows sind an
+  einem echten ESP32 in F10 bestätigt.
 
 ## Tests und Risiken
 

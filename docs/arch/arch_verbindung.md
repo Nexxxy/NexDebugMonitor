@@ -63,7 +63,7 @@ API markiert ihn in `/api/ports` als `in_use`).
 |---|---|
 | Start mit Port | `connecting`, sofort erster Öffnungsversuch |
 | Start ohne Port | `no_port` (kein Öffnungsversuch, keine Wiederholung, `last_error` leer) |
-| Öffnen gelingt | `link_opened` (Parser zurücksetzen, Sitzung `connect`), dann `connected` |
+| Öffnen gelingt | `link_opened` (Parser zurücksetzen, Sitzung `connect`; nach `flash_end` ohne Sitzung), dann `connected` |
 | Öffnen scheitert | bleibt `connecting`; neuer Versuch jede Sekunde; Fehlertext in `last_error`; die `system`-Zeile (`warn`) entsteht nur, wenn sich der Fehlertext ändert |
 | Lesefehler (z. B. USB gezogen) | Port schließen, `connecting` („connection lost: …“, `warn`), nächster Versuch nach einer Sekunde |
 | `release` | Port schließen (`link_closed`), `released`, Lease-Ende merken; Antwort danach |
@@ -136,7 +136,7 @@ beenden den Worker-Thread nicht.
 
 | Rückruf | Wirkung in der Verbindung |
 |---|---|
-| `link_opened` | Parser zurücksetzen; ohne Zuordnung den RAM-Puffer starten; Sitzung `connect` anlegen |
+| `link_opened(port, baud, new_session=True)` | Parser zurücksetzen; ohne Zuordnung den RAM-Puffer starten; Sitzung `connect` anlegen — nur bei `new_session` |
 | `link_data` | Bytes in den Parser, fertige Zeilen ans Routing-Ziel |
 | `link_idle` | Teilzeilen-Timeout des Parsers und die Fristen des Puffers prüfen |
 | `link_closed` | angefangene Zeile als Teilzeile abschließen, Puffer schreiben |
@@ -166,7 +166,11 @@ nimmt weiter Kommandos an.
   (zugeordnetes Projekt, sonst Baudrate-Regel des Managers); sie gilt schon
   beim Öffnen, damit die Startausgabe nach dem Puls nicht durch ein zweites
   Öffnen verloren geht. Gelingt das Öffnen, gilt der normale Übergang nach
-  `connected`, und bei `pulse_reset` folgt der RTS-Puls (wie `reset`, Zeile
+  `connected` — aber `link_opened` läuft mit `new_session=False` (`_attach`
+  reicht den Wert durch): Der Parser wird zurückgesetzt, es beginnt jedoch
+  keine Sitzung, „State connected …“ und die Reset-Zeilen stehen in der
+  laufenden Sitzung (der des Flashs). Die nächste beginnt über die
+  Boot-Erkennung des Parsers. Bei `pulse_reset` folgt der RTS-Puls (wie `reset`, Zeile
   „Reset after flashing (RTS 100 ms)“). Scheitert der Puls, steht eine Warnzeile
   „Reset after flashing failed: …“. Gelingt das Öffnen nicht, bleibt der Link in
   `connecting` und verbindet wie nach jedem gescheiterten Öffnen neu — **ohne**

@@ -89,7 +89,9 @@ und liest JSON-Zeilen von stdout.
   letzte `flash`-Nachricht, dann `Link.flash_end` (Port öffnen, Reset) — auch
   nach einem Fehler und nach einer Ausnahme im Thread —, danach Reservierung
   freigeben, `sync_baud` und ein Statusereignis. Der Link bleibt nie in
-  `flashing`.
+  `flashing`. `flash_end` öffnet ohne neue Sitzung: „State connected …“ und die
+  Reset-Zeile stehen in der Sitzung der Flash-Zeilen, die nächste beginnt mit
+  dem Boot der neuen Firmware ([[arch_verbindung#Flashen durch den Daemon]]).
 - **Daemon-Stopp** (`stop`, von `ProjectManager.stop`): setzt den Merker
   „shutting down“ (neue Flashs scheitern mit `port_not_connected`), löst bei
   allen laufenden Jobs `cancel` aus und wartet höchstens 5 s auf die Threads.

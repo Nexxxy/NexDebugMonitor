@@ -29,12 +29,14 @@ class Recorder:
         self.data = bytearray()
         self.events: list[tuple[str, str, bool]] = []
         self.opened: list[tuple[str, int]] = []
+        self.new_session: list[bool] = []  # je Öffnen: beginnt es eine Sitzung?
         self.closed = 0
         self.vanished = 0
         self._lock = threading.Lock()
 
-    def link_opened(self, port: str, baud: int) -> None:
+    def link_opened(self, port: str, baud: int, new_session: bool = True) -> None:
         self.opened.append((port, baud))
+        self.new_session.append(new_session)
 
     def link_closed(self) -> None:
         self.closed += 1
@@ -396,6 +398,7 @@ def test_identify_closes_reads_and_reopens(make_link, rec: Recorder, factory: Fa
     assert reader.calls == [("COM3", 7.5, IDENTIFYING, False)]
     assert link.status().state == CONNECTED and len(factory.opened) == 2 and factory.current.is_open
     assert rec.opened == [("COM3", 115200), ("COM3", 115200)]
+    assert rec.new_session == [True, True]  # Wiederöffnen nach identify: Sitzung wie gewohnt
     states = [t for t in rec.texts() if t.startswith("State ")]
     expected = ["State identifying", "State connecting", "State connected"]
     assert [s.split(":")[0] for s in states[-3:]] == expected
@@ -560,6 +563,9 @@ def test_flash_end_reopens_and_pulses_reset(make_link, rec: Recorder, factory: F
     assert st.state == CONNECTED and st.open_port == "COM3" and st.last_error is None
     assert len(factory.opened) == 2 and factory.current.is_open
     assert factory.current.signal_log == [("dtr", False), ("rts", True), ("rts", False)]
+    # das erste Öffnen beginnt eine Sitzung, das Wiederöffnen nach dem Flash nicht
+    assert rec.opened == [("COM3", 115200), ("COM3", 115200)]
+    assert rec.new_session == [True, False]
     # nach und aus flashing still (leerer Text), danach das normale Öffnen
     assert rec.texts()[-4:] == [
         "", "", "State connected: COM3 opened at 115200 baud", "Reset after flashing (RTS 100 ms)",
@@ -576,6 +582,7 @@ def test_flash_end_without_reset(make_link, rec: Recorder, factory: FakeFactory)
     assert link.flash_end(pulse_reset=False).result(3).state == CONNECTED
     assert factory.current.signal_log == []
     assert not any("Reset" in t for t in rec.texts())
+    assert rec.new_session == [True, False]
 
 
 def test_flash_end_retries_open_after_access_denied(
@@ -587,6 +594,7 @@ def test_flash_end_retries_open_after_access_denied(
     st = link.flash_end(pulse_reset=True).result(3)
     assert st.state == CONNECTED and st.last_error is None
     assert flaky.denied == 2 and len(factory.opened) == 2
+    assert rec.new_session == [True, False]  # auch nach kurzer Wiederholung keine Sitzung
     assert factory.current.signal_log == [("dtr", False), ("rts", True), ("rts", False)]
     assert not any("Cannot open port" in t for t in rec.texts())  # kurze Wiederholung ist still
     assert rec.vanished == 0
@@ -605,6 +613,7 @@ def test_flash_end_open_fails_then_normal_reconnect(make_link, rec: Recorder, fa
     wait_until(lambda: link.status().state == CONNECTED)
     assert factory.current.signal_log == []
     assert link.status().last_error is None
+    assert rec.new_session == [True, True]  # normales Wiederverbinden: Sitzung connect
 
 
 def test_flash_end_outside_flashing_is_internal_error(make_link) -> None:

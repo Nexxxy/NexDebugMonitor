@@ -226,6 +226,39 @@ def test_flash_failure_still_reopens_and_resets(api) -> None:
     assert api.factory.current.signal_log == RTS_PULSE
 
 
+@pytest.mark.parametrize("rc", [0, 2])
+def test_reopen_after_flash_keeps_session(api, rc: int) -> None:
+    """Das Wiederöffnen nach dem Flash (Erfolg wie Fehler) beginnt keine Sitzung ``connect``:
+    „State connected“ und der Reset stehen in der Sitzung des Flashs; die nächste Sitzung
+    beginnt erst mit der Boot-Erkennung (hier: Boot-Marker)."""
+    store = api.store
+    if rc:
+        api.runner.rc, api.runner.error = rc, "No ESP32 answered on COM3"
+    job = _start(api)
+    _done(api, job["id"])
+    wait_until(lambda: "Reset after flashing (RTS 100 ms)" in _texts(store, api.a))
+    lines = store.query_lines(LineFilter(project=api.a), 10000)[0]
+    start = next(x for x in lines if x["id"] == job["start_line_id"])
+    nr = start["session"]
+    sessions = store.list_sessions(api.a)
+    assert sessions[0]["session"] == nr  # keine neue Sitzung nach dem Flash
+    assert not any(x["text"].startswith("Session ") and x["id"] > start["id"] for x in lines)
+
+    end = next(x for x in lines if x["text"].startswith(("Flash finished", "Flash failed")))
+    after = [x for x in lines if x["id"] > end["id"]]
+    assert [x["text"] for x in after] == [
+        "State connected: COM3 opened at 115200 baud", "Reset after flashing (RTS 100 ms)",
+    ]
+    assert {x["session"] for x in (start, end, *after)} == {nr}
+
+    # die Firmware startet: der Boot-Marker beginnt die nächste Sitzung
+    api.factory.current.inject(b"\x1b[0;32m31 ] #NEXLOG BOOT reason=ESP_RST_SW\n")
+    wait_until(lambda: store.list_sessions(api.a)[0]["session"] == nr + 1)
+    sess = store.list_sessions(api.a)[0]
+    assert sess["reason"] == "boot_marker" and sess["boot_reason"] == "ESP_RST_SW"
+    assert [s["reason"] for s in store.list_sessions(api.a)[1:]] == [s["reason"] for s in sessions]
+
+
 def test_runner_exception_ends_job(api) -> None:
     api.runner.raise_exc = RuntimeError("boom")
     job = _start(api)

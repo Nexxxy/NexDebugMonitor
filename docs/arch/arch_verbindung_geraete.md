@@ -236,7 +236,8 @@ als Tupel mit ihrer Originalzeit durch `_emit` und erreichen über `_apply` das
   meldet `lines_moved` mit `port`, `to`, `first_id`, `last_id` und `count` und
   seinen neuen Status. Ohne verschobene Zeilen entfällt `lines_moved`.
 - **RAM-Puffer:** Öffnet der Link ohne Zuordnung, hält die Verbindung alle
-  Ereignisse (Sitzung `connect`, `system`- und Gerätezeilen) mit ihrer
+  Ereignisse (Sitzung `connect` — außer nach einem Flash über den Daemon —,
+  `system`- und Gerätezeilen) mit ihrer
   Originalzeit im Speicher, bis `buffer_seconds` (5 s) vergangen oder
   `buffer_lines` (500) Zeilen da sind; geprüft bei jedem Ereignis und in
   `link_idle`. Kommt in der Zeit eine Zuordnung, geht alles ins Projekt; sonst

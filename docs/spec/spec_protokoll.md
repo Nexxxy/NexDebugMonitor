@@ -108,7 +108,10 @@ nicht am Zeilenanfang und wäre `raw`. Deshalb gilt:
 Eine **Sitzung** ist ein zusammenhängender Lauf des Boards. Eine neue
 Sitzung beginnt (Grund in Klammern, Feld `reason` der Sitzung), wenn
 
-1. der Monitor den Port (wieder) öffnet (`connect`),
+1. der Monitor den Port (wieder) öffnet (`connect`) — mit einer Ausnahme: Das
+   Wiederöffnen nach einem Flash über den Daemon beginnt keine Sitzung, die
+   laufende läuft weiter ([[spec_rest_flash#Ablauf]]); die nächste beginnt
+   über die Boot-Erkennung (Punkte 2–4),
 2. der ROM-Bootloader einen Reset meldet (`rom_reset`): Eine Zeile ohne
    Lib-Format beginnt — nach Entfernen führender NUL-Zeichen, Leerzeichen
    und Tabs — mit `rst:0x`,

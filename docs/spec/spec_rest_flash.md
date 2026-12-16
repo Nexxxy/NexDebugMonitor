@@ -203,9 +203,15 @@ läuft; ein **abgeschlossener** nur, wenn `job.project` das Projekt ist. ·
    - `Flash finished in <s> s` (`info`, `<s>` mit einer Nachkommastelle) bzw.
      `Flash failed: <error> (exit code <rc>)` (`error`) am Ende.
 
-   Dazu kommen die üblichen Zeilen der Verbindung: nach dem Wiederöffnen die
-   Sitzung (`connect`), „State connected …“ und, wo der Daemon den Reset
-   auslöst, „Reset after flashing (RTS 100 ms)“. Der Ein- und Austritt in bzw.
+   Dazu kommen die üblichen Zeilen der Verbindung: nach dem Wiederöffnen
+   „State connected …“ und, wo der Daemon den Reset auslöst, „Reset after
+   flashing (RTS 100 ms)“ bzw. „Reset after flashing failed: …“. Das
+   Wiederöffnen beginnt **keine** neue Sitzung: Diese Zeilen stehen in
+   derselben Sitzung wie „Flash started …“ und „Flash finished …“; die nächste
+   Sitzung beginnt erst, wenn die neue Firmware bootet (Boot-Marker,
+   ROM-Reset oder Zeitsprung, [[spec_protokoll#Sitzungen und Boot-Erkennung]]).
+   Gelingt das Wiederöffnen nicht und verbindet die Verbindung danach regulär
+   neu, beginnt diese eine Sitzung (`connect`). Der Ein- und Austritt in bzw.
    aus `flashing` erzeugt **keine** Zustandszeile. Der Fortschritt wird
    **nicht** gespeichert. Hat der Daemon für den Port keine Verbindung (kein
    Projekt trägt ihn ein), flasht er trotzdem; es entstehen keine Zeilen,

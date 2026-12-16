@@ -724,14 +724,18 @@ class Connection:
 
     # ------------------------------------------------------------------ LinkListener
 
-    def link_opened(self, port: str, baud: int) -> None:
+    def link_opened(self, port: str, baud: int, new_session: bool = True) -> None:
+        """Parser zurücksetzen, ohne Zuordnung den Puffer starten; bei ``new_session`` eine
+        Sitzung ``connect`` beginnen (nicht beim Wiederöffnen nach dem Flashen — dort
+        beginnt die nächste Sitzung erst mit der Boot-Erkennung des Parsers)."""
         with self._guard():
             self.parser.reset()
             if self._assigned is None:
                 self._buffer = []
                 self._buffer_since = self._clock()
                 self._buffer_count = 0
-            self._emit(("session", REASON_CONNECT, None, now_local()))
+            if new_session:
+                self._emit(("session", REASON_CONNECT, None, now_local()))
 
     def link_closed(self) -> None:
         with self._guard():

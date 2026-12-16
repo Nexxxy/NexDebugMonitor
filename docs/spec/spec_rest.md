@@ -229,7 +229,8 @@ Objekte und ihre Regeln stehen in [[spec_rest_geraete#Datenobjekte]].
 }
 ```
 
-`reason` ist einer von `connect` (Port geöffnet), `rom_reset`
+`reason` ist einer von `connect` (Port geöffnet; nicht beim Wiederöffnen nach
+einem Flash über den Daemon, s. [[spec_rest_flash#Ablauf]]), `rom_reset`
 (Bootloader-Meldung `rst:0x…`), `millis_jump` (Board-Zeit zurückgesprungen),
 `boot_marker` (Boot-Marker der Lib), `clear` (Verlauf des Projekts bei
 offener Verbindung gelöscht, s. `POST /api/projects/{p}/clear` in [[spec_rest_projekte]]),

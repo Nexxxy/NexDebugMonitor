@@ -26,7 +26,8 @@ neu an). ``send``/``reset`` sind sofort ``port_not_connected``; ``release``, ``a
 geht immer. ``flash_end`` wechselt nach ``connecting`` und versucht das Öffnen eine
 kurze Zeit lang wiederholt (Windows meldet direkt nach dem Schließen durch esptool teils
 „Access is denied“); gelingt es, folgt auf Wunsch der RTS-Reset-Puls, damit die
-Startausgabe der neuen Firmware vollständig im Log landet. Gelingt es nicht, gilt das
+Startausgabe der neuen Firmware vollständig im Log landet; dieses Wiederöffnen beginnt
+keine neue Sitzung (``link_opened(..., new_session=False)``). Gelingt es nicht, gilt das
 normale Wiederverbinden wie nach einem gescheiterten Öffnen (ohne Puls). Die Wechsel nach
 und aus ``flashing`` melden nur den Status, ohne „State …“-Zeile (``quiet``).
 
@@ -133,7 +134,10 @@ def open_serial(port: str, baud: int) -> SerialLike:
 
 
 class LinkListener(Protocol):  # pragma: no cover - nur Typbeschreibung
-    def link_opened(self, port: str, baud: int) -> None: ...
+    def link_opened(self, port: str, baud: int, new_session: bool = True) -> None:
+        """Port geöffnet. ``new_session`` falsch (Wiederöffnen nach dem Flashen): keine neue
+        Sitzung — die nächste beginnt erst mit der Boot-Erkennung des Parsers."""
+        ...
 
     def link_closed(self) -> None: ...
 
@@ -271,12 +275,15 @@ class Link:
         """Flashen beenden: ``connecting``, Öffnen bis ``reopen_timeout_s`` wiederholen.
 
         Gelingt das Öffnen, ist der Zustand ``connected`` und bei ``pulse_reset`` folgt
-        der RTS-Puls (Zeile „Reset after flashing (RTS 100 ms)“). Sonst bleibt der Link
-        in ``connecting`` und verbindet wie nach einem gescheiterten Öffnen neu (ohne
-        Puls). ``baud`` (nicht ``None``) gilt ab dem Wiederöffnen — so öffnet der Port
-        gleich mit der Baudrate, die nach dem Flash gilt, und die Startausgabe nach dem
-        Puls geht nicht durch ein zweites Öffnen verloren. Nur in ``flashing`` gültig,
-        sonst ``LinkError(internal)``.
+        der RTS-Puls (Zeile „Reset after flashing (RTS 100 ms)“). Dieses Wiederöffnen
+        beginnt keine neue Sitzung (``link_opened(..., new_session=False)``): „State
+        connected“ und der Reset stehen in der Sitzung des Flashs, die nächste beginnt erst
+        mit der Boot-Erkennung des Parsers. Sonst bleibt der Link in ``connecting`` und
+        verbindet wie nach einem gescheiterten Öffnen neu (ohne Puls, mit der üblichen
+        ``connect``-Sitzung). ``baud`` (nicht ``None``) gilt ab dem Wiederöffnen — so
+        öffnet der Port gleich mit der Baudrate, die nach dem Flash gilt, und die
+        Startausgabe nach dem Puls geht nicht durch ein zweites Öffnen verloren. Nur in
+        ``flashing`` gültig, sonst ``LinkError(internal)``.
         """
         return self._submit("flash_end", pulse_reset, reopen_timeout_s, baud)
 
@@ -415,14 +422,14 @@ class Link:
             self._listener.link_event(f"Cannot open port {port}: {msg}", "warn", True)
         self._check_presence()
 
-    def _attach(self, ser: SerialLike, port: str) -> None:
-        """Geöffneten Port übernehmen → ``connected``."""
+    def _attach(self, ser: SerialLike, port: str, new_session: bool = True) -> None:
+        """Geöffneten Port übernehmen → ``connected``; ``new_session`` geht an ``link_opened``."""
         self._ser = ser
         self._vanished = False  # geöffnet heißt vorhanden
         with self._lock:
             self._open_port = port
             self._last_error = None
-        self._listener.link_opened(port, self._baud)
+        self._listener.link_opened(port, self._baud, new_session)
         self._set_state(CONNECTED, f"{port} opened at {self._baud} baud")
 
     def _check_presence(self) -> None:
@@ -618,7 +625,7 @@ class Link:
                     return self.status()
                 time.sleep(min(REOPEN_PAUSE_S, left))
                 continue
-            self._attach(ser, port)
+            self._attach(ser, port, new_session=False)  # Zeilen bleiben in der Flash-Sitzung
             if pulse_reset:
                 try:
                     self._pulse_reset("Reset after flashing (RTS 100 ms)")

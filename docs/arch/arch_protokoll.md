@@ -118,7 +118,10 @@ neuen Projekt stehen. Dann:
 3. Sie speichert die Zeile als `device`-Zeile in dieser Sitzung.
 
 Die Sitzung `connect` legt die Verbindung an, wenn der Link den Port geöffnet
-hat (`link_opened`): zuerst `parser.reset()`, dann die Sitzung. Die
+hat (`link_opened`): zuerst `parser.reset()`, dann die Sitzung. Nur beim
+Wiederöffnen nach einem Flash über den Daemon (`new_session=False`) entfällt
+die Sitzung; die laufende bleibt, die nächste beginnt über die Boot-Erkennung
+([[arch_verbindung#Flashen durch den Daemon]]). Die
 Sitzungsnummer zählt je Projekt ab 1; der Store hält sie je Projekt. Weitere
 Sitzungsgründe sind `assign` (die Verbindung wurde zugeordnet bzw. verlor ihre
 Zuordnung) und `clear` ([[arch_history#Sitzungen je Verbindung]]).
