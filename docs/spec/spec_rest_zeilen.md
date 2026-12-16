@@ -158,6 +158,8 @@ Projekte den Port eintragen, [[spec_rest#Port-Zustände]]), sendet der Daemon
 nichts: 409
 `port_not_connected`. Für das System-Projekt `Unknown` ist `send` ebenfalls
 409 `port_not_connected` ([[spec_rest_geraete#Das Projekt „Unknown“]]).
+Ebenso, solange der Daemon den Port flasht (Zustand `flashing`,
+[[spec_rest_flash]]).
 
 **Fehler:** 400 `invalid_param`, 404 `not_found` (unbekanntes Projekt),
 409 `port_not_connected`

@@ -120,7 +120,9 @@ eine `status`-Nachricht im Strom; der neue Name erscheint mit der nächsten
 
 **Response 200:** `Project` (mit der neuen `id`) · **Fehler:** 400
 `invalid_param`, 404 `not_found`, 409 `name_taken`, 409 `id_taken`,
-409 `system_project`
+409 `system_project`, 409 `port_flashing` (Änderung oder Entfernen von `port`
+bzw. Änderung von `baud`, während der Daemon den Port des Projekts flasht, oder
+Wechsel auf einen Port, den der Daemon gerade flasht, [[spec_rest_flash]])
 
 ### Port entfernen
 
@@ -147,7 +149,8 @@ schließen; laufende `wait`-Aufrufe des Projekts enden. Anfragen an das
 Projekt, die während des Löschens eintreffen, enden mit 404 `not_found`.
 
 **Response 200:** `{ "deleted": true }` · **Fehler:** 404 `not_found`,
-409 `system_project`
+409 `system_project`, 409 `port_flashing` (der Daemon flasht gerade den Port
+des Projekts, [[spec_rest_flash]])
 
 ## `POST /api/projects/{p}/clear`
 

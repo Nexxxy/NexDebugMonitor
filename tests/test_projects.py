@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from conftest import FakeFactory, FakeMacReader, assign, connected, make_manager, wait_until
+from conftest import FakeFactory, FakeMacReader, LocalClient, assign, connected, make_manager, wait_until
 from dbgmon import cli
 from dbgmon import store as store_mod
 from dbgmon.projects import ProjectError, ProjectManager, validate_name
@@ -79,7 +79,7 @@ def two(store: Store, factory: FakeFactory, manager: ProjectManager):
     ihrem Projekt zugeordnet."""
     a = manager.create("a", "COM3")
     b = manager.create("b", "COM4")
-    with TestClient(create_app(manager)) as client:
+    with LocalClient(create_app(manager)) as client:
         assign(manager, "COM3", a["id"])
         assign(manager, "COM4", b["id"])
         for name in ("a", "b"):
@@ -506,7 +506,7 @@ def test_two_loop_projects_share_one_connection(tmp_path) -> None:
     try:
         manager.create("l1", "loop://")
         manager.create("l2", "LOOP://")
-        with TestClient(create_app(manager)) as c:
+        with LocalClient(create_app(manager)) as c:
             assert len(manager.connections()) == 1
             assign(manager, "loop://", "l1")
             _later(0.2, lambda: c.post("/api/send?project=l1", json={"text": "ping"}))
@@ -925,7 +925,7 @@ def test_migrated_db_runs_as_project_default(tmp_path, factory: FakeFactory) -> 
     store = Store(path)
     manager = make_manager(store, factory)
     try:
-        with TestClient(create_app(manager)) as c:
+        with LocalClient(create_app(manager)) as c:
             assign(manager, "COM7", "default")
             st = c.get("/api/projects/default").json()
             assert st["port"] == "COM7" and st["baud"] == 921600 and st["session"] == 2

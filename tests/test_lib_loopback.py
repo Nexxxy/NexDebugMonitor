@@ -29,9 +29,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
-from conftest import FakeMacReader, assign, wait_until
+from conftest import FakeMacReader, LocalClient, assign, wait_until
 from dbgmon.apiinfo import REPO_ROOT
 from dbgmon.link import open_serial
 from dbgmon.parser import LineParser
@@ -257,7 +256,7 @@ def test_loopback_through_daemon(lib_output: bytes, tmp_path: Path) -> None:
     )
     try:
         manager.create("lib", "loop://")
-        with TestClient(create_app(manager)) as c:
+        with LocalClient(create_app(manager)) as c:
             assign(manager, "loop://", "lib")  # sonst landen die Zeilen in Unknown
 
             def device_lines() -> list[dict]:

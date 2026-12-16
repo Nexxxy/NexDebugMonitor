@@ -130,6 +130,39 @@ Wird das Projekt während des Wartens gelöscht oder umgeschlüsselt, endet
 
 ## 6. Flashen
 
+Zwei Wege: Der Daemon flasht ESP-Boards **selbst** (`dbgmon esp-flash`), oder du
+flasht mit einem **eigenen Werkzeug** und lässt dir den Port nur freigeben
+(`dbgmon flash`, [[#Eigenes Flash-Werkzeug]]). Der zweite Weg bleibt für andere
+Boards, eigene Skripte und den Fall, dass der Daemon-Flash nicht geht.
+
+### Der Daemon flasht (esp-flash)
+
+```sh
+dbgmon esp-flash --chip esp32 --baud 460800 \
+  0x1000 build/bootloader.bin 0x8000 build/partitions.bin \
+  0xe000 boot_app0.bin 0x10000 build/firmware.bin
+```
+
+- Du gibst nur **Parameter** (Chip, Baudrate, `--flash-mode`, `--flash-freq`,
+  `--flash-size`, `--erase-all`) und Paare `OFFSET FILE` (`.bin`, Pfade dürfen
+  relativ sein) an; `esptool` startet der Daemon. Port und Projekt wie bei
+  `dbgmon flash` (`--port`, `-p`, `DBGMON_PROJECT`, `.dbgmon.json`); der
+  **Flash-Schutz** und `device_owned` (Exit 5) gelten genauso, `--force-flash`
+  nur nach Rückfrage beim Nutzer.
+- Der Fortschritt steht in der Konsole (überschriebene Zeile mit Balken) und in
+  der Web-UI als Balken in der Zeile „Flash started …“. Das Ergebnis meldet
+  der Exit-Code (0 Erfolg, 4 Flash fehlgeschlagen, 3 Daemon nicht erreichbar,
+  130 Strg+C — die CLI hört dann nur auf zu lesen, der Flash läuft weiter).
+- Danach öffnet der Daemon den Port, startet das Board per RTS neu und hält die
+  komplette Startausgabe fest. Im Zustand `flashing` sind Senden, Reset und
+  Port-Änderungen gesperrt.
+- Dasselbe per REST: `POST /api/flash?project=<id>` mit `images` und den
+  Parametern ([[spec_rest_flash]]); Zustand über `GET /api/flash/{job}`.
+- Der Daemon muss laufen; ohne ihn flasht `esp-flash` nicht (kein lokaler
+  Rückfall) — dann der Weg unten oder `esptool` direkt.
+
+### Eigenes Flash-Werkzeug
+
 Flash-Werkzeuge brauchen den COM-Port exklusiv. `dbgmon flash` gibt ihn
 dafür frei und holt ihn danach immer zurück:
 
@@ -292,7 +325,9 @@ als `--after` brauchbar.
 - Logs lesen: `dbgmon tail -n 50`, gezielt `dbgmon lines --session current --level warn`.
 - Auf Ausgaben warten: `dbgmon wait "<Regex>" --timeout 20 --fail-on-error`
   (Exit 0 Treffer, 1 Timeout, 2 Fehlschlag).
-- Flashen: `dbgmon flash --port COMx -- <Flash-Befehl>` gibt den Port frei und
+- Flashen: `dbgmon esp-flash 0x1000 bootloader.bin … 0x10000 firmware.bin`
+  lässt den Daemon flashen (Fortschritt in Konsole und Web-UI); alternativ
+  `dbgmon flash --port COMx -- <Flash-Befehl>`: gibt den Port frei und
   holt ihn zurück; das Projekt aus `.dbgmon.json` geht mit (Flash-Schutz).
   Ein eigenes Flash-Skript ruft `POST /api/port/release?project=<id aus
   .dbgmon.json>` und holt den Port per `POST /api/port/acquire` mit

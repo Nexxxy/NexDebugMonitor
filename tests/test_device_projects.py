@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import FakeFactory, FakeMacReader, connected, make_manager, wait_until
+from conftest import FakeFactory, FakeMacReader, LocalClient, connected, make_manager, wait_until
 from dbgmon.errors import ProjectError
 from dbgmon.server import create_app
 from dbgmon.store import UNKNOWN_ID, LineFilter, Store
@@ -293,7 +293,7 @@ def api(store: Store, factory: FakeFactory, macs: FakeMacReader):
     m = make_manager(store, factory, macs)
     a = m.create("a", "COM3")["id"]
     c = m.create("c", "COM3")["id"]
-    with TestClient(create_app(m)) as client:
+    with LocalClient(create_app(m)) as client:
         connected(m, "COM3")
         yield SimpleNamespace(client=client, manager=m, a=a, c=c)
 
@@ -302,7 +302,7 @@ def test_single_project_without_assignment_is_connected(store: Store, factory: F
     """Trägt nur ein Projekt den Port ein, ist es auch ohne Zuordnung connected: send/reset gehen."""
     m = make_manager(store, factory)
     m.create("solo", "COM5")
-    with TestClient(create_app(m)) as client:
+    with LocalClient(create_app(m)) as client:
         conn = connected(m, "COM5")
         assert conn.assigned is None
         st = client.get("/api/projects/solo").json()
@@ -321,7 +321,7 @@ def test_standby_follows_number_of_projects_on_port(store: Store, factory: FakeF
     a = m.create("a", "COM5")["id"]
     events: list[tuple[str, str]] = []
     m.add_listener(lambda pid, kind, payload: events.append((pid, payload.get("state", kind))))
-    with TestClient(create_app(m)) as client:
+    with LocalClient(create_app(m)) as client:
         connected(m, "COM5")
 
         def state(name: str) -> str:

@@ -30,8 +30,9 @@ Verhalten der einzelnen Befehle steht in Teil-Notes
   Fehlermeldung, die `-p`, `DBGMON_PROJECT` und `dbgmon init` nennt und die
   vorhandenen Projekte auflistet. Projektbezogen sind `lines`, `tail`,
   `wait`, `sessions`, `session`, `send`, `mark`, `release`, `acquire`,
-  `reset`, `clear`, `flash`, `device set` und `assign`; bei `release` und
-  `flash` genügt `--port` statt Projekt, bei `identify` ebenfalls (ohne
+  `reset`, `clear`, `flash`, `esp-flash`, `device set` und `assign`; bei
+  `release`, `flash` und `esp-flash` genügt `--port` statt Projekt, bei
+  `identify` ebenfalls (ohne
   `--port` gilt der Port des Projekts, dann ist es Pflicht). `device rm`
   braucht kein Projekt; dort zählt nur ein ausdrückliches `-p` (trägt das
   Gerät nur aus diesem Projekt aus, [[spec_cli_geraete#Geräte und Zuordnung]]),
@@ -103,7 +104,7 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
   `sessions` zeigen Zeitraum, Grund, Port, Zeilen-IDs und Zähler je Sitzung,
   bei einer Sitzung mit `end_reason` diesen in Klammern hinter dem Ende.
   Zustände erscheinen unter ihrem API-Namen (`connected`, `standby`,
-  `connecting`, `identifying`, `released`, `no_port`).
+  `connecting`, `identifying`, `flashing`, `released`, `no_port`).
 
 ## Vertrag
 
@@ -138,6 +139,7 @@ Eine Zeile (`lines`, `tail`, `wait`, `send`, `mark`):
 | `dbgmon reset` | `POST /api/reset` |
 | `dbgmon shutdown` | `POST /api/shutdown` mit Anlass `CLI` |
 | `dbgmon flash [--timeout S] [--port COMn] [--force-flash] -- COMMAND …` | Flash-Hook nach [[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]] um COMMAND |
+| `dbgmon esp-flash [--port COMn] [--chip C] [--baud N] [--flash-mode M] [--flash-freq F] [--flash-size S] [--erase-all] [--force-flash] OFFSET FILE [OFFSET FILE …]` | `POST /api/flash`, dann `GET /api/flash/{job}` bis zum Ende ([[spec_cli_geraete#Flashen über den Daemon (esp-flash)]]); Projekt wie üblich über `-p`, `--json` wie üblich |
 | `dbgmon lib check PATH` | kein Endpunkt, rein lokal: vergleicht den Lib-Kern unter `PATH` mit der Referenz ([[#Lib-Kern prüfen]]) |
 
 ### Befehle im Einzelnen
@@ -149,7 +151,7 @@ Befehl) steht in den Teil-Notes:
 |---|---|
 | [[spec_cli_daemon]] | `serve`, `status`, `handshake` (samt `--version`/`--help`), `tail`, `shutdown`, `wait` |
 | [[spec_cli_projekte]] | `project add`, `project set`, `init`, `project rm`, `clear` |
-| [[spec_cli_geraete]] | `release`, `flash`, `devices`, `device set`, `device rm`, `identify`, `assign`; Board eines anderen Projekts (Exit 5, `--force-flash`, `--force`) |
+| [[spec_cli_geraete]] | `release`, `flash`, `esp-flash`, `devices`, `device set`, `device rm`, `identify`, `assign`; Board eines anderen Projekts (Exit 5, `--force-flash`, `--force`) |
 
 `lines`, `sessions`, `session`, `send`, `mark`, `acquire`, `reset`, `ports`
 und `projects` haben über die Tabelle und [[spec_rest_zeilen]],
@@ -190,15 +192,16 @@ Projekt und liest nur — Exit 3 kommt hier nicht vor.
 | `0` | Erfolg; bei `wait`: Treffer |
 | `1` | bei `wait`: Timeout; bei `lib check`: Kern weicht ab; bei `identify`: Board nicht identifiziert |
 | `2` | bei `wait`: Fehlschlag (`--fail` oder `--fail-on-error`) |
-| `3` | Daemon nicht erreichbar (nicht bei `flash` und `lib check`) |
-| `4` | sonstiger Fehler (ungültige Parameter, kaputte Projekt-Datei, Port nicht verbunden — auch `send`/`reset` im Zustand `standby`, [[spec_rest#Port-Zustände]] —, Abbruch mit Strg+C) |
-| `5` | das Board ist nur für andere Projekte eingetragen (409 `device_owned`): `release`, `flash` (COMMAND läuft nicht), `assign`, `device set` (s. [[spec_cli_geraete#Board eines anderen Projekts]]) |
+| `3` | Daemon nicht erreichbar (nicht bei `flash` und `lib check`; bei `esp-flash` ja — es gibt keinen lokalen Rückfall) |
+| `4` | sonstiger Fehler (ungültige Parameter, kaputte Projekt-Datei, Port nicht verbunden — auch `send`/`reset` im Zustand `standby`, [[spec_rest#Port-Zustände]] —, Abbruch mit Strg+C; bei `esp-flash` zusätzlich: der Flash ist fehlgeschlagen) |
+| `5` | das Board ist nur für andere Projekte eingetragen (409 `device_owned`): `release`, `flash` (COMMAND läuft nicht), `esp-flash`, `assign`, `device set` (s. [[spec_cli_geraete#Board eines anderen Projekts]]) |
+| `130` | nur `esp-flash`: Abbruch mit Strg+C (das Mitlesen endet, der Flash läuft im Daemon weiter) |
 | andere | bei `flash`: Exit-Code von COMMAND (`126` nicht startbar, `127` nicht gefunden) |
 
 - Ungültige Kommandozeilen-Parameter enden immer mit `4`, nie mit `2` — `2`
   bedeutet bei `wait` „Fehlschlag“.
-- Strg+C beendet jeden Befehl mit `4`, außer `tail -f` (Exit 0) und `flash`
-  (Exit-Code von COMMAND).
+- Strg+C beendet jeden Befehl mit `4`, außer `tail -f` (Exit 0), `flash`
+  (Exit-Code von COMMAND) und `esp-flash` (Exit 130).
 - Eine abgebrochene Pipe (`dbgmon lines | head`) ist kein Fehler: Exit 0.
 
 ## Was ausdrücklich nicht gilt

@@ -17,7 +17,8 @@ freigeben will, startet hier:
 - REST-API-Vertrag: [docs/spec/spec_rest.md](docs/spec/spec_rest.md) mit den
   Teil-Notes [Projekte](docs/spec/spec_rest_projekte.md),
   [Zeilen](docs/spec/spec_rest_zeilen.md),
-  [Port](docs/spec/spec_rest_port.md) und
+  [Port](docs/spec/spec_rest_port.md),
+  [Flashen über den Daemon](docs/spec/spec_rest_flash.md) und
   [Stream](docs/spec/spec_rest_stream.md)
 - Boards und Geräte: Der Daemon erkennt ein Board an seiner MAC (oder an der
   Projekt-`id`, die die Firmware im Boot-Marker meldet) und ordnet die Zeilen
@@ -36,7 +37,8 @@ freigeben will, startet hier:
   und `GET /docs` (Swagger-UI) am laufenden Daemon
 
 Erster Schritt ist der Handshake: Er zeigt, ob der Daemon läuft (Basis-URL
-`http://127.0.0.1:3333`, nur localhost, keine Authentifizierung), und meldet
+`http://127.0.0.1:3333`, nur localhost — `Host`/`Origin` anderer Namen werden
+mit 403 abgelehnt —, keine Authentifizierung), und meldet
 mit `version=<bekannte Version>`, ob sich der Vertrag geändert hat (die
 App-Version ist die Vertragsversion):
 

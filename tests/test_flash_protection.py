@@ -8,9 +8,8 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-from fastapi.testclient import TestClient
 
-from conftest import FakeFactory, FakeMacReader, assign, connected, make_manager, wait_until
+from conftest import FakeFactory, FakeMacReader, LocalClient, assign, connected, make_manager, wait_until
 from dbgmon.errors import ProjectError
 from dbgmon.identify import IdentifyResult
 from dbgmon.server import create_app
@@ -212,7 +211,7 @@ def api(store: Store, factory: FakeFactory, macs: FakeMacReader):
     m = make_manager(store, factory, macs)
     a = m.create("a", "COM3")["id"]
     c = m.create("c", "COM3")["id"]
-    with TestClient(create_app(m)) as client:
+    with LocalClient(create_app(m)) as client:
         assign(m, "COM3", "a")
         yield SimpleNamespace(client=client, manager=m, a=a, c=c, macs=macs, store=store)
 

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import FakeFactory, make_manager
+from conftest import FakeFactory, LocalClient, make_manager
 from dbgmon import __version__
 from dbgmon.apiinfo import REPO_ROOT, compare, docs_paths, handshake, parse_version
 from dbgmon.server import VERSION_HEADER, create_app
@@ -24,7 +24,7 @@ ARABIC_DIGITS = "١.٠.٠"  # Unicode-Ziffern: nur ASCII-Ziffern gelten
 @pytest.fixture
 def client(store: Store, factory: FakeFactory):
     manager = make_manager(store, factory)
-    with TestClient(create_app(manager), raise_server_exceptions=False) as c:
+    with LocalClient(create_app(manager), raise_server_exceptions=False) as c:
         yield c
 
 
@@ -135,7 +135,7 @@ def test_handshake_with_project(store: Store, factory: FakeFactory) -> None:
     manager = make_manager(store, factory)
     manager.create("fw", "COM3")
     manager.create("other")
-    with TestClient(create_app(manager)) as c:
+    with LocalClient(create_app(manager)) as c:
         body = c.get("/api/handshake", params={"project": "FW", "version": __version__}).json()
         assert list(body) == [
             "service", "version", "client_version", "spec_changed", "breaking", "project", "docs",

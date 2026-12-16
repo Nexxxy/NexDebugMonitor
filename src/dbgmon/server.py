@@ -5,14 +5,16 @@ Vertrag: docs/spec/spec_rest.md. Der Daemon verwaltet mehrere Projekte
 ``project`` (``id`` oder ``name``). ``GET /api/handshake`` meldet die Version (die
 App-Version ist zugleich die Vertragsversion) und vergleicht sie mit der des Clients
 (``apiinfo.py``); jede HTTP-Antwort trägt sie als Header ``X-Dbgmon-Version``
-(``_VersionHeaders``).
+(``_VersionHeaders``). Zugriffsschutz (``_LocalOnly``): ``Host`` und ein vorhandener
+``Origin`` müssen einen lokalen Hostnamen nennen, sonst 403 ``forbidden`` (alle Pfade,
+auch WebSocket und Web-UI).
 
 Ereignisse der Monitore gelangen über den ``Hub`` in die asyncio-Welt: Er verteilt je
 Projekt an die Subscriber dieses Projekts. Wartende (``wait``, WebSocket) werden nur
 geweckt und lesen neue Zeilen dann aus dem Store — so ist die Reihenfolge immer die der
 ``id`` und es geht nichts verloren (auch Zeilen, die aus ``Unknown`` ins Projekt wandern,
 bekommen neue, höhere ``id``s). Nicht-Zeilen-Ereignisse (``status``, ``cleared``,
-``lines_moved``, ``project_deleted``) legt der Hub im veröffentlichenden Thread zusammen
+``lines_moved``, ``project_deleted``, ``flash``) legt der Hub im veröffentlichenden Thread zusammen
 mit der damaligen ``last_id`` ab; der WebSocket sendet erst die Zeilen bis zu dieser
 Grenze, dann das Ereignis. Damit kommt ``cleared`` vor allen Zeilen der neuen Sitzung.
 
@@ -22,6 +24,9 @@ nennt sie unter ``connections``. ``take_over`` gibt es nicht mehr (400).
 (Liste, ``PUT``/``DELETE`` je MAC, ``DELETE`` optional mit ``project``) sind daemonweit und
 rufen nur den ``ProjectManager``.
 ``GET /api/handshake`` mit ``project`` liefert zusätzlich dessen ``Project``-Objekt.
+Daemon-Flash (spec_rest_flash): ``POST /api/flash`` nimmt den Body roh an und prüft ihn mit
+``flash.parse_request``; ``GET /api/flash/{job}`` und ``GET /api/flash?project=`` lesen die
+Job-Registry des Managers.
 
 Beenden (``POST /api/shutdown``): je Projekt eine system-Zeile schreiben, antworten,
 danach als Hintergrund-Aufgabe der Antwort ``Hub.close()`` (offene ``wait`` enden mit
@@ -34,6 +39,7 @@ Store schließt ``serve`` nach dem Ende von uvicorn.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import threading
@@ -57,6 +63,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
+from . import flash as flash_mod
 from .apiinfo import docs_paths, handshake, parse_version
 from .errors import ProjectError
 from .link import LinkError
@@ -90,7 +97,10 @@ _ERROR_STATUS = {
     "port_released": 409,
     "device_owned": 409,
     "system_project": 409,
+    "port_flashing": 409,
+    "flash_running": 409,
     "internal": 500,
+    "esptool_missing": 503,
 }
 
 MISSING_PROJECT = "Parameter project is missing (project id or name)"
@@ -145,11 +155,87 @@ class _VersionHeaders:
         await self.app(scope, receive, send_with_headers)
 
 
+LOCAL_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+ORIGIN_SCHEMES = ("http", "https")
+_PORT_RE = re.compile(r"[0-9]{1,5}")
+
+
+def _local_hostname(value: str) -> bool:
+    """``Host``-Wert (``host[:port]``, IPv6 in Klammern) nennt einen lokalen Hostnamen.
+
+    Port beliebig, Hostname ohne Beachtung der Schreibweise; alles andere (Userinfo,
+    Pfad, ``::1`` ohne Klammern, leerer Wert) ist nicht lokal.
+    """
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            return False
+        host, rest = value[1:end], value[end + 1:]
+        if host != "::1":  # in Klammern nur IPv6
+            return False
+    else:
+        host, sep, port = value.partition(":")
+        rest = sep + port
+    if rest and not (rest[0] == ":" and _PORT_RE.fullmatch(rest[1:])):
+        return False
+    return host.lower() in LOCAL_HOSTNAMES
+
+
+def _local_origin(value: str) -> bool:
+    """``Origin``-Wert (``scheme://host[:port]``) mit Schema http(s) und lokalem Hostnamen."""
+    scheme, sep, rest = value.partition("://")
+    return bool(sep) and scheme.lower() in ORIGIN_SCHEMES and _local_hostname(rest)
+
+
+def _access_denied(scope: Scope) -> str | None:
+    """Grund der Ablehnung, wenn ``Host`` oder ``Origin`` keinen lokalen Hostnamen nennt."""
+    hosts: list[str] = []
+    origins: list[str] = []
+    for name, raw in scope.get("headers", ()):
+        if name == b"host":
+            hosts.append(raw.decode("latin-1"))
+        elif name == b"origin":
+            origins.append(raw.decode("latin-1"))
+    if len(hosts) != 1:
+        return "Host header is missing" if not hosts else "more than one Host header"
+    if not _local_hostname(hosts[0].strip()):
+        return f"Host {hosts[0]!r} is not a local host name (127.0.0.1, localhost, [::1])"
+    if len(origins) > 1:
+        return "more than one Origin header"
+    if origins and not _local_origin(origins[0].strip()):
+        return f"Origin {origins[0]!r} is not a local host name (127.0.0.1, localhost, [::1])"
+    return None
+
+
+class _LocalOnly:
+    """Reine ASGI-Middleware: Zugriffsschutz gegen DNS-Rebinding und fremde Webseiten.
+
+    ``Host`` (Pflicht) und ein vorhandener ``Origin`` müssen ``127.0.0.1``, ``localhost``
+    oder ``[::1]`` nennen (Port beliebig). Sonst HTTP 403 ``forbidden`` bzw. beim
+    WebSocket Schließen vor dem ``accept`` (uvicorn antwortet dann mit 403). Liegt
+    innerhalb von ``_VersionHeaders``, damit auch die 403-Antwort den Versions-Header trägt.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in ("http", "websocket"):
+            reason = _access_denied(scope)
+            if reason is not None:
+                if scope["type"] == "http":
+                    await _error(403, "forbidden", reason)(scope, receive, send)
+                else:
+                    await send({"type": "websocket.close", "code": WS_CLOSE_POLICY, "reason": "forbidden"})
+                return
+        await self.app(scope, receive, send)
+
+
 class _App(FastAPI):
-    """FastAPI mit ``_VersionHeaders`` außerhalb des ganzen Middleware-Stapels."""
+    """FastAPI mit ``_VersionHeaders`` und ``_LocalOnly`` außerhalb des ganzen Middleware-Stapels."""
 
     def build_middleware_stack(self) -> ASGIApp:
-        return _VersionHeaders(super().build_middleware_stack())
+        return _VersionHeaders(_LocalOnly(super().build_middleware_stack()))
 
 
 class ApiError(Exception):
@@ -185,17 +271,18 @@ class Subscriber:
     def push(self, boundary: int, kind: str, payload: dict[str, Any]) -> None:
         """Ereignis ablegen (beliebiger Thread).
 
-        Über ``PENDING_EVENTS_MAX`` fällt nur das älteste ``status`` weg (ein neueres folgt);
-        ``cleared``, ``lines_moved`` und ``project_deleted`` gehen nie verloren.
+        Über ``PENDING_EVENTS_MAX`` fällt nur das älteste ``status`` bzw. ``flash`` derselben
+        Art weg (ein neueres folgt); ``cleared``, ``lines_moved`` und ``project_deleted`` gehen
+        nie verloren.
         """
         if kind == "project_deleted":
             self.deleted = True
         if not self.keep_events:
             return
         with self._lock:
-            if kind == "status" and len(self._events) >= PENDING_EVENTS_MAX:
+            if kind in ("status", "flash") and len(self._events) >= PENDING_EVENTS_MAX:
                 for i, (_, old_kind, _) in enumerate(self._events):
-                    if old_kind == "status":
+                    if old_kind == kind:
                         del self._events[i]
                         break
             self._events.append((boundary, kind, payload))
@@ -354,6 +441,46 @@ class DeviceBody(BaseModel):
 
 class ShutdownBody(BaseModel):
     reason: str = SHUTDOWN_DEFAULT_REASON
+
+
+# Body von POST /api/flash: geprüft wird roh mit flash.parse_request (Meldungen nennen das
+# Feld); das Schema hier dient nur der OpenAPI-Beschreibung.
+_FLASH_BODY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["images"],
+    "additionalProperties": False,
+    "properties": {
+        "images": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": flash_mod.MAX_IMAGES,
+            "description": "Offset (integer or '0x…' string) and absolute path of a .bin file",
+            "items": {
+                "type": "object",
+                "required": ["offset", "file"],
+                "additionalProperties": False,
+                "properties": {
+                    "offset": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "string"}]},
+                    "file": {"type": "string"},
+                },
+            },
+        },
+        "port": {"type": "string", "description": "port to flash; with project: default is its port"},
+        "chip": {
+            "type": "string", "default": flash_mod.DEFAULT_CHIP, "description": "auto or an esptool chip",
+        },
+        "baud": {"type": "integer", "enum": list(flash_mod.BAUD_RATES), "default": flash_mod.DEFAULT_BAUD},
+        "flash_mode": {"type": "string", "enum": list(flash_mod.FLASH_MODES), "default": "keep"},
+        "flash_freq": {"type": "string", "enum": list(flash_mod.FLASH_FREQS), "default": "keep"},
+        "flash_size": {"type": "string", "enum": list(flash_mod.FLASH_SIZES), "default": "keep"},
+        "erase_all": {"type": "boolean", "default": False},
+        "force_flash": {
+            "type": "boolean",
+            "default": False,
+            "description": "only with project: also register the board for it (ask the user first)",
+        },
+    },
+}
 
 
 # ---------------------------------------------------------------------- Parameter-Hilfen
@@ -760,6 +887,43 @@ def create_app(
     def post_reset(mon: ProjectDep) -> dict[str, Any]:
         return mon.reset()
 
+    # ------------------------------------------------------------------ Daemon-Flash
+
+    @app.post(
+        "/api/flash",
+        status_code=202,
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": _FLASH_BODY_SCHEMA}},
+            }
+        },
+    )
+    async def post_flash(request: Request, project: str | None = None) -> dict[str, Any]:
+        """Flash an ESP board through the daemon (esptool as a child process); answers at once.
+
+        Query project and/or body port as for POST /api/port/release (flash protection with
+        project). Progress: GET /api/flash/{job} or stream messages of type flash.
+        """
+        raw = await request.body()
+        try:
+            body = json.loads(raw) if raw.strip() else None
+        except ValueError as exc:
+            raise ApiError(400, "invalid_param", f"request body is not valid JSON: {exc}") from exc
+        # Flash-Schutz kann identifizieren (bis etwa 20 s): im Threadpool
+        job = await run_in_threadpool(manager.flash, project or None, body)
+        return {"job": job}
+
+    @app.get("/api/flash")
+    def get_flash(mon: ProjectDep) -> dict[str, Any]:
+        """The project's running flash job, else its last one (null if none)."""
+        return {"job": manager.flash_job_of(mon.project_id)}
+
+    @app.get("/api/flash/{job}")
+    def get_flash_job(job: str) -> dict[str, Any]:
+        """State of a flash job (the daemon keeps the last 20, in memory only)."""
+        return manager.flash_job(job)
+
     @app.post("/api/shutdown")
     async def post_shutdown(body: ShutdownBody | None = None) -> JSONResponse:
         reason = " ".join((body or ShutdownBody()).reason.split()) or SHUTDOWN_DEFAULT_REASON
@@ -824,6 +988,8 @@ def create_app(
                             await ws.send_json({"type": "cleared"})
                         elif kind == "lines_moved":  # nur in Unknown: Zeilen ins Projekt gewandert
                             await ws.send_json({"type": "lines_moved", **payload})
+                        elif kind == "flash":  # Daemon-Flash: Start, Fortschritt (gedrosselt), Ende
+                            await ws.send_json({"type": "flash", "flash": payload})
                         elif kind == "project_deleted":  # beim Umschlüsseln mit moved_to
                             await ws.send_json({"type": "project_deleted", **payload})
                             await ws.close(code=WS_CLOSE_NORMAL)

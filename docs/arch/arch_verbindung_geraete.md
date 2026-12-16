@@ -192,6 +192,15 @@ Aufrufer hält die Sperre des Managers.
   (nur bei `known`), `forced` ist `True`, wenn `force` eine neue Kombination
   eingetragen hat.
 
+`begin_flash(project_id, force, final, check)` ist derselbe Ablauf für den
+Daemon-Flash ([[arch_api_flash]]): Beide Methoden teilen den Kern `_protected`
+(zuordnen, Link-Kommando einreihen, danach warten); statt der Freigabe reiht
+`begin_flash` `Link.flash_begin` ein. `check` ist ein Rückruf des Managers, der
+unter `_lock` vor der Zuordnung läuft und mit einem Fehler abbrechen darf
+(dann ändert sich nichts). `flash_line(project_id, text, level)` schreibt die
+`system`-Zeilen des Flashs (Start und Ende) in die laufende Sitzung der
+Verbindung im Projekt; fehlt das Projekt, gilt das Routing-Ziel.
+
 ## Routing
 
 Alle Ereignisse einer Verbindung — Sitzungsbeginn, Boot-Grund, Zeilen — laufen
@@ -275,6 +284,9 @@ als Tupel mit ihrer Originalzeit durch `_emit` und erreichen über `_apply` das
      Verbindung in allen Runden ersetzt, ist die Antwort `released: false`.
   Die Antwort nennt das Projekt, den Port, die MAC, `forced` (per
   `force_flash` eine neue Kombination eingetragen) und den `Project`-Status.
+  Dieselben Runden gelten für `POST /api/flash` mit Projekt
+  (`_flash_protected_rounds`, [[arch_api_flash#Ablauf im Manager]]); `release` und
+  Daemon-Flash unterscheiden sich nur in der Aktion unter den Sperren.
 - **`acquire`:** Mit Port gilt dieser Port auch dann, wenn zusätzlich ein
   Projekt angegeben ist (das Ergebnis ist dann das angegebene Projekt, sonst
   das der Verbindung); nur mit Projekt gilt dessen eingetragener Port. Auf

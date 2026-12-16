@@ -13,6 +13,11 @@ Zurückholen des COM-Ports, der Vertrag für Flash-Werkzeuge und der
 Board-Reset. Identität, Zuordnung und Besitz der Verbindung:
 [[spec_rest_geraete]].
 
+Dies ist der Weg für **eigene** Flash-Werkzeuge (der Aufrufer flasht selbst).
+Dass der Daemon ESP-Boards selbst flasht, steht in [[spec_rest_flash]]; während
+dieses Flashs (Zustand `flashing`) sind `release` und `acquire` 409
+`port_flashing`.
+
 ## `POST /api/port/release`
 
 Die Verbindung eines Ports freigeben (z. B. zum Flashen). Ist sie bereits
@@ -100,7 +105,7 @@ Das Lese-Timeout der Clients beträgt 45 s, weil das Identifizieren (bis
 
 **Fehler:** 400 `invalid_param`, 404 `not_found` (unbekanntes `project`),
 409 `no_port_configured` (`project` ohne `port`, Projekt ohne Port),
-409 `device_owned`
+409 `device_owned`, 409 `port_flashing`
 
 ## `POST /api/port/acquire`
 
@@ -116,7 +121,8 @@ nur `project` und ohne eingetragenen Port 409 `no_port_configured`.
 Zustand ist danach `connected` (bzw. `standby`, [[spec_rest#Port-Zustände]])
 oder, wenn der Port noch belegt ist,
 `connecting`.
-**Fehler:** 400 `invalid_param`, 404 `not_found`, 409 `no_port_configured`
+**Fehler:** 400 `invalid_param`, 404 `not_found`, 409 `no_port_configured`,
+409 `port_flashing`
 
 ```sh
 curl -X POST http://127.0.0.1:3333/api/port/release -H "Content-Type: application/json" -d "{\"timeout_s\":60,\"port\":\"COM3\"}"
@@ -188,7 +194,7 @@ RTS für 100 ms aktiv (zieht bei ESP32-Boards mit Auto-Reset-Schaltung EN auf
 low). Startet über die Boot-Erkennung eine neue Sitzung des Projekts. Steht
 das Projekt im Zustand `standby` (die Verbindung ist einem anderen Projekt
 zugeordnet bzw. keinem, während mehrere Projekte den Port eintragen,
-[[spec_rest#Port-Zustände]]), setzt der Daemon nichts zurück:
+[[spec_rest#Port-Zustände]]) oder `flashing`, setzt der Daemon nichts zurück:
 409 `port_not_connected`.
 
 **Request:** kein Body

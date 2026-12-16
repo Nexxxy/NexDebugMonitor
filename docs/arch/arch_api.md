@@ -26,9 +26,9 @@ beendet ([[#Beenden]]).
   den Pflicht-Query-Parameter `project` (`id` oder Name, ohne Beachtung der
   Schreibweise) über eine gemeinsame Abhängigkeit in den `Monitor` des
   Projekts auf. Fehlt er, ist das ein 400 `invalid_param`, ein unbekanntes
-  Projekt ein 404 `not_found`. `POST /api/port/release` und
-  `POST /api/port/acquire` nehmen stattdessen ein `project` oder einen `port`
-  im Body; beides fehlt: 400 `invalid_param`. Bei `acquire` mit beiden gilt
+  Projekt ein 404 `not_found`. `POST /api/port/release`,
+  `POST /api/port/acquire` und `POST /api/flash` nehmen stattdessen ein
+  `project` oder einen `port` im Body; beides fehlt: 400 `invalid_param`. Bei `acquire` mit beiden gilt
   der `port`. `ReleaseBody` trägt `timeout_s`, `port` und `force_flash`; der
   Server reicht alle drei an `ProjectManager.release` durch. Die Auflösung auf
   die `Connection` übernimmt der `ProjectManager` ([[arch_api_projekte#Port-Operationen]]).
@@ -71,7 +71,10 @@ Die Vertragsversion ist die App-Version `__version__` aus
   Fehler, `/openapi.json`, statische Dateien). Eingehängt ist sie über die
   FastAPI-Unterklasse `_App` mit überschriebenem `build_middleware_stack` —
   außerhalb der `ServerErrorMiddleware`, nur so tragen auch 500-Antworten den
-  Header (per `add_middleware` läge sie innen).
+  Header (per `add_middleware` läge sie innen). Innerhalb von ihr steht
+  `_LocalOnly`, der Zugriffsschutz für `Host` und `Origin`
+  ([[arch_api_flash#Zugriffsschutz]]); Reihenfolge: `_VersionHeaders` →
+  `_LocalOnly` → App.
 - **OpenAPI:** Die `info.description` der App verweist auf [[howto_api]], den
   Handshake (`?version=<known>`) und darauf, dass [[spec_rest]] verbindlich
   ist.
@@ -98,8 +101,9 @@ Alle Fehler gehen durch Handler, die das Fehlerformat aus
 | Quelle | Antwort |
 |---|---|
 | `ApiError` (eigene Prüfungen: Regex, Level, Quelle, Zeitpunkt, Ganzzahl, Sitzung, fehlendes `project`) | Status und Code aus dem Fehler |
-| `ProjectError` (Projekt- und Verbindungsverwaltung, `errors.py`) | 400 `invalid_param`, 404 `not_found`, 409 `name_taken`, `id_taken`, `port_released`, `device_owned` und `system_project` (außerdem `no_port_configured` und `port_not_connected`, beide 409); `details` des Fehlers (`mac`, `projects` und `held_by` bei `device_owned`) landen als zusätzliche Felder im `error`-Objekt |
-| `LinkError` | 409 für `port_not_connected`, `no_port_configured` und `port_released`, 404 für `not_found` (Projekt wurde gelöscht), sonst 500 `internal` |
+| `ProjectError` (Projekt- und Verbindungsverwaltung, `errors.py`) | 400 `invalid_param`, 404 `not_found`, 409 `name_taken`, `id_taken`, `port_released`, `device_owned` und `system_project` (außerdem `no_port_configured`, `port_not_connected`, `port_flashing` und `flash_running`, alle 409; 503 `esptool_missing`); `details` des Fehlers (`mac`, `projects` und `held_by` bei `device_owned`) landen als zusätzliche Felder im `error`-Objekt |
+| `LinkError` | 409 für `port_not_connected`, `no_port_configured`, `port_released` und `port_flashing`, 404 für `not_found` (Projekt wurde gelöscht), sonst 500 `internal` |
+| Zugriffsschutz (`_LocalOnly`) | 403 `forbidden`, bevor ein Endpunkt läuft |
 | `RequestValidationError` (FastAPI/Pydantic) | 400 `invalid_param` mit zusammengesetzter Meldung |
 | Starlette-`HTTPException` | 404 `not_found`; ab 500 `internal`; jeder andere Status (z. B. 405) bleibt erhalten, Code `invalid_param` |
 | unerwartete Ausnahme | 500 `internal` |
@@ -127,9 +131,10 @@ Projekt:
   nicht.
 - Jeder Wartende (`wait`, WebSocket) hat einen `Subscriber` mit Projekt-`id`,
   einem `asyncio.Event` und — für den WebSocket — einer kleinen Warteschlange
-  für Nicht-Zeilen-Ereignisse (`status`, `cleared`, `lines_moved`,
+  für Nicht-Zeilen-Ereignisse (`status`, `flash`, `cleared`, `lines_moved`,
   `project_deleted`; höchstens 100, darüber fallen nur die ältesten
-  `status`-Einträge weg — `cleared`, `lines_moved` und `project_deleted` nie). Das
+  `status`- bzw. `flash`-Einträge weg — `cleared`, `lines_moved` und
+  `project_deleted` nie). Das
   Ereignis **weckt** nur; die Zeilen selbst kommen nicht über den Hub.
 - **Ereignis-Grenze:** Jedes Nicht-Zeilen-Ereignis legt der Hub im
   veröffentlichenden Thread zusammen mit der damaligen `last_id` ab. Der
@@ -164,7 +169,8 @@ eigenen Timeout weiter (s. [[todo]]).
    Ereignisse ab und wartet auf das nächste.
 3. Je Ereignis aus der Warteschlange sendet er zuerst die Zeilen bis zu dessen
    Grenze ([[#Hub und Wartende]]), dann die Nachricht: `status`, `cleared`
-   (der Cursor bleibt — die `id`s steigen global weiter), `lines_moved`
+   (der Cursor bleibt — die `id`s steigen global weiter), `flash` (Stand eines
+   Daemon-Flashs, [[arch_api_flash]]), `lines_moved`
    (nur im Strom von `Unknown`: `port`, `to`, `first_id`, `last_id`, `count`;
    die Verbindung bleibt offen) oder
    `project_deleted` mit anschließendem Close 1000; der Payload des Ereignisses
@@ -195,8 +201,9 @@ eigenen Timeout weiter (s. [[todo]]).
       anmeldet, sieht `closing` sofort.
    2. `Hub.drained(3 s)` wartet, bis keine Subscription mehr offen ist;
       sonst bleibt es bei einer Warnung im Log.
-   3. `manager.stop()` stoppt alle Links; alle Ports sind zu, auch während
-      einer Freigabe.
+   3. `manager.stop()` bricht laufende Daemon-Flashs ab (kurz wartend,
+      [[arch_api_flash#Jobs]]) und stoppt dann alle Links; alle
+      Ports sind zu, auch während einer Freigabe.
    4. Der `on_shutdown`-Hook wird aufgerufen.
 
 `serve` setzt als Hook `stop_server`: Er setzt `server.should_exit` des
@@ -244,7 +251,7 @@ Befehl ein dünner Client.
 - **Exit-Codes:** `main` bildet `Unreachable` auf 3, `ApiError` auf 4 (ein
   `ApiError` mit Code `device_owned` auf 5, `EXIT_DEVICE_OWNED`, mit einer
   Meldung, die die Projekte des Boards und die MAC nennt),
-  Strg+C auf 4 und `BrokenPipeError` auf 0 ab (stdout wird dann auf
+  Strg+C auf 4 (bei `esp-flash` auf 130) und `BrokenPipeError` auf 0 ab (stdout wird dann auf
   `devnull` gelegt, damit beim Beenden keine Folgefehler entstehen). Der
   eigene Parser (`CliParser`) beendet Parameterfehler mit 4 statt mit
   argparse' 2, das bei `wait` „Fehlschlag“ bedeutet.
@@ -348,6 +355,11 @@ Befehl ein dünner Client.
   erfolgreicher Freigabe — Marker `flash end rc=<code>` (an die Projekt-`id`)
   und `acquire` mit dem Port der Antwort im Body. Bei Strg+C
   bekommt COMMAND 5 s Zeit, sich zu beenden, dann wird er beendet.
+- **`esp-flash`:** dünner Client von `POST /api/flash` und
+  `GET /api/flash/{job}` mit Fortschrittszeile auf stderr und eigenem Exit 130
+  bei Strg+C; Einzelheiten in [[arch_api_flash#CLI esp-flash]]. Er nutzt die
+  Projektwahl von `flash` (`_release_project`) und kennt keinen lokalen
+  Rückfall.
 - **`serve`:** öffnet den Store, richtet die Projekte nach `--project`,
   `--port` und `--baud` ein (`_prepare_projects`: Projekt bei Bedarf anlegen,
   Port/Baud setzen, bei mehreren Projekten ohne `--project` ein Fehler,

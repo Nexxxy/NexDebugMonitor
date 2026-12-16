@@ -298,7 +298,8 @@ Clients setzen ihr Lese-Timeout auf mindestens 30 s.
   (englisch, nicht Teil des Vertrags).
 
 **Fehler:** 400 `invalid_param` (`port` fehlt), 404 `not_found` (keine
-Verbindung für diesen Port), 409 `port_released` (Verbindung freigegeben)
+Verbindung für diesen Port), 409 `port_released` (Verbindung freigegeben),
+409 `port_flashing` (der Daemon flasht den Port, [[spec_rest_flash]])
 
 ## `POST /api/connections/assign`
 
@@ -327,7 +328,8 @@ Skripte).
 
 **Fehler:** 400 `invalid_param`, 404 `not_found` (Port oder Projekt),
 409 `device_owned`, 409 `port_released` (Neu-Öffnen bei freigegebener
-Verbindung)
+Verbindung), 409 `port_flashing` (der Daemon flasht den Port,
+[[spec_rest_flash]])
 
 ## `POST /api/connections/dismiss`
 

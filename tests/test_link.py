@@ -11,6 +11,7 @@ from dbgmon.identify import IdentifyError, IdentifyResult
 from dbgmon.link import (
     CONNECTED,
     CONNECTING,
+    FLASHING,
     IDENTIFYING,
     NO_PORT,
     RELEASED,
@@ -441,6 +442,205 @@ def test_identify_refused_when_released_or_without_port(make_link, factory: Fake
     with pytest.raises(LinkError) as ei:
         link.identify(reader, 1).result(2)
     assert ei.value.code == "no_port_configured"
+
+
+# ---------------------------------------------------------------- Flashen
+
+
+class FlakyFactory:
+    """Serial-Fabrik, deren nächste ``fail_next`` Öffnungen mit „Access is denied“ scheitern."""
+
+    def __init__(self, inner: FakeFactory) -> None:
+        self.inner = inner
+        self.fail_next = 0
+        self.denied = 0
+
+    def __call__(self, port: str, baud: int):
+        if self.fail_next > 0:
+            self.fail_next -= 1
+            self.denied += 1
+            raise serial.SerialException(
+                f"could not open port '{port}': PermissionError(13, 'Access is denied.')"
+            )
+        return self.inner(port, baud)
+
+
+def _flashing(make_link, rec: Recorder, **kw) -> Link:
+    link = make_link(**kw)
+    wait_until(lambda: link.status().state == CONNECTED)
+    link.flash_begin("Flash started").result(2)
+    return link
+
+
+def test_flash_begin_closes_port_and_sets_flashing(make_link, rec: Recorder, factory: FakeFactory) -> None:
+    link = make_link()
+    wait_until(lambda: link.status().state == CONNECTED)
+    ser = factory.current
+    assert link.flash_begin("Flash started").result(2) is None
+    assert not ser.is_open  # Port ist zu, sobald die Antwort da ist
+    st = link.status()
+    assert st.state == FLASHING and st.open_port is None and st.port == "COM3"
+    assert st.lease_remaining_s is None and st.last_error is None
+    # der Wechsel nach flashing meldet nur den Status, ohne eigene Zeile (leerer Text)
+    assert rec.events[-2:] == [("Flash started", "info", False), ("", "info", True)]
+    assert rec.closed == 1
+
+
+def test_send_and_reset_fail_immediately_while_flashing(make_link, rec: Recorder) -> None:
+    link = _flashing(make_link, rec)
+    for cmd in (lambda: link.send(b"x"), link.reset):
+        fut = cmd()
+        assert fut.done()  # ohne Queue
+        with pytest.raises(LinkError) as ei:
+            fut.result(0)
+        assert ei.value.code == "port_not_connected"
+        assert ei.value.message == "Port COM3 is not connected (state: flashing)"
+
+
+def test_commands_refused_while_flashing(make_link, rec: Recorder, factory: FakeFactory) -> None:
+    link = _flashing(make_link, rec)
+    reader = FakeReader([link], factory)
+    reader.go.set()
+    cmds = {
+        "release": lambda: link.release(60),
+        "release_port": lambda: link.release(60, "com3"),
+        "acquire": link.acquire,
+        "identify": lambda: link.identify(reader, 1),
+        "configure": lambda: link.configure("COM5", 9600),
+        "configure_baud": lambda: link.configure(baud=9600),
+        "drop_port": link.drop_port,
+        "drop_port_refuse": lambda: link.drop_port(refuse_released=True),
+        "flash_begin": link.flash_begin,
+    }
+    for name, cmd in cmds.items():
+        with pytest.raises(LinkError) as ei:
+            cmd().result(2)
+        assert ei.value.code == "port_flashing", name
+        assert ei.value.message == "Port COM3 is being flashed"
+    # Freigabe für einen anderen Port betrifft diesen Link nicht
+    assert link.release(60, "COM4").result(2) is False
+    st = link.status()
+    assert st.state == FLASHING and st.port == "COM3" and st.baud == 115200
+    assert reader.calls == [] and len(factory.opened) == 1
+
+
+def test_no_open_and_no_presence_check_while_flashing(
+    make_link, rec: Recorder, factory: FakeFactory, present: list[str], monkeypatch
+) -> None:
+    monkeypatch.setattr(link_mod, "PRESENCE_INTERVAL_S", 0.05)
+    calls: list[int] = []
+
+    def lister() -> list[str]:
+        calls.append(0)
+        return list(present)
+
+    link = _flashing(make_link, rec, port_lister=lister)
+    attempts, listed = factory.attempts, len(calls)
+    present.remove("COM3")  # natives USB meldet sich beim Flashen neu an
+    threading.Event().wait(0.3)  # retry_interval 0.05
+    assert factory.attempts == attempts and len(calls) == listed
+    assert rec.vanished == 0 and link.status().state == FLASHING
+
+
+def test_flash_begin_from_connecting_stops_retrying(make_link, rec: Recorder, factory: FakeFactory) -> None:
+    factory.fail = serial.SerialException("could not open port 'COM3'")
+    link = make_link()
+    wait_until(lambda: factory.attempts >= 2)
+    link.flash_begin().result(2)
+    st = link.status()
+    assert st.state == FLASHING and st.last_error is None
+    attempts = factory.attempts
+    threading.Event().wait(0.3)
+    assert factory.attempts == attempts
+
+
+def test_flash_end_reopens_and_pulses_reset(make_link, rec: Recorder, factory: FakeFactory) -> None:
+    link = _flashing(make_link, rec)
+    st = link.flash_end(pulse_reset=True).result(3)
+    assert st.state == CONNECTED and st.open_port == "COM3" and st.last_error is None
+    assert len(factory.opened) == 2 and factory.current.is_open
+    assert factory.current.signal_log == [("dtr", False), ("rts", True), ("rts", False)]
+    # nach und aus flashing still (leerer Text), danach das normale Öffnen
+    assert rec.texts()[-4:] == [
+        "", "", "State connected: COM3 opened at 115200 baud", "Reset after flashing (RTS 100 ms)",
+    ]
+    assert not any(t.startswith(("State flashing", "State connecting")) for t in rec.texts())
+    # danach normales Verhalten
+    assert link.send(b"x").result(2) == 1
+    factory.current.inject(b"boot")
+    wait_until(lambda: bytes(rec.data) == b"boot")
+
+
+def test_flash_end_without_reset(make_link, rec: Recorder, factory: FakeFactory) -> None:
+    link = _flashing(make_link, rec)
+    assert link.flash_end(pulse_reset=False).result(3).state == CONNECTED
+    assert factory.current.signal_log == []
+    assert not any("Reset" in t for t in rec.texts())
+
+
+def test_flash_end_retries_open_after_access_denied(
+    make_link, rec: Recorder, factory: FakeFactory
+) -> None:
+    flaky = FlakyFactory(factory)
+    link = _flashing(make_link, rec, serial_factory=flaky)
+    flaky.fail_next = 2  # Windows: direkt nach esptool noch belegt
+    st = link.flash_end(pulse_reset=True).result(3)
+    assert st.state == CONNECTED and st.last_error is None
+    assert flaky.denied == 2 and len(factory.opened) == 2
+    assert factory.current.signal_log == [("dtr", False), ("rts", True), ("rts", False)]
+    assert not any("Cannot open port" in t for t in rec.texts())  # kurze Wiederholung ist still
+    assert rec.vanished == 0
+
+
+def test_flash_end_open_fails_then_normal_reconnect(make_link, rec: Recorder, factory: FakeFactory) -> None:
+    link = _flashing(make_link, rec)
+    factory.fail = PermissionError(13, "Access is denied")
+    attempts = factory.attempts
+    st = link.flash_end(pulse_reset=True, reopen_timeout_s=0.3).result(3)
+    assert st.state == CONNECTING and "Access is denied" in st.last_error
+    assert factory.attempts - attempts >= 2  # mehrfach versucht
+    assert sum("Cannot open port" in t for t in rec.texts()) == 1
+    # normales Wiederverbinden; der Puls entfällt
+    factory.fail = None
+    wait_until(lambda: link.status().state == CONNECTED)
+    assert factory.current.signal_log == []
+    assert link.status().last_error is None
+
+
+def test_flash_end_outside_flashing_is_internal_error(make_link) -> None:
+    link = make_link()
+    wait_until(lambda: link.status().state == CONNECTED)
+    with pytest.raises(LinkError) as ei:
+        link.flash_end(pulse_reset=True).result(2)
+    assert ei.value.code == "internal"
+    assert link.status().state == CONNECTED
+
+
+def test_flash_begin_refused_when_released_or_without_port(make_link) -> None:
+    link = make_link()
+    wait_until(lambda: link.status().state == CONNECTED)
+    link.release(60).result(2)
+    with pytest.raises(LinkError) as ei:
+        link.flash_begin().result(2)
+    assert ei.value.code == "port_released"
+    assert link.status().state == RELEASED
+    link.drop_port().result(2)
+    with pytest.raises(LinkError) as ei:
+        link.flash_begin().result(2)
+    assert ei.value.code == "no_port_configured"
+    assert link.status().state == NO_PORT
+
+
+def test_stop_while_flashing(make_link, rec: Recorder, factory: FakeFactory) -> None:
+    link = _flashing(make_link, rec)
+    worker = link._thread
+    assert worker is not None
+    link.stop(timeout=2)
+    assert not worker.is_alive()
+    assert len(factory.opened) == 1 and not factory.current.is_open
+    with pytest.raises(LinkError) as ei:
+        link.flash_end(pulse_reset=True).result(1)
+    assert ei.value.code == "internal"
 
 
 # ---------------------------------------------------------------- Port-Präsenz

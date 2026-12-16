@@ -30,12 +30,13 @@ folgen der neuen `id`.
 | `PortLister`, `system_ports()` | liefert die Namen der Ports, die das System gerade kennt (`serial.tools.list_ports`); austauschbar |
 | `LinkListener` | Protokoll der Rückrufe: `link_opened`, `link_closed`, `link_data`, `link_idle`, `link_event`, `link_port_vanished` |
 | `LinkStatus` | unveränderlicher Schnappschuss des Zustands für Leser anderer Threads |
-| `LinkError` | Fehler einer Operation mit API-Fehlercode (`port_not_connected`, `no_port_configured`, `port_released`, `internal`) |
+| `LinkError` | Fehler einer Operation mit API-Fehlercode (`port_not_connected`, `no_port_configured`, `port_released`, `port_flashing`, `internal`) |
 
 ## Worker-Thread und Kommandos
 
 Ein einziger Worker-Thread (`dbgmon-link`) besitzt das Serial-Objekt.
-`release`, `acquire`, `configure`, `drop_port`, `identify`, `send`, `reset` und
+`release`, `acquire`, `configure`, `drop_port`, `identify`, `flash_begin`,
+`flash_end`, `send`, `reset` und
 `stop` anderer Threads laufen als Kommando über eine Queue; jeder Aufruf
 liefert ein `concurrent.futures.Future`. Dadurch greifen nie zwei Threads
 gleichzeitig auf den Port zu, und `release` antwortet erst, wenn der Port
@@ -48,8 +49,8 @@ Die Schleife des Workers:
   `link_data`, nach jedem Durchlauf folgt `link_idle`. Ein Kommando wartet
   also höchstens ein Lese-Timeout.
 - **Port zu:** auf ein Kommando warten, höchstens bis zum nächsten
-  Öffnungsversuch bzw. bis zum Ende des Lease. Ohne konfigurierten Port wartet
-  der Worker unbegrenzt auf ein Kommando.
+  Öffnungsversuch bzw. bis zum Ende des Lease. Ohne konfigurierten Port und im
+  Zustand `flashing` wartet der Worker unbegrenzt auf ein Kommando.
 
 Die Statusfelder (Zustand, Port, Baudrate, Lease, letzter Fehler) liegen
 unter einer Sperre, damit andere Threads über `status()` einen konsistenten
@@ -77,6 +78,9 @@ API markiert ihn in `/api/ports` als `in_use`).
 | `drop_port` mit `refuse_released` | im Zustand `released` keine Änderung, `LinkError port_released`; die Prüfung läuft im Worker-Thread, ein gleichzeitiges `release` kann also nicht dazwischenkommen |
 | `identify` | Port schließen (`link_closed`), Zustand `identifying`, der Leser läuft im Worker-Thread, danach `connecting` und sofort ein Öffnungsversuch — auch wenn das Lesen scheitert; `last_error` leer. Im Zustand `released` `LinkError port_released`, ohne Port `no_port_configured` |
 | `send`/`reset` im Zustand `identifying` | sofort `LinkError port_not_connected`, ohne hinter dem Lesen zu warten; andere Kommandos warten, bis der Leser fertig ist |
+| `flash_begin` | Port schließen (`link_closed`), `last_error` leer, Zustand `flashing` ([[#Flashen durch den Daemon]]); ohne Port `no_port_configured`, im Zustand `released` `port_released`, in `flashing` `port_flashing` |
+| `flash_end` | Zustand `connecting`, Öffnen wiederholen, bei Erfolg `connected` und auf Wunsch der RTS-Puls; nur in `flashing` gültig, sonst `LinkError internal` |
+| Kommandos im Zustand `flashing` | `send`/`reset` sofort `port_not_connected`; `release`, `acquire`, `identify`, `configure` und `drop_port` `port_flashing`; `stop` geht immer |
 | `stop` | Schleife beenden, Port schließen; noch offene Futures enden mit `LinkError internal` |
 
 `release` ist auch im Zustand `connecting` möglich (es gibt dann nur nichts
@@ -136,12 +140,45 @@ beenden den Worker-Thread nicht.
 | `link_data` | Bytes in den Parser, fertige Zeilen ans Routing-Ziel |
 | `link_idle` | Teilzeilen-Timeout des Parsers und die Fristen des Puffers prüfen |
 | `link_closed` | angefangene Zeile als Teilzeile abschließen, Puffer schreiben |
-| `link_event` | `system`-Zeile (Level `info` oder `warn`) ans Routing-Ziel; bei Zustandswechsel zusätzlich Status melden |
+| `link_event` | `system`-Zeile (Level `info` oder `warn`) ans Routing-Ziel; bei Zustandswechsel zusätzlich Status melden; mit leerem Text nur der Status (Wechsel nach und aus `flashing`), keine Zeile |
 | `link_port_vanished` | Identität und Zuordnung zurücksetzen ([[arch_verbindung_geraete#Identität]]) |
 
 Die `system`-Zeilen sind der Text der Zustandswechsel („State
 connected: COM3 opened at 115200 baud“, „Cannot open port COM3: …“,
 „State connecting: release expired“ u. a.).
+
+## Flashen durch den Daemon
+
+Der Daemon flasht ESP-Boards selbst ([[arch_api_flash]]); der Link stellt dafür
+den Zustand `flashing` bereit. Er flasht nicht selbst — das läuft außerhalb im
+Job-Thread und im Kindprozess —, der Worker-Thread **blockiert** also nicht und
+nimmt weiter Kommandos an.
+
+- **`flash_begin`:** schließt den Port und wechselt nach `flashing`. Der Wechsel
+  meldet nur den Status, es entsteht keine „State …“-Zeile (`quiet`).
+- **Während `flashing`:** Der Link öffnet nichts, versucht nichts erneut und
+  prüft die Präsenz nicht — natives USB meldet sich beim Flashen neu an.
+  Die Ablehnungen stehen in der Zustandstabelle ([[#Zustände und Übergänge]]).
+- **`flash_end(pulse_reset, reopen_timeout_s, baud)`:** wechselt (wieder ohne
+  Zeile) nach `connecting` und versucht das Öffnen bis zu 2 s lang alle 150 ms
+  (Windows meldet direkt nach dem Schließen durch `esptool` teils „Access is
+  denied“). Die Baudrate `baud` ist die des neuen Eigentümers der Verbindung
+  (zugeordnetes Projekt, sonst Baudrate-Regel des Managers); sie gilt schon
+  beim Öffnen, damit die Startausgabe nach dem Puls nicht durch ein zweites
+  Öffnen verloren geht. Gelingt das Öffnen, gilt der normale Übergang nach
+  `connected`, und bei `pulse_reset` folgt der RTS-Puls (wie `reset`, Zeile
+  „Reset after flashing (RTS 100 ms)“). Scheitert der Puls, steht eine Warnzeile
+  „Reset after flashing failed: …“. Gelingt das Öffnen nicht, bleibt der Link in
+  `connecting` und verbindet wie nach jedem gescheiterten Öffnen neu — **ohne**
+  Puls.
+- **`--after`-Modus** (`flash.after_mode`): Der Kindprozess lässt den Chip mit
+  `--after no-reset` im Download-Modus; der Puls des Daemons startet die
+  Firmware, sodass die Startausgabe vollständig im Log steht. Bei nativem
+  USB-OTG von Espressif (USB-VID `0x303A`, nicht die USB-Serial-JTAG-PID
+  `0x1001`) genügt der Puls nicht: Dort nimmt der Daemon `--after hard-reset`
+  und pulst nicht; erste Startzeilen können fehlen. Das ist eine Annahme, nicht
+  mit Hardware geprüft. URL-Ports und nicht ermittelbare Ports bekommen
+  `no-reset`.
 
 ## Board identifizieren
 

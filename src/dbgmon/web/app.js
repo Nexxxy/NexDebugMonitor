@@ -38,6 +38,12 @@
  * {"type":"lines_moved"} (nur im Strom von Unknown) nimmt die verschobenen Zeilen aus der
  * Ansicht.
  *
+ * Flashen über den Daemon (spec_rest_flash): nur Fortschritt, kein Flash-Dialog. Der Balken
+ * steht inline in der system-Zeile „Flash started …“ (FlashJob.start_line_id) hinter ihrem
+ * Text – kein weiteres UI-Element. Quellen: WS-Nachricht {"type":"flash"}, Project.flash
+ * (laufender Job) und beim Laden GET /api/flash?project=… (auch der letzte abgeschlossene
+ * Job). Zustand flashing: Send, Reset, Release, Acquire und Port-/Baud-Änderung gesperrt.
+ *
  * Beenden: „Daemon beenden“ sendet POST /api/shutdown. Nach der Antwort oder der
  * WebSocket-Nachricht {"type":"shutdown"} gilt der Daemon als beendet: kein
  * automatisches Neuverbinden mehr, API-Knöpfe gesperrt, bis „Erneut verbinden“
@@ -62,6 +68,7 @@
   const RELEASE_TIMEOUT_MS = 45000; // release mit project kann vorher identifizieren (spec_rest_port)
   const DEFAULT_BAUD = 115200;
   const LABEL_MAX = 40; // Länge eines Geräte-Labels
+  const FLASH_JOBS_MAX = 50; // so viele FlashJobs merkt sich die UI (Balken in den Flash-Zeilen)
 
   const LEVELS = ['debug', 'info', 'warn', 'error', 'raw'];
   const SOURCES = ['device', 'host', 'system'];
@@ -70,13 +77,26 @@
     standby: 'standby',
     connecting: 'connecting …',
     identifying: 'identifying …',
+    flashing: 'flashing …',
     released: 'released',
     no_port: 'no port',
   };
   // Zustand auch ohne Farbe lesbar; standby: Port offen, aber das Board gehört gerade einem
   // anderen Projekt bzw. keinem, während mehrere Projekte den Port eintragen (nur
-  // Projekt-Sicht, nicht grün)
-  const STATE_SYMBOL = { connected: '●', standby: '◎', connecting: '◐', identifying: '◌', released: '○', no_port: '–' };
+  // Projekt-Sicht, nicht grün); flashing: der Daemon flasht den Port (esptool)
+  const STATE_SYMBOL = {
+    connected: '●',
+    standby: '◎',
+    connecting: '◐',
+    identifying: '◌',
+    flashing: '↯',
+    released: '○',
+    no_port: '–',
+  };
+  // Rangfolge eines FlashJobs: ein älterer Stand (z. B. eine GET-Antwort, die von
+  // WS-Nachrichten überholt wurde) überschreibt keinen neueren
+  const FLASH_STATE_RANK = { running: 0, done: 1, failed: 1 };
+  const FLASH_PHASE_RANK = { preparing: 0, writing: 1, verifying: 2, finished: 3 };
   const SYSTEM_SYMBOL = '⚙'; // System-Projekt Unknown in der Auswahl
   const REASON_LABEL = {
     connect: 'port opened',
@@ -175,6 +195,9 @@
     released: null, // letzte eigene Freigabe: { pid, port } – acquire mit diesem Port
     detect: null, // offenes Popup „Running ESP32 detected“: { port, phase, busy }
     movedReload: null, // Timer: Ansicht nach lines_moved neu laden
+    // FlashJobs nach start_line_id (Zeilen-ids sind global, daher über Projektwechsel hinweg
+    // gültig); makeRow hängt den Balken an die passende Zeile, auch nach jedem Neuaufbau
+    flashJobs: new Map(),
     history: [],
     historyPos: -1,
   };
@@ -361,6 +384,9 @@
       const { owners, mac } = ownedBy(e);
       return `${mac ? `Board ${mac}` : 'The board on this port'} is registered for ${owners} (device_owned).`;
     }
+    if (e && (e.code === 'port_flashing' || e.code === 'flash_running')) {
+      return `The daemon is flashing this port right now – try again once the flash has finished (${e.code}).`;
+    }
     const code = e && e.code && !['network', 'http', 'timeout'].includes(e.code) ? ` (${e.code})` : '';
     return `${e && e.message ? e.message : String(e)}${code}`;
   }
@@ -461,7 +487,114 @@
       el('span', 'c-ms', line.device_ms === null || line.device_ms === undefined ? '' : String(line.device_ms)),
       text,
     );
+    // Zeile „Flash started …“ eines bekannten Jobs: Fortschrittsbalken inline dahinter
+    if (line.source === 'system') {
+      const job = S.flashJobs.get(line.id);
+      if (job) renderFlashBar(text, job);
+    }
     return row;
+  }
+
+  // ---------------------------------------------------------------- Flash-Fortschritt (inline)
+
+  /** Anzeige eines FlashJobs: Klasse, Füllung (0–100, null = unbestimmt) und Text dahinter. */
+  function flashView(job) {
+    const pct = Math.min(100, Math.max(0, Math.round(Number(job.percent) || 0)));
+    if (job.state === 'done') return { cls: 'done', percent: 100, label: '100 %' };
+    if (job.state === 'failed') return { cls: 'failed', percent: pct, label: `${pct} % · failed` };
+    if (job.phase === 'preparing') {
+      // Verbinden/Löschen ohne Fortschritt: Balken unbestimmt (animiert)
+      return pct > 0
+        ? { cls: 'running', percent: pct, label: `${pct} % · connecting …` }
+        : { cls: 'busy', percent: null, label: 'connecting …' };
+    }
+    if (job.phase === 'verifying') return { cls: 'running', percent: pct, label: `${pct} % · verifying …` };
+    const n = Number(job.file_count) || 0;
+    const i = Number(job.file_index) || 0;
+    return { cls: 'running', percent: pct, label: n > 0 && i > 0 ? `${pct} % · file ${i}/${n}` : `${pct} %` };
+  }
+
+  /** Balken in der Textzelle einer Flash-Zeile anlegen bzw. auf den Stand von ``job`` setzen. */
+  function renderFlashBar(text, job) {
+    let bar = text.querySelector('.flash-bar');
+    if (!bar) {
+      bar = el('span', 'flash-bar');
+      bar.setAttribute('role', 'progressbar');
+      bar.setAttribute('aria-valuemin', '0');
+      bar.setAttribute('aria-valuemax', '100');
+      const track = el('span', 'flash-track');
+      track.append(el('span', 'flash-fill'));
+      bar.append(track, el('span', 'flash-label'));
+      text.append(bar);
+    }
+    const v = flashView(job);
+    bar.className = `flash-bar flash-${v.cls}`;
+    bar.querySelector('.flash-fill').style.width = v.percent === null ? '' : `${v.percent}%`;
+    bar.querySelector('.flash-label').textContent = v.label;
+    if (v.percent === null) bar.removeAttribute('aria-valuenow');
+    else bar.setAttribute('aria-valuenow', String(v.percent));
+    let title = `Flash job ${job.id || '?'}${job.port ? ` on ${job.port}` : ''}`;
+    if (job.bytes_total) title += ` · ${job.bytes_done ?? 0} of ${job.bytes_total} bytes`;
+    if (job.state === 'failed' && job.error) title += ` · ${job.error}`;
+    bar.title = title;
+  }
+
+  /** Ist ``job`` ein älterer Stand desselben Jobs als ``known``? */
+  function staleFlash(known, job) {
+    if (!known || known.id !== job.id) return false;
+    const rank = (j) => [FLASH_STATE_RANK[j.state] ?? 0, FLASH_PHASE_RANK[j.phase] ?? 0, Number(j.percent) || 0];
+    const a = rank(known);
+    const b = rank(job);
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return b[i] < a[i];
+    }
+    return false;
+  }
+
+  /** Geladene Zeile mit dieser id in der aktuellen Ansicht (ids aufsteigend), sonst null. */
+  function shownLine(id) {
+    for (let i = S.shown.length - 1; i >= 0; i -= 1) {
+      const line = S.shown[i];
+      if (line.id === id) return line;
+      if (line.id < id) break;
+    }
+    return null;
+  }
+
+  /**
+   * FlashJob übernehmen (WS „flash“, Project.flash, GET /api/flash): merken und nur die eine
+   * Zeile „Flash started …“ aktualisieren. Ist sie noch nicht da (Ereignis vor der Zeile) oder
+   * nicht geladen, setzt makeRow den Balken beim Einfügen; eine ausgefilterte Zeile trägt ihn
+   * verborgen mit.
+   */
+  function onFlash(job) {
+    if (!job || typeof job !== 'object') return;
+    const key = Number(job.start_line_id);
+    if (job.start_line_id === null || job.start_line_id === undefined || !Number.isFinite(key)) return;
+    if (staleFlash(S.flashJobs.get(key), job)) return;
+    S.flashJobs.delete(key); // Einfügereihenfolge = Alter, für das Kappen
+    S.flashJobs.set(key, job);
+    while (S.flashJobs.size > FLASH_JOBS_MAX) S.flashJobs.delete(S.flashJobs.keys().next().value);
+    const line = shownLine(key);
+    if (line && line.$row) {
+      const text = line.$row.querySelector('.c-text');
+      if (text) renderFlashBar(text, job);
+    }
+  }
+
+  /**
+   * Laufenden bzw. letzten Job des Projekts holen (GET /api/flash?project=…). Fehler – etwa 404
+   * bei einem älteren Daemon ohne diesen Endpunkt – werden still ignoriert.
+   */
+  async function loadFlashJob(pid = S.projectId) {
+    if (!pid || S.stopped) return;
+    let data;
+    try {
+      data = await api('GET', pq('/api/flash', pid));
+    } catch {
+      return;
+    }
+    if (data && data.job) onFlash(data.job);
   }
 
   function makeSeparator(line) {
@@ -1083,7 +1216,10 @@
     if (d) {
       if (d.busy) return;
       const conn = connectionOf(d.port);
-      if (conn && conn.needs_assignment) return;
+      if (conn && conn.needs_assignment) {
+        renderDetect(); // Zustand der Verbindung (z. B. flashing) sperrt Select/Autodetect
+        return;
+      }
       closeDetect();
     }
     if (dom.dialog.open) return; // Projekt-Dialog offen: beim nächsten Abfragen
@@ -1137,8 +1273,15 @@
     dom.ddWait.hidden = !d.busy || !dom.ddWait.textContent;
     dom.ddProject.disabled = d.busy;
     dom.ddAbort.disabled = d.busy;
-    dom.ddAutodetect.disabled = d.busy;
-    dom.ddSelect.disabled = d.busy || !dom.ddProject.value;
+    // flashing: der Daemon flasht diesen Port – identify/assign wären 409 port_flashing
+    const conn = connectionOf(d.port);
+    const flashing = Boolean(conn && conn.state === 'flashing');
+    dom.ddAutodetect.disabled = d.busy || flashing;
+    dom.ddSelect.disabled = d.busy || flashing || !dom.ddProject.value;
+    for (const b of [dom.ddAutodetect, dom.ddSelect]) {
+      if (b.dataset.title === undefined) b.dataset.title = b.title; // Tooltip aus index.html
+      b.title = flashing ? 'The daemon is flashing this port right now – try again once it is done' : b.dataset.title;
+    }
   }
 
   function setDetectBusy(busy, text = '') {
@@ -1697,9 +1840,15 @@
     }
     tickLease();
 
+    if (st.flash) onFlash(st.flash); // laufender Job: Balken auch nach einem Neuladen
+    // Flash zu Ende, während der Strom das Ende nicht lieferte (z. B. Neuverbinden): Endstand holen
+    if (prev && prev.id === st.id && prev.state === 'flashing' && st.state !== 'flashing') loadFlashJob(st.id);
+
     if (st.state === 'standby') {
       dom.btnReset.title = dom.btnSend.title =
         'Standby: the board on this port is assigned to another project, or to none while several projects use the port – no send/reset';
+    } else if (st.state === 'flashing') {
+      dom.btnReset.title = dom.btnSend.title = 'Flashing: the daemon is flashing this port – no send/reset until it is done';
     } else {
       dom.btnReset.title = st.state === 'connected' ? 'Reset the board via RTS' : 'only with a connected port';
       dom.btnSend.title = '';
@@ -1749,6 +1898,13 @@
     // standby: Port offen, aber das Board ist einem anderen Projekt zugeordnet bzw. keinem,
     // während mehrere Projekte den Port eintragen (send/reset wären 409)
     if (st && st.state === 'standby') dom.btnSend.disabled = true;
+    // flashing: der Daemon flasht den Port (esptool) – Send/Reset wären 409 port_not_connected,
+    // Release, Acquire und Port-/Baud-Änderung 409 port_flashing
+    if (st && st.state === 'flashing') {
+      for (const c of [dom.btnSend, dom.btnReset, dom.btnRelease, dom.btnAcquire, dom.portSel, dom.baud, dom.configApply]) {
+        c.disabled = true;
+      }
+    }
     // Obfuscate: ein Marker stünde im Klartext im Verlauf – Geheimnis nie versehentlich markieren
     if (dom.obfuscate.checked) dom.btnMark.disabled = true;
     dom.btnMark.title = dom.obfuscate.checked ? MARK_TITLE_OBFUSCATED : MARK_TITLE;
@@ -2040,6 +2196,10 @@
       toast('Standby: the board on this port is not assigned to this project – nothing sent. Assign it first.', 'info');
       return;
     }
+    if (S.status && S.status.state === 'flashing') {
+      toast('The daemon is flashing this port – nothing sent. Try again once the flash has finished.', 'info');
+      return;
+    }
     const text = dom.sendInput.value;
     const eol = EOL[dom.eol.value] ?? '\r\n';
     // obfuscate: Text geht ans Board, in den Verlauf schreibt der Daemon nur "***"
@@ -2113,10 +2273,15 @@
     }
     if (p.id !== S.projectId) setSelected(p);
     const pid = p.id;
+    // laufender bzw. letzter Flash-Job (Balken in seiner Zeile); Fehler, z. B. 404 bei einem
+    // älteren Daemon, still ignorieren
+    const flash = api('GET', pq('/api/flash', pid)).catch(() => null);
     const sessions = await api('GET', pq(`/api/sessions?last=${SESSION_LIST}`, pid));
     const data = await api('GET', pq(`/api/lines?last=${INITIAL_LINES}`, pid));
+    const flashData = await flash;
     if (gen !== S.gen || pid !== S.projectId) return false;
     applySessions(sessions);
+    if (flashData && flashData.job) onFlash(flashData.job); // vor resetLive: makeRow setzt den Balken
     setStatus(p);
     // last_id ist die höchste id des Daemons; alle Zeilen des Projekts bis dahin sind in
     // data.lines (bzw. bewusst weggelassen) – der WebSocket setzt genau dahinter fort.
@@ -2198,6 +2363,8 @@
         }
         first = false;
         setStatus(msg.status);
+      } else if (msg.type === 'flash') {
+        onFlash(msg.flash); // Fortschritt: nur die Zeile „Flash started …“ wird aktualisiert
       } else if (msg.type === 'cleared') {
         onCleared();
       } else if (msg.type === 'lines_moved') {

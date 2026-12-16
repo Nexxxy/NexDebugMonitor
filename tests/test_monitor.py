@@ -12,7 +12,7 @@ from dbgmon.store import LineFilter, Store
 
 PROJECT_KEYS = {
     "id", "name", "state", "state_since", "port", "baud", "session", "last_id",
-    "lease_remaining_s", "last_error", "created", "system", "devices", "board", "board_owner",
+    "lease_remaining_s", "last_error", "created", "system", "devices", "board", "board_owner", "flash",
 }
 
 

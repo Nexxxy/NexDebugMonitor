@@ -62,9 +62,13 @@ Ausdrücklich **nicht** im Scope:
 - LAN/Telnet-Verbindungen (Backlog in [[plan]]); mehrere Projekte und
   COM-Ports gleichzeitig sind dagegen Scope.
 - Mehrere eingetragene Ports je Projekt.
-- Flashen selbst — debugMonitor gibt nur den Port frei, der Flash-Befehl
-  kommt vom Aufrufer.
-- Zugriff von anderen Rechnern: API und UI lauschen nur auf `127.0.0.1`.
+- Flashen anderer Boards als ESP-Chips und mit eigenen Werkzeugen —
+  debugMonitor gibt dafür nur den Port frei, der Flash-Befehl kommt vom
+  Aufrufer ([[spec_rest_port]]). ESP-Boards flasht der Daemon auf Wunsch
+  selbst ([[spec_rest_flash]]).
+- Zugriff von anderen Rechnern: API und UI lauschen nur auf `127.0.0.1` und
+  beantworten nur Anfragen, deren `Host` (und `Origin`) lokal ist
+  ([[spec_rest#Allgemeines]]).
 - Abgleich der Histories zwischen Rechnern: Jeder Daemon führt seine eigene
   History; gemeinsam ist nur die Projekt-`id`.
 
@@ -74,8 +78,8 @@ ist [[howto_api]]):
 - [[spec_protokoll]] — Zeilenformat, Level-Erkennung, Sitzungen
 - [[spec_rest]] — **vollständige REST-API-Referenz** (Hub mit Allgemeinem,
   Datenobjekten, Fehlercodes; die Endpunkte stehen in [[spec_rest_projekte]],
-  [[spec_rest_geraete]], [[spec_rest_zeilen]], [[spec_rest_port]] und
-  [[spec_rest_stream]])
+  [[spec_rest_geraete]], [[spec_rest_zeilen]], [[spec_rest_port]],
+  [[spec_rest_flash]] und [[spec_rest_stream]])
 - [[spec_cli]] — Kommandozeile `dbgmon` und ihre Exit-Codes (Hub mit
   Projektauswahl, Textformat, Befehlstabelle; das Verhalten der Befehle steht
   in [[spec_cli_daemon]], [[spec_cli_projekte]] und [[spec_cli_geraete]])

@@ -9,7 +9,8 @@ teil_von: spec_cli
 
 Teil der CLI-Spec ([[spec_cli]]: Projektauswahl, Projekt-Datei, Textformat,
 Befehlstabelle, Exit-Codes). Hier stehen die Befehle, die den COM-Port
-freigeben oder zurückholen (`release`, `flash`), und die Befehle rund um
+freigeben oder zurückholen (`release`, `flash`), den Flash über den Daemon
+(`esp-flash`) und die Befehle rund um
 Geräte und Verbindungen (`devices`, `device`, `identify`, `assign`), samt
 dem Verhalten bei einem Board, das nur für andere Projekte eingetragen ist (Exit 5,
 `--force-flash`, `--force`). Die Endpunkte dazu stehen in [[spec_rest_port]]
@@ -68,6 +69,57 @@ unbekannt) entstehen keine Marker.
 - Strg+C erreicht auch COMMAND; `flash` wartet kurz auf dessen Ende, beendet
   ihn sonst, schreibt den Marker und holt den Port zurück.
 
+## Flashen über den Daemon (esp-flash)
+
+`dbgmon esp-flash OFFSET FILE [OFFSET FILE …]` lässt den Daemon ein ESP-Board
+flashen (`POST /api/flash` in [[spec_rest_flash]]) und zeigt den Fortschritt.
+`flash -- COMMAND` bleibt der Weg für eigene Flash-Werkzeuge.
+
+Optionen: `--chip`, `--baud`, `--flash-mode`, `--flash-freq`, `--flash-size`
+(Werte und Standards wie im Request), `--erase-all`, `--force-flash`,
+`--port COMn` und `--json`. Die Projektwahl ist die von `flash` (`-p`,
+`DBGMON_PROJECT`, Projekt-Datei; Projekt und Port gehen mit, sobald das Projekt
+bekannt ist, sonst nur der Port); fehlen beide, endet der Befehl mit Exit 4.
+`OFFSET FILE` kommen paarweise (mindestens ein Paar, höchstens 16; sonst
+Exit 4); `FILE` macht die CLI absolut, `OFFSET` (dezimal oder `0x…`) prüft der
+Daemon. Die Werte von `--baud`, `--flash-mode`, `--flash-freq` und
+`--flash-size` prüft die CLI selbst gegen die Listen des Requests (sonst Exit
+4); `--chip` prüft nur der Daemon.
+
+- **Nur über den Daemon.** Ist er nicht erreichbar, endet der Befehl mit Exit 3
+  und einem Hinweis auf `dbgmon flash -- COMMAND` bzw. `esptool` direkt; die
+  CLI flasht nie selbst.
+- Nach der Antwort 202 fragt die CLI etwa **zweimal je Sekunde** den Job per
+  `GET /api/flash/{job}` ab, bis `state` nicht mehr `running` ist. Fällt der
+  Daemon dabei kurz weg, versucht sie es noch etwa 3 s lang erneut.
+- **Ausgabe:** Der Fortschritt steht auf stderr. An einem Terminal ist es eine
+  **überschriebene Zeile** mit Balken, z. B.
+  `Flashing COM3 [#####.....]  42 %  file 2/4  writing` (Prozent, Datei `i/n`,
+  Phase). Ohne Terminal kommt je 10-%-Schritt und je Phasenwechsel eine neue
+  Zeile, z. B. `Flashing COM3: 40 %, file 2/4, writing`. Am Ende steht das
+  Ergebnis: `Flash finished in <s> s` auf stdout bzw.
+  `Flash failed: <error> (exit code <rc>)` ohne weiteres Präfix auf stderr.
+  Mit `--json` steht auf stdout **nur** der `FlashJob` (eine Zeile, auch bei
+  Fehlschlag), keine Ergebniszeile; der Fortschritt bleibt auf stderr.
+- **Exit-Codes:** 0 Erfolg; 5 `device_owned` (wie `release` und `flash`,
+  [[#Board eines anderen Projekts]]); 4 Flash fehlgeschlagen und jeder andere
+  Fehler (ungültige Parameter, 400, 404 — auch wenn das Mitlesen 404 liefert,
+  weil der Job nicht mehr bekannt ist —, 409 wie `flash_running`,
+  `port_flashing`, `port_released`, `esptool_missing`); 3 Daemon nicht
+  erreichbar (auch wenn er beim Mitlesen länger als die Gnadenfrist wegfällt,
+  mit dem Hinweis, dass der Stand des Flashs unbekannt ist); 130 Strg+C.
+- **Strg+C** beendet nur das Mitlesen; die CLI weist darauf hin, dass der
+  Flash im Daemon weiterläuft, und endet mit Exit 130. Auch während des
+  Starts (vor der Antwort 202) endet Strg+C mit Exit 130; der Hinweis sagt dann,
+  dass der Flash im Daemon trotzdem begonnen haben kann.
+- `--force-flash` schickt `force_flash` mit — wie bei `flash` **nur nach
+  ausdrücklicher Rückfrage beim Nutzer**. Hat der Flash dadurch ein Board
+  zusätzlich eingetragen (`forced` im `FlashJob`), gibt die CLI gleich nach dem
+  Start auf stderr aus (auch mit `--json`):
+  `dbgmon: board also registered for project <name> (--force-flash)`. Anders
+  als bei `release` und `flash` nennt der Hinweis keine MAC (der `FlashJob`
+  kennt sie nicht).
+
 ## Geräte und Zuordnung
 
 Alle Befehle sind dünne Clients der Endpunkte aus [[spec_rest_geraete]]; MACs
@@ -120,18 +172,19 @@ anderer Baudrate kommt hinzu).
 ## Board eines anderen Projekts
 
 Antwortet der Daemon mit 409 `device_owned` (das Board ist nur für andere
-Projekte eingetragen; bei `release`, `flash`, `assign` und `device set`),
-endet der Befehl mit Exit 5. Die Meldung nennt alle Projekte des Boards und
-die MAC; bei `release` und `flash` (dort startet COMMAND nicht) sagt sie
+Projekte eingetragen; bei `release`, `flash`, `esp-flash`, `assign` und
+`device set`), endet der Befehl mit Exit 5. Die Meldung nennt alle Projekte des
+Boards und die MAC; bei `release`, `flash` (dort startet COMMAND nicht) und
+`esp-flash` (dort startet kein Flash) sagt sie
 zusätzlich: „Ask the user before using --force-flash“, bei `assign` und
 `device set` „Ask the user before using --force.“
 
-**`--force-flash` (`release`, `flash`) und `--force` (`assign`,
+**`--force-flash` (`release`, `flash`, `esp-flash`) und `--force` (`assign`,
 `device set`) gelten nie als Standard.** Sie tragen das Board zusätzlich für
 dieses Projekt ein (es bleibt in seinen anderen Projekten) und dürfen nur
 nach ausdrücklicher Rückfrage beim Nutzer gesetzt werden — der Nutzer
-entscheidet, ob die Firmware zum Board passt. Das Lese-Timeout von `release`
-und `flash` beträgt 45 s, ebenso das der Befehle aus
+entscheidet, ob die Firmware zum Board passt. Das Lese-Timeout von `release`,
+`flash` und dem Start von `esp-flash` beträgt 45 s, ebenso das der Befehle aus
 [[#Geräte und Zuordnung]].
 
 `send` und `reset` an ein Projekt im Zustand `standby` (die Verbindung ist

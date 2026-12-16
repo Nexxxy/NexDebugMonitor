@@ -17,6 +17,19 @@ lässt im Worker-Thread den ``MacReader`` laufen (``esptool``) und öffnet den P
 wieder (``connecting`` → ``connected``) — auch wenn das Lesen scheitert. Solange es
 läuft, sind ``send``/``reset`` sofort ``port_not_connected``; andere Kommandos warten.
 
+Flashen (``flash_begin``/``flash_end``): ``flash_begin`` schließt den Port und wechselt
+nach ``flashing``; geflasht wird außerhalb des Links (eigener Thread/Kindprozess), der
+Worker-Thread blockiert also nicht. Solange ``flashing`` gilt, öffnet der Link nichts,
+versucht nichts erneut und prüft die Präsenz nicht (natives USB meldet sich beim Flashen
+neu an). ``send``/``reset`` sind sofort ``port_not_connected``; ``release``, ``acquire``,
+``identify``, ``configure`` und ``drop_port`` scheitern mit ``port_flashing``; ``stop``
+geht immer. ``flash_end`` wechselt nach ``connecting`` und versucht das Öffnen eine
+kurze Zeit lang wiederholt (Windows meldet direkt nach dem Schließen durch esptool teils
+„Access is denied“); gelingt es, folgt auf Wunsch der RTS-Reset-Puls, damit die
+Startausgabe der neuen Firmware vollständig im Log landet. Gelingt es nicht, gilt das
+normale Wiederverbinden wie nach einem gescheiterten Öffnen (ohne Puls). Die Wechsel nach
+und aus ``flashing`` melden nur den Status, ohne „State …“-Zeile (``quiet``).
+
 Port-Präsenz: Ob der Port noch in der Port-Liste des Systems steht (``port_lister``,
 Standard ``serial.tools.list_ports.comports()``, Vergleich ohne Beachtung der
 Schreibweise), prüft der Link nach einem Lesefehler (Verbindung verloren), nach jedem
@@ -50,6 +63,7 @@ log = logging.getLogger(__name__)
 CONNECTED = "connected"
 CONNECTING = "connecting"
 IDENTIFYING = "identifying"
+FLASHING = "flashing"
 RELEASED = "released"
 NO_PORT = "no_port"
 
@@ -57,6 +71,7 @@ NO_PORT_TEXT = "no port configured"
 READ_TIMEOUT = 0.05
 RESET_PULSE_S = 0.1
 PRESENCE_INTERVAL_S = 1.0  # Präsenzprüfung während einer Freigabe
+REOPEN_PAUSE_S = 0.15  # Pause zwischen Öffnungsversuchen nach dem Flashen
 
 PortLister = Callable[[], Iterable[str]]
 """Liefert die Gerätenamen der Ports, die das System gerade kennt (z. B. ``COM3``)."""
@@ -126,7 +141,9 @@ class LinkListener(Protocol):  # pragma: no cover - nur Typbeschreibung
 
     def link_idle(self) -> None: ...
 
-    def link_event(self, text: str, level: str, status_changed: bool) -> None: ...
+    def link_event(self, text: str, level: str, status_changed: bool) -> None:
+        """Ereignis als system-Zeile; leerer ``text``: keine Zeile, nur Statuswechsel."""
+        ...
 
     def link_port_vanished(self) -> None: ...
 
@@ -234,10 +251,34 @@ class Link:
         return self._submit("acquire")
 
     def send(self, data: bytes) -> Future[int]:
-        return self._reject_identifying() or self._submit("send", data)
+        return self._reject_not_connected() or self._submit("send", data)
 
     def reset(self) -> Future[None]:
-        return self._reject_identifying() or self._submit("reset")
+        return self._reject_not_connected() or self._submit("reset")
+
+    def flash_begin(self, note: str | None = None) -> Future[None]:
+        """Port schließen und nach ``flashing`` wechseln; ``note`` als Zeile davor.
+
+        Geflasht wird außerhalb des Links; danach ``flash_end``. ``LinkError``:
+        ``no_port_configured`` ohne Port, ``port_released`` während einer Freigabe,
+        ``port_flashing`` wenn schon geflasht wird.
+        """
+        return self._submit("flash_begin", note)
+
+    def flash_end(
+        self, pulse_reset: bool, reopen_timeout_s: float = 2.0, baud: int | None = None
+    ) -> Future[LinkStatus]:
+        """Flashen beenden: ``connecting``, Öffnen bis ``reopen_timeout_s`` wiederholen.
+
+        Gelingt das Öffnen, ist der Zustand ``connected`` und bei ``pulse_reset`` folgt
+        der RTS-Puls (Zeile „Reset after flashing (RTS 100 ms)“). Sonst bleibt der Link
+        in ``connecting`` und verbindet wie nach einem gescheiterten Öffnen neu (ohne
+        Puls). ``baud`` (nicht ``None``) gilt ab dem Wiederöffnen — so öffnet der Port
+        gleich mit der Baudrate, die nach dem Flash gilt, und die Startausgabe nach dem
+        Puls geht nicht durch ein zweites Öffnen verloren. Nur in ``flashing`` gültig,
+        sonst ``LinkError(internal)``.
+        """
+        return self._submit("flash_end", pulse_reset, reopen_timeout_s, baud)
 
     def identify(self, reader: MacReader, timeout_s: float) -> Future[IdentifyResult]:
         """MAC am Port lesen: Port schließen, ``identifying``, ``reader(port, timeout_s)``,
@@ -249,14 +290,15 @@ class Link:
         """
         return self._submit("identify", reader, timeout_s)
 
-    def _reject_identifying(self) -> Future[Any] | None:
-        """Während ``identifying`` sofort scheitern statt hinter dem Lesen zu warten."""
+    def _reject_not_connected(self) -> Future[Any] | None:
+        """Während ``identifying``/``flashing`` sofort scheitern statt in die Queue zu gehen."""
         with self._lock:
-            if self._state != IDENTIFYING:
+            state = self._state
+            if state not in (IDENTIFYING, FLASHING):
                 return None
             port = self._port or "-"
         fut: Future[Any] = Future()
-        message = f"Port {port} is not connected (state: {IDENTIFYING})"
+        message = f"Port {port} is not connected (state: {state})"
         fut.set_exception(LinkError("port_not_connected", message))
         return fut
 
@@ -295,8 +337,8 @@ class Link:
                         self._next_presence = now + PRESENCE_INTERVAL_S
                         self._check_presence()
                     wait = min(remaining, max(0.0, self._next_presence - now))
-                elif self._port is None:
-                    wait = None
+                elif self._state == FLASHING or self._port is None:
+                    wait = None  # flashing: esptool hat den Port; kein Port: nichts zu öffnen
                 elif now >= self._next_attempt:
                     self._try_open()
                     continue
@@ -361,12 +403,20 @@ class Link:
         try:
             ser = self._factory(port, self._baud)
         except Exception as exc:  # jede Ursache heißt: später neu versuchen
-            msg = _error_text(exc)
-            if msg != self._last_error:
-                self._set_error(msg)
-                self._listener.link_event(f"Cannot open port {port}: {msg}", "warn", True)
-            self._check_presence()
+            self._open_failed(port, exc)
             return
+        self._attach(ser, port)
+
+    def _open_failed(self, port: str, exc: BaseException) -> None:
+        """Gescheitertes Öffnen melden (derselbe Fehler nur einmal), Präsenz prüfen."""
+        msg = _error_text(exc)
+        if msg != self._last_error:
+            self._set_error(msg)
+            self._listener.link_event(f"Cannot open port {port}: {msg}", "warn", True)
+        self._check_presence()
+
+    def _attach(self, ser: SerialLike, port: str) -> None:
+        """Geöffneten Port übernehmen → ``connected``."""
         self._ser = ser
         self._vanished = False  # geöffnet heißt vorhanden
         with self._lock:
@@ -415,7 +465,13 @@ class Link:
         with self._lock:
             self._last_error = msg
 
-    def _set_state(self, state: str, detail: str, level: str = "info") -> None:
+    def _set_state(self, state: str, detail: str, level: str = "info", quiet: bool = False) -> None:
+        """Zustand wechseln; ein Wechsel meldet ``link_event`` mit „State …“.
+
+        ``quiet`` (Wechsel nach und aus ``flashing``): ``link_event`` mit leerem Text — nur
+        der Status ändert sich, es entsteht keine Zeile (die Flash-Zeilen stehen an ihrer
+        Stelle, spec_rest#Port-Zustände).
+        """
         with self._lock:
             changed = state != self._state
             self._state = state
@@ -424,9 +480,11 @@ class Link:
             if state != RELEASED:
                 self._lease_until = None
         if changed:
-            text = f"State {state}"
-            if detail:
-                text += f": {detail}"
+            text = ""
+            if not quiet:
+                text = f"State {state}"
+                if detail:
+                    text += f": {detail}"
             self._listener.link_event(text, level, True)
 
     # ------------------------------------------------------------------ Kommandos
@@ -434,11 +492,16 @@ class Link:
     def _cmd_stop(self) -> None:
         self._stopping = True
 
+    def _refuse_flashing(self) -> None:
+        if self._state == FLASHING:
+            raise LinkError("port_flashing", f"Port {self._port} is being flashed")
+
     def _cmd_release(self, timeout_s: float, port: str | None) -> bool:
         if port is not None and (self._port is None or port.casefold() != self._port.casefold()):
             return False
         if self._port is None:
             raise LinkError("no_port_configured", "No port is configured — nothing to release")
+        self._refuse_flashing()
         was_released = self._state == RELEASED
         until = self._clock() + timeout_s
         self._close(None, new_state=None)
@@ -453,12 +516,14 @@ class Link:
     def _cmd_acquire(self) -> LinkStatus:
         if self._port is None:
             raise LinkError("no_port_configured", "No port is configured")
+        self._refuse_flashing()
         if self._state == RELEASED:
             self._set_state(CONNECTING, "release ended")
             self._try_open()
         return self.status()
 
     def _cmd_configure(self, port: str | None, baud: int | None, note: str | None = None) -> LinkStatus:
+        self._refuse_flashing()
         if port is not None and (self._port is None or port.casefold() != self._port.casefold()):
             self._vanished = False  # anderer Port: Meldung wieder scharf
         with self._lock:
@@ -481,6 +546,7 @@ class Link:
         return self.status()
 
     def _cmd_drop_port(self, note: str | None, baud: int | None, refuse_released: bool) -> LinkStatus:
+        self._refuse_flashing()
         if refuse_released and self._state == RELEASED:
             raise LinkError("port_released", f"Port {self._port} is currently released")
         old = self._port
@@ -506,6 +572,7 @@ class Link:
             raise LinkError("no_port_configured", "No port is configured — nothing to identify")
         if self._state == RELEASED:
             raise LinkError("port_released", f"Port {port} is currently released")
+        self._refuse_flashing()
         self._close(None, new_state=None)
         self._set_state(IDENTIFYING, f"reading the board's MAC on {port}")
         try:
@@ -514,6 +581,52 @@ class Link:
             self._set_error(None)
             self._set_state(CONNECTING, "identification finished")
             self._try_open()
+
+    def _cmd_flash_begin(self, note: str | None) -> None:
+        port = self._port
+        if port is None:
+            raise LinkError("no_port_configured", "No port is configured — nothing to flash")
+        if self._state == RELEASED:
+            raise LinkError("port_released", f"Port {port} is currently released")
+        self._refuse_flashing()
+        self._close(None, new_state=None)
+        if note:
+            self._listener.link_event(note, "info", False)
+        self._set_error(None)
+        self._set_state(FLASHING, f"flashing via esptool on {port}", quiet=True)
+
+    def _cmd_flash_end(
+        self, pulse_reset: bool, reopen_timeout_s: float, baud: int | None = None
+    ) -> LinkStatus:
+        port = self._port
+        if self._state != FLASHING or port is None:
+            raise LinkError("internal", f"Port {port or '-'} is not being flashed (state: {self._state})")
+        if baud is not None:
+            with self._lock:
+                self._baud = baud
+        self._set_state(CONNECTING, "flashing finished", quiet=True)
+        deadline = self._clock() + max(0.0, reopen_timeout_s)
+        while True:
+            try:
+                ser = self._factory(port, self._baud)
+            except Exception as exc:  # direkt nach esptool oft noch belegt: kurz warten
+                left = deadline - self._clock()
+                if left <= 0:
+                    # Zeit um: normales Wiederverbinden wie nach gescheitertem Öffnen
+                    self._next_attempt = self._clock() + self._retry_interval
+                    self._open_failed(port, exc)
+                    return self.status()
+                time.sleep(min(REOPEN_PAUSE_S, left))
+                continue
+            self._attach(ser, port)
+            if pulse_reset:
+                try:
+                    self._pulse_reset("Reset after flashing (RTS 100 ms)")
+                except Exception as exc:  # Port ist offen; ein Lesefehler folgt ggf. von selbst
+                    self._listener.link_event(
+                        f"Reset after flashing failed: {_error_text(exc)}", "warn", False
+                    )
+            return self.status()
 
     def _require_open(self) -> SerialLike:
         if self._ser is None:
@@ -528,13 +641,16 @@ class Link:
         return len(data) if n is None else n
 
     def _cmd_reset(self) -> None:
+        self._pulse_reset("Reset triggered (RTS 100 ms)")
+
+    def _pulse_reset(self, event_text: str) -> None:
         ser = self._require_open()
         # ESP32-Auto-Reset: EN folgt RTS, solange DTR inaktiv ist
         ser.dtr = False
         ser.rts = True
         time.sleep(RESET_PULSE_S)
         ser.rts = False
-        self._listener.link_event("Reset triggered (RTS 100 ms)", "info", False)
+        self._listener.link_event(event_text, "info", False)
 
 
 def _error_text(exc: BaseException) -> str:

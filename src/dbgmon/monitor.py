@@ -12,7 +12,8 @@ blockieren.
 ``send``/``reset`` gehen an die Verbindung des eingetragenen Ports: ohne Port bzw.
 Verbindung und im Zustand ``standby`` ``port_not_connected``. ``status()`` baut das
 ``Project``-Objekt: Zustand, Freigabe und Fehler aus der Verbindung des eingetragenen
-Ports, ``board``/``board_owner`` aus deren Zuordnung, ``devices`` aus dem Store. Ist die
+Ports, ``board``/``board_owner`` aus deren Zuordnung, ``devices`` aus dem Store, ``flash``
+(laufender Daemon-Flash, nur im Zustand ``flashing``) vom Manager. Ist die
 Verbindung ``connected``, aber einem anderen Projekt zugeordnet — oder niemandem, während
 mehrere Projekte den Port eintragen —, zeigt das Projekt ``standby`` (nur Projekt-Sicht).
 
@@ -31,7 +32,7 @@ from typing import TYPE_CHECKING, Any
 
 from .connection import COMMAND_TIMEOUT_S
 from .errors import ProjectError
-from .link import CONNECTED, CONNECTING, NO_PORT, NO_PORT_TEXT
+from .link import CONNECTED, CONNECTING, FLASHING, NO_PORT, NO_PORT_TEXT
 from .store import LATEST, UNKNOWN_ID, Store, iso, now_local
 
 if TYPE_CHECKING:
@@ -140,6 +141,8 @@ class Monitor:
             "devices": self._devices(),
             "board": board,
             "board_owner": owner,
+            # der laufende Daemon-Flash am eingetragenen Port (spec_rest_flash), nur in flashing
+            "flash": self._manager.flash_status(self.port) if state == FLASHING else None,
         }
 
     def _may_use(self, conn: Connection) -> bool:

@@ -24,6 +24,7 @@ Einstieg für fremde Projekte: [[howto_api]].
 |---|---|
 | Basis-URL | `http://127.0.0.1:3333` — Port per `dbgmon serve --http-port` änderbar; Clients lesen `DBGMON_URL` |
 | Erreichbarkeit | nur `127.0.0.1`, keine Authentifizierung |
+| Zugriffsschutz | Der `Host`-Header jeder Anfrage (HTTP und WebSocket) muss genau einmal vorkommen und als Hostname `127.0.0.1`, `localhost` oder `[::1]` nennen (Port beliebig, `::1` nur in Klammern; `localhost.` und ein leerer Port nach dem Doppelpunkt sind abgelehnt); ein vorhandener `Origin`-Header (Schema `http` oder `https`) ebenso. Sonst 403 `forbidden`; beim WebSocket ist die Ablehnung eine HTTP-Antwort 403 ohne Body. Das schützt vor DNS-Rebinding und Anfragen fremder Webseiten |
 | Format | Request- und Response-Bodies sind JSON (UTF-8), `Content-Type: application/json` |
 | Zeitangaben | ISO 8601 mit Offset, z. B. `<datum>T14:02:11.482+01:00` |
 | Regex | Python-`re`-Syntax, Groß-/Kleinschreibung beachtet; `(?i)` am Anfang schaltet das ab |
@@ -77,11 +78,11 @@ zuordnen lassen, landen im System-Projekt `Unknown`.
 - Die Projektangabe ist an allen projektbezogenen Endpunkten **Pflicht**
   (Query-Parameter `project`, auch bei `POST`); es gibt kein
   Standardprojekt. Fehlt sie: 400 `invalid_param`; ist das Projekt unbekannt:
-  404 `not_found`. Die Ausnahmen sind `POST /api/port/release` und
-  `POST /api/port/acquire`, die statt `project` auch ein `port` entgegennehmen
-  ([[spec_rest_port]]).
+  404 `not_found`. Die Ausnahmen sind `POST /api/port/release`,
+  `POST /api/port/acquire` und `POST /api/flash`, die statt `project` auch ein
+  `port` entgegennehmen ([[spec_rest_port]], [[spec_rest_flash]]).
 - Projektbezogen sind `lines`, `wait`, `sessions`, `sessions/{nr}`, `send`,
-  `mark`, `port/acquire`, `port/release`, `reset` und `WS /api/stream`.
+  `mark`, `port/acquire`, `port/release`, `reset`, `flash` und `WS /api/stream`.
   Daemonweit, ohne Projektangabe, sind `handshake`, `status`, `ports`,
   `connections*`, `devices*`, `projects*` und `shutdown`.
 - Die Zeilen-`id` ist **global**: eine einzige steigende Folge über alle
@@ -123,14 +124,18 @@ Alle anderen Fehler haben nur `code` und `message`.
 | 400 | `invalid_param` | Parameter fehlt (auch `project`), falscher Typ (z. B. `session=abc`), ungültige Regex, Wert außerhalb des Bereichs, ungültiger Projektname, ungültige Projekt-`id` |
 | 404 | `not_found` | unbekanntes Projekt, unbekannte Sitzung oder unbekannter Pfad |
 | 4xx | `invalid_param` | weitere Client-Fehler der Web-Schicht (z. B. 405 bei falscher Methode) behalten ihren HTTP-Status |
-| 409 | `port_not_connected` | `send`/`reset` ohne verbundenen Port (auch im Zustand `identifying`) oder im Zustand `standby` (die Verbindung ist einem anderen Projekt zugeordnet bzw. keinem, während mehrere Projekte den Port eintragen) |
+| 403 | `forbidden` | `Host`- oder `Origin`-Header nennt keinen lokalen Hostnamen ([[#Allgemeines]], Zugriffsschutz) |
+| 409 | `port_not_connected` | `send`/`reset` ohne verbundenen Port (auch in den Zuständen `identifying` und `flashing`) oder im Zustand `standby` (die Verbindung ist einem anderen Projekt zugeordnet bzw. keinem, während mehrere Projekte den Port eintragen); `flash` beim Eintritt in `identifying` und während sich der Daemon beendet |
+| 409 | `port_flashing` | `release`, `acquire`, `identify`, `assign`, eine Port- oder Baud-Änderung per `PATCH` (auch der Wechsel eines Projekts auf diesen Port) und das Löschen eines Projekts mit diesem Port, während an dem Port ein Flash läuft (Zustand `flashing`, [[spec_rest_flash]]) |
+| 409 | `flash_running` | `POST /api/flash`, während an dem Port schon ein Flash läuft |
 | 409 | `no_port_configured` | `acquire` bzw. `release` (mit `project`, ohne `port`), solange das Projekt keinen Port hat |
-| 409 | `port_released` | `identify` bzw. `assign` mit Neu-Öffnen, während die Verbindung freigegeben ist (Zustand `released`) |
+| 409 | `port_released` | `identify` bzw. `assign` mit Neu-Öffnen, während die Verbindung freigegeben ist (Zustand `released`); `flash` bei freigegebenem Port |
 | 409 | `device_owned` | die MAC ist nur für andere Projekte eingetragen (neue Kombination Gerät ↔ Projekt): `release` mit `project` ohne `force_flash`, `assign` bzw. `PUT /api/devices/{mac}` ohne `force` ([[spec_rest_geraete#Geräte und Projekte]]) |
 | 409 | `system_project` | `PATCH` oder `DELETE` des System-Projekts `Unknown` |
 | 409 | `name_taken` | ein Projekt mit diesem Namen existiert schon (auch der reservierte Name `Unknown`) |
 | 409 | `id_taken` | `PATCH` mit einer `id`, die ein anderes Projekt hat; `POST` oder `PATCH` mit der Null-UUID des System-Projekts |
 | 500 | `internal` | unerwarteter Fehler im Daemon |
+| 503 | `esptool_missing` | `POST /api/flash`, ohne dass `esptool` installiert oder startbar ist |
 
 ## Vertrag
 
@@ -174,7 +179,8 @@ Verbindungsverlust `warn`.
   "system": false,
   "devices": [ { "mac": "24:0a:c4:12:34:56", "label": "Küche", "port": "COM3" } ],
   "board": "own",
-  "board_owner": null
+  "board_owner": null,
+  "flash": null
 }
 ```
 
@@ -182,18 +188,19 @@ Verbindungsverlust `warn`.
 |---|---|
 | `id` | UUID (String) in kanonischer Form mit Bindestrichen (36 Zeichen), kleingeschrieben; beim Anlegen optional vorgebbar, sonst erzeugt der Daemon eine zufällige UUID (Version 4); per `PATCH` änderbar |
 | `name` | 1–40 Zeichen (nach dem Entfernen von Leerraum am Anfang und Ende), ohne Beachtung von Groß-/Kleinschreibung eindeutig, ohne Steuerzeichen, sieht nicht wie eine UUID aus |
-| `state` | `connected`, `standby`, `connecting`, `identifying`, `released` oder `no_port` (s. [[#Port-Zustände]]) |
+| `state` | `connected`, `standby`, `connecting`, `identifying`, `flashing`, `released` oder `no_port` (s. [[#Port-Zustände]]) |
 | `state_since` | Zeitpunkt des letzten Zustandswechsels |
 | `port`, `baud` | aktuelle Konfiguration des Projekts; `port` ist `null`, solange keiner gesetzt ist; `baud` Standard `115200` |
 | `session` | Nummer der laufenden Sitzung des Projekts, `null` vor der ersten |
 | `last_id` | höchste vergebene Zeilen-`id` des Daemons (projektübergreifend), `0` bei leerer History; nur als Cursor zu verwenden |
-| `lease_remaining_s` | Restsekunden der Freigabe als Kommazahl (auf 0,1 gerundet), nur im Zustand `released`, sonst `null` |
+| `lease_remaining_s` | Restsekunden der Freigabe als Kommazahl (auf 0,1 gerundet), nur im Zustand `released`, sonst `null` (auch in `flashing`) |
 | `last_error` | letzter Fehler beim Öffnen des Ports (Text des Betriebssystems, z. B. „Access is denied“), `null` wenn keiner; im Zustand `no_port` immer `null` |
 | `created` | Anlegezeitpunkt des Projekts |
 | `system` | `true` nur beim System-Projekt `Unknown` ([[spec_rest_geraete#Das Projekt „Unknown“]]) |
 | `devices` | Liste `{ "mac", "label", "port" }` der Geräte, die für das Projekt eingetragen sind (auch solche, die zusätzlich für andere Projekte eingetragen sind, [[spec_rest_geraete#Geräte und Projekte]]); `port` ist der Port, an dem das Gerät gerade identifiziert steckt, sonst `null` |
 | `board` | was an der Verbindung des eingetragenen Ports hängt, aus Sicht dieses Projekts: `own` (Verbindung diesem Projekt zugeordnet), `other` (einem anderen Projekt zugeordnet), `unknown` (niemandem zugeordnet — auch solange für den eingetragenen Port noch keine Verbindung läuft), `null` (kein Port, Zustand `no_port`) |
 | `board_owner` | bei `other`: `{ "id", "name" }` des Projekts, dem die Verbindung zugeordnet ist; sonst `null` |
+| `flash` | der laufende `FlashJob` am eingetragenen Port des Projekts ([[spec_rest_flash#FlashJob (Datenobjekt)]]), sonst `null`; nur im Zustand `flashing` gesetzt |
 
 `state`, `state_since`, `lease_remaining_s` und `last_error` beschreiben die
 Verbindung des eingetragenen Ports; Projekte mit demselben Port zeigen
@@ -252,6 +259,7 @@ nur aus Projekt-Sicht gibt (die `Connection` selbst steht dann auf
 | `standby` | nur Projekt-Sicht: Port offen, aber die Verbindung ist einem anderen Projekt zugeordnet (`board: "other"`) oder keinem, während mehrere Projekte den Port eintragen (`board: "unknown"`, [[spec_rest_geraete#Zuordnung]]). Kommt ein Projekt an den Port dazu oder geht eines weg (anlegen, Port ändern bzw. entfernen, löschen), wechselt der Zustand der anderen entsprechend. `send`/`reset` sind 409 `port_not_connected`; `release` und `acquire` sind erlaubt (Flashen ist der Weg, das Board zu übernehmen), `lines`, `wait` und der Strom unverändert |
 | `connecting` | Port soll offen sein, ist es nicht (Board fehlt, Port belegt); der Daemon versucht es jede Sekunde erneut |
 | `identifying` | Port kurz geschlossen, `esptool` liest die MAC; das Board startet danach neu. Danach `connected` (bzw. `connecting`). `send`/`reset` sind 409 `port_not_connected` |
+| `flashing` | der Daemon flasht den Port selbst (`esptool` als Kindprozess, [[spec_rest_flash]]); Port geschlossen, alle Projekte mit diesem Port zeigen `flashing`, `lease_remaining_s` ist `null`. `send`/`reset` sind 409 `port_not_connected`, `release`, `acquire`, `identify`, `assign` und Port-/Baud-Änderungen 409 `port_flashing`; `mark`, `lines`, `wait` und der Strom unverändert. Der Wechsel nach und aus `flashing` erzeugt keine eigene Zeile — die beiden Flash-Zeilen stehen an ihrer Stelle. Danach `connected` (bzw. `connecting`) |
 | `released` | Port auf Anfrage freigegeben, der Daemon fasst ihn nicht an |
 | `no_port` | kein Port konfiguriert; der Daemon öffnet nichts und versucht nichts erneut |
 
@@ -391,7 +399,7 @@ Alle weiteren Endpunkte stehen in den Teil-Notes ([[#Endpunkte nach Teil-Note]])
 Diese Note trägt, was für alle Endpunkte gilt: Allgemeines, Projektangabe,
 Fehlerformat, die Datenobjekte, die Port-Zustände, die Versionierung sowie
 `GET /api/handshake`, `GET /api/status` und `GET /api/ports`. Die übrigen
-Endpunkte stehen in fünf Teil-Notes:
+Endpunkte stehen in sechs Teil-Notes:
 
 | Note | Endpunkte |
 |---|---|
@@ -399,4 +407,5 @@ Endpunkte stehen in fünf Teil-Notes:
 | [[spec_rest_geraete]] | Identität, Zuordnung, Zeilen-Routing, RAM-Puffer, System-Projekt `Unknown`; `GET /api/connections`, `POST /api/connections/identify\|assign\|dismiss`, `GET /api/devices`, `PUT`/`DELETE /api/devices/{mac}` |
 | [[spec_rest_zeilen]] | `GET /api/lines`, `GET /api/wait`, `GET /api/sessions`, `GET /api/sessions/{nr}`, `POST /api/send`, `POST /api/mark` |
 | [[spec_rest_port]] | `POST /api/port/release`, `POST /api/port/acquire`, Flash-Hook (Vertrag für Flash-Werkzeuge), `POST /api/reset` |
+| [[spec_rest_flash]] | `POST /api/flash`, `GET /api/flash/{job}`, `GET /api/flash` (Flashen über den Daemon), `FlashJob` |
 | [[spec_rest_stream]] | `POST /api/shutdown`, `WS /api/stream` |

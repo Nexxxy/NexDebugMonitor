@@ -115,7 +115,12 @@ dem Body. `release` mit Projekt (nicht `Unknown`) läuft mit Flash-Schutz
 Manager- und der Verbindungs-Sperre, bis zu drei Runden;
 [[arch_verbindung_geraete#Der ProjectManager und die Verbindungen]]);
 `force_flash` aus `ReleaseBody` reicht der Server durch. Ohne Projekt gibt
-`release` nur frei. Ohne Verbindung für den Port ist
+`release` nur frei. Der Daemon-Flash (`POST /api/flash`, `flash`) nutzt dieselben Runden des
+Flash-Schutzes (`_flash_protected_rounds`) mit einer anderen Aktion; er steht
+in [[arch_api_flash]]. Solange ein Port geflasht wird, lehnen `release`,
+`acquire`, `identify`, `assign`, Port-/Baud-Änderungen (auch auf diesen Port
+hin) und das Löschen eines Projekts mit diesem Port mit `port_flashing` ab
+(`_refuse_flashing`). Ohne Verbindung für den Port ist
 `release` ein `released: false`, `acquire` mit `port` ein 404 `not_found`. `GET
 /api/ports` setzt `in_use` (Port offen), `used_by` (Name des zugeordneten
 Projekts) und `mac` (bei bekannter Identität) aus der Verbindung des Ports;
@@ -169,8 +174,9 @@ Die Endpunkte `/api/connections*` und `/api/devices*` sind daemonweit (kein
 
 Der Manager hängt sich als Listener an jeden Monitor und veröffentlicht
 `(project_id, kind, payload)` mit `kind` `line`, `status`, `cleared`,
-`lines_moved` (nur von `Unknown`) oder `project_deleted` (beim Umschlüsseln mit
-`moved_to` im Payload). Listener werden im auslösenden Thread aufgerufen und
+`lines_moved` (nur von `Unknown`), `project_deleted` (beim Umschlüsseln mit
+`moved_to` im Payload) oder `flash` (der `FlashJob`, aus dem Flash-Thread über
+`ProjectManager.publish`, [[arch_api_flash]]). Listener werden im auslösenden Thread aufgerufen und
 dürfen nicht blockieren. `connection_changed` meldet `status` an alle Projekte,
 die eine Verbindung betrifft: die den Port eintragen, das zugeordnete und
 übergebene weitere.

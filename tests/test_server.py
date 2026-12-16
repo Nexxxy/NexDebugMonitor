@@ -7,10 +7,9 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from conftest import FakeFactory, assign, make_manager, wait_until
+from conftest import FakeFactory, LocalClient, assign, make_manager, wait_until
 from dbgmon import server as server_mod
 from dbgmon.monitor import OBFUSCATED_TEXT, Monitor
 from dbgmon.server import create_app
@@ -20,7 +19,7 @@ NAME = "wetter"
 
 PROJECT_KEYS = {
     "id", "name", "state", "state_since", "port", "baud", "session", "last_id",
-    "lease_remaining_s", "last_error", "created", "system", "devices", "board", "board_owner",
+    "lease_remaining_s", "last_error", "created", "system", "devices", "board", "board_owner", "flash",
 }
 CONNECTION_KEYS = {
     "port", "baud", "state", "state_since", "lease_remaining_s", "last_error", "identity", "mac",
@@ -36,7 +35,7 @@ def q(path: str, project: str = NAME) -> str:
 def _make(store: Store, factory: FakeFactory, port: str | None = "COM3", **app_kw):
     manager = make_manager(store, factory)
     manager.create(NAME, port)
-    return manager, TestClient(create_app(manager, **app_kw))
+    return manager, LocalClient(create_app(manager, **app_kw))
 
 
 @pytest.fixture

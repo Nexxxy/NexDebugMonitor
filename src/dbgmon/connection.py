@@ -399,17 +399,54 @@ class Connection:
         wartet es ab und versucht es erneut) — außer mit ``final``. Sonst
         ``(mac, per force eingetragen)``; ``mac`` ist die Identität zum Zeitpunkt der Freigabe.
         """
+        return self._protected(project_id, force, final, lambda: self.link.release(timeout_s))
+
+    def begin_flash(
+        self, project_id: str, force: bool, final: bool = False, check: Callable[[], None] | None = None
+    ) -> tuple[str | None, bool] | None:
+        """Flash-Schutz wie ``release_for_flash``, dann ``Link.flash_begin`` statt der Freigabe
+        (Daemon-Flash, spec_rest_flash). ``check`` läuft unter ``_lock`` vor der Zuordnung und
+        darf mit einem Fehler abbrechen (dann ändert sich nichts)."""
+        return self._protected(project_id, force, final, self.link.flash_begin, check)
+
+    def _protected(
+        self,
+        project_id: str,
+        force: bool,
+        final: bool,
+        command: Callable[[], Future[Any]],
+        check: Callable[[], None] | None = None,
+    ) -> tuple[str | None, bool] | None:
+        """Gemeinsamer Kern von ``release_for_flash`` und ``begin_flash``: unter ``_lock``
+        zuordnen (``flash``) und das Link-Kommando abschicken, außerhalb darauf warten."""
         with self._lock:
             if self._identity == ID_IDENTIFYING and not final:
                 return None
+            if check is not None:
+                check()
             before, forced = self._assign_locked(project_id, BY_FLASH, force, check_released=False)
             mac = self._mac if self._identity == ID_KNOWN else None
-            fut = self.link.release(timeout_s)
+            fut = command()
         try:
             fut.result(COMMAND_TIMEOUT_S)
         finally:
             self._after_assignment(before)
         return mac, forced
+
+    def flash_line(self, project_id: str, text: str, level: str = "info") -> dict[str, Any] | None:
+        """system-Zeile des Daemon-Flashs (Start/Ende) in die laufende Sitzung dieser
+        Verbindung im Projekt schreiben (ohne Puffer; der Port ist zu). Fehlt das Projekt,
+        gilt das Routing-Ziel. Ergebnis: die Zeile (``None``, wenn nichts geschrieben wurde)."""
+        with self._lock:
+            if self._buffer is not None:  # kann nach dem Schließen nicht sein; sicher ist sicher
+                self._flush_buffer()
+            mon = self._manager.monitor(project_id)
+            if mon is None:
+                project_id = self.target
+                mon = self._manager.monitor(project_id)
+                if mon is None:
+                    return None
+            return mon.system_line(text, level, session=self._sessions.get(project_id))
 
     def dismiss(self) -> None:
         """Popup verwerfen: ``needs_assignment`` bleibt ``false``, bis der Port verschwindet."""
@@ -720,8 +757,9 @@ class Connection:
         self._run_deferred()
 
     def link_event(self, text: str, level: str, status_changed: bool) -> None:
-        with self._guard():
-            self._system(text, level)
+        if text:  # leer: nur Statuswechsel (nach/aus flashing), keine Zeile
+            with self._guard():
+                self._system(text, level)
         if status_changed:
             self._changed()
 

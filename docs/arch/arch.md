@@ -23,7 +23,7 @@ Einstieg über die Note des jeweiligen Subsystems. Wächst eine Note über rund
 | [[arch_protokoll]] | Parser, Teilzeilen, Lib-Erkennung, Boot-Erkennung, Sitzungsbildung |
 | [[arch_verbindung]] | Link: Worker-Thread, Zustände, Lease, Wiederverbinden, Reset, Port-Präsenz; Teil [[arch_verbindung_geraete]]: Verbindung je Port, Identität, Zuordnung, Routing |
 | [[arch_history]] | Store: SQLite-Schema, Migration, Projekte, Abfragen, Clear, DB-Pfad |
-| [[arch_api]] | REST-Server, Hub und Wartende, HTTP-Client, CLI mit Projekt-Datei; Teil [[arch_api_projekte]]: Projektverwaltung (Projekt-`id`, Umschlüsseln, Port-Freigabe) |
+| [[arch_api]] | REST-Server, Hub und Wartende, HTTP-Client, CLI mit Projekt-Datei; Teil [[arch_api_projekte]]: Projektverwaltung (Projekt-`id`, Umschlüsseln, Port-Freigabe); Teil [[arch_api_flash]]: Flashen über den Daemon (`esptool` als Kindprozess, Jobs, Fortschritt, Zugriffsschutz) |
 | [[arch_ui]] | Web-UI: Datenfluss, Ansichten, Filter, Steuerung |
 
 ## Bestand

@@ -19,6 +19,9 @@ src/dbgmon/
   link.py      serielle Verbindung (Worker-Thread)
   store.py     SQLite: Projekte, Zeilen, Sitzungen, Geräte
   identify.py  MAC eines ESP32 über esptool lesen (Subprozess)
+  flash.py     Daemon-Flash: Auftrag prüfen, Runner (Kindprozess esptool), Fortschritt, FlashJob
+  flashrun.py  Kindprozess des Daemon-Flashs (esptool-Logger -> JSON-Zeilen)
+  flashjobs.py Registry der Flash-Jobs, ein Thread je Job
   errors.py    ProjectError: Fehler der Projekt- und Verbindungsverwaltung mit API-Code
   connection.py  Connection: eine Verbindung je Port (Link, Parser, Identität, Zuordnung, Routing, RAM-Puffer)
   monitor.py   Verlauf eines Projekts: schreibt Zeilen und Sitzungen, verteilt Ereignisse
@@ -46,15 +49,18 @@ kill.ps1       Daemon beenden (Windows PowerShell 5.1)
 | Modul | Aufgabe | Details |
 |---|---|---|
 | `parser.py` | zerlegt den Byte-Strom in Zeilen, erkennt Level, `device_ms` und Sitzungsbeginn | [[arch_protokoll]] |
-| `link.py` | besitzt den COM-Port: Öffnen, Lesen, Wiederverbinden, Freigabe-Lease, Senden, Reset, Identifizieren (Port für `esptool` räumen), Port-Präsenz | [[arch_verbindung]] |
+| `link.py` | besitzt den COM-Port: Öffnen, Lesen, Wiederverbinden, Freigabe-Lease, Senden, Reset, Identifizieren (Port für `esptool` räumen), Zustand `flashing` (Daemon-Flash), Port-Präsenz | [[arch_verbindung]] |
 | `store.py` | SQLite-History: Projekte (auch das System-Projekt `Unknown`), Zeilen, Sitzungen, Geräte (MAC je Projekt), Abfragen mit Filtern, Clear, Zeilen zwischen Projekten verschieben | [[arch_history]] |
 | `identify.py` | liest MAC und Chip-Typ eines ESP32 über `python -m esptool read-mac` (Subprozess mit Zeitlimit); austauschbarer Leser für Tests; der `Link` ruft ihn, Server und CLI noch nicht | [[arch_verbindung#Board identifizieren]] |
+| `flash.py` | Daemon-Flash ohne Bezug zu Link und Server: Auftrag gegen feste Wertemengen prüfen (`parse_request`), `--after`-Modus nach USB-VID/PID, Runner `run_flash_process` (Kindprozess `esptool`, Gesamt-Timeout 600 s, Abbruch), `ProgressAggregator` (Gesamtprozent nach Dateigröße, gedrosselt), `FlashJob`; Runner austauschbar | [[arch_api_flash]] |
+| `flashrun.py` | Einstieg des Kindprozesses `python -m dbgmon.flashrun`: baut das `esptool`-argv aus dem JSON-Auftrag und schreibt den Fortschritt über einen eigenen `esptool`-Logger als JSON-Zeilen | [[arch_api_flash#Kindprozess und Runner]] |
+| `flashjobs.py` | `FlashJobs` (gehört dem `ProjectManager`): Registry der letzten 20 Jobs, Reservierung je Port, ein Thread je Job, Ablauf am Ende, Abbruch beim Daemon-Stopp | [[arch_api_flash#Jobs]] |
 | `errors.py` | `ProjectError` mit API-Fehlercode und optionalen `details` | [[arch_api#Fehlerbehandlung]] |
 | `connection.py` | `Connection` (eine je Port, den ein Projekt einträgt): besitzt den `Link` als `LinkListener` und den `LineParser`, hält Identität (`unknown`/`identifying`/`known`/`failed`) und Zuordnung zu einem Projekt, verteilt `device`- und `system`-Zeilen ans Routing-Ziel (zugeordnetes Projekt, sonst `Unknown`), puffert sie bis zur Zuordnung im RAM und verschiebt sie danach aus `Unknown` | [[arch_verbindung_geraete]] |
 | `monitor.py` | `Monitor` (einer je Projekt, auch `Unknown`): der Verlauf des Projekts; schreibt `host`-Zeilen und Projektmeldungen, nimmt Sitzungen und die Zeilen seiner Verbindungen entgegen, baut das `Project`-Objekt und verteilt Ereignisse an Listener; kennt keinen Link | [[arch_protokoll#Sitzungen anlegen]], [[arch_verbindung_geraete#Aufbau]] |
-| `projects.py` | `ProjectManager`: besitzt den gemeinsamen `Store`, je Projekt einen `Monitor` und je Port eine `Connection`; legt Projekte an (auch mit vorgegebener `id`, idempotent über `ensure`), ändert und löscht sie, schlüsselt ein Projekt auf eine andere `id` um, prüft Namen und `id`s, führt Clear, Port-Freigabe und Zuordnung aus und verteilt die Ereignisse aller Monitore als `(project_id, kind, payload)` | [[arch_api_projekte]] |
+| `projects.py` | `ProjectManager`: besitzt den gemeinsamen `Store`, je Projekt einen `Monitor` und je Port eine `Connection`; legt Projekte an (auch mit vorgegebener `id`, idempotent über `ensure`), ändert und löscht sie, schlüsselt ein Projekt auf eine andere `id` um, prüft Namen und `id`s, führt Clear, Port-Freigabe, Daemon-Flash (`flash`, mit dem Flash-Schutz der Freigabe) und Zuordnung aus und verteilt die Ereignisse aller Monitore als `(project_id, kind, payload)` | [[arch_api_projekte]], [[arch_api_flash#Ablauf im Manager]] |
 | `projectfile.py` | `canonical_uuid` (kanonische UUID prüfen, kleinschreiben), Suchen, Lesen und Schreiben der Projekt-Datei `.dbgmon.json`; kennt weder Daemon noch Netz | [[arch_api#CLI]] |
-| `server.py` | FastAPI-App: REST, `wait`, WebSocket-Strom, statische Web-UI | [[arch_api#Server]] |
+| `server.py` | FastAPI-App: REST, `wait`, WebSocket-Strom, statische Web-UI; Middleware `_VersionHeaders` und `_LocalOnly` (Zugriffsschutz) | [[arch_api#Server]], [[arch_api_flash#Zugriffsschutz]] |
 | `client.py` | HTTP-Client der CLI | [[arch_api#Client]] |
 | `apiinfo.py` | Versionsvergleich (`spec_changed`, `breaking`), Doku-Pfade `docs.*` einschließlich `lib` (Verzeichnis `lib/NexLogMonitor`, unabhängig von `docs/`) und `lib_spec`, Handshake-Body | [[arch_api#Versionierung]] |
 | `libcore.py` | Kern der Firmware-Lib: parst `CORE.sha256` (sha256sum-Format), `check` vergleicht eine Lib-Kopie mit der Referenz (nur lesend, `CheckResult`), `--update` schreibt das Manifest neu; kennt weder Daemon noch Netz | [[spec_lib]] |
@@ -70,22 +76,27 @@ kill.ps1       Daemon beenden (Windows PowerShell 5.1)
   und startet `esptool` (Abhängigkeit des Pakets, `uv sync` installiert es)
   als Subprozess.
 - `errors` ist unabhängig vom Rest.
+- `flash` baut nur auf `identify` (Fehlertexte) und der Standardbibliothek auf
+  und startet `flashrun` als Kindprozess; `flashrun` importiert `esptool` erst
+  zur Laufzeit. `flashjobs` baut auf `flash` und `connection` auf.
 - `monitor` baut auf `store`, `errors`, `link` (Zustandskonstanten) und
   `connection` (eine Zeitkonstante) auf; den `ProjectManager` kennt es nur als
   Typ und fragt ihn zur Laufzeit nach Verbindungen.
 - `connection` baut auf `link`, `parser`, `identify`, `store` und `errors` auf
   und fragt den `ProjectManager` (nur als Typ importiert) nach Monitoren,
   Projektverweisen und Baudrate.
-- `projects` baut auf `connection`, `monitor`, `link`, `identify` und `store`
-  auf.
+- `projects` baut auf `connection`, `monitor`, `link`, `identify`, `flash`,
+  `flashjobs` und `store` auf.
 - `server` baut auf `projects` auf (und nutzt `monitor`, `errors`,
-  `LinkError`, die Level-Regeln des Parsers sowie `store`).
+  `LinkError`, `flash` für die Wertemengen und die Auftragsprüfung, die
+  Level-Regeln des Parsers sowie `store`).
 - `projectfile` ist unabhängig vom Rest (nur Standardbibliothek); `projects`
   nutzt es für die `id`-Prüfung, `cli` für die Projekt-Datei.
 - `apiinfo` ist unabhängig vom Rest; `libcore` nutzt davon nur die Pfade der
   Referenz-Lib, `cli` beides (für `lib check` und den Handshake).
 - `client` ist unabhängig vom Rest (nur Standardbibliothek). `cli` nutzt
-  `client` und `projectfile`; die Daemon-Module (`projects`, `server`,
+  `client`, `projectfile` und für `esp-flash` die Wertemengen aus `flash`
+  (bleibt schlank: `flash` braucht nur die Standardbibliothek); die Daemon-Module (`projects`, `server`,
   uvicorn) lädt es erst beim Befehl `serve` — und für die Namensprüfung beim
   Anlegen der Projekt-Datei in `init` —, ein reiner Client-Aufruf bleibt also
   schlank.
@@ -103,7 +114,7 @@ Board <-> pyserial <-> Link (Worker-Thread je Port)
                          | add_line / start_session
                          v
                        Store (SQLite, gemeinsam)
-                         | ("line", Line), ("status", Project), ("cleared", {}), ("lines_moved", {...})
+                         | ("line", Line), ("status", Project), ("flash", FlashJob), ("cleared", {}), ("lines_moved", {...})
                          v  Listener des Monitors
                        ProjectManager --> (project_id, kind, payload)
                          v  Listener
@@ -144,6 +155,7 @@ Board <-> pyserial <-> Link (Worker-Thread je Port)
 | Link-Worker `dbgmon-link` (einer je Port) | einziger Besitzer des Serial-Objekts seines Ports; liest, führt Kommandos aus; ruft die `Connection` als Listener auf, schreibt also Zeilen in den Store |
 | asyncio-Event-Loop (uvicorn) | `async`-Endpunkte (`wait`, WebSocket), der `Hub` |
 | Threadpool | synchrone Endpunkte (`def`) und Store-Lesezugriffe der `async`-Endpunkte |
+| Flash-Job `dbgmon-flash-<id>` (einer je laufendem Daemon-Flash) | steuert den Kindprozess `esptool`, bündelt den Fortschritt, schreibt die Ende-Zeile und öffnet den Port wieder (`Link.flash_end`); hält keine Manager-Sperre |
 
 - Operationen anderer Threads am Port laufen als Kommando über eine Queue
   an den Link-Worker des Ports ([[arch_verbindung#Worker-Thread und Kommandos]]).
@@ -176,7 +188,9 @@ Board <-> pyserial <-> Link (Worker-Thread je Port)
    starten sofort („Project created, …“); ein neuer Port bekommt seine
    Verbindung, ein Port ohne Projekt verliert sie.
 3. Beim Beenden entfernt der Lifespan den Listener und stoppt den
-   `ProjectManager`; jeder Link-Worker schließt seinen Port, eine
+   `ProjectManager`: Zuerst bricht er laufende Daemon-Flashs ab (der
+   Kindprozess `esptool` endet, der Port wird nicht wieder geöffnet), dann
+   schließt jeder Link-Worker seinen Port, eine
    angefangene Zeile wird als Teilzeile abgeschlossen und ein offener
    RAM-Puffer geschrieben. Das Beenden löst
    Strg+C oder `POST /api/shutdown` aus; letzteres schreibt je Projekt eine
@@ -270,5 +284,7 @@ der Test übersprungen.
 
 - Mehrere COM-Ports laufen parallel, je Port eine Verbindung mit einem Board;
   mehrere Projekte dürfen denselben Port eintragen. Kein LAN/Telnet.
-- API und UI nur auf `127.0.0.1`, ohne Authentifizierung.
+- API und UI nur auf `127.0.0.1`, ohne Authentifizierung; beantwortet werden
+  nur Anfragen mit lokalem `Host` (und `Origin`), sonst 403
+  ([[arch_api_flash#Zugriffsschutz]]).
 - Die History wächst unbegrenzt ([[plan_mvp#Offene Entscheidungen]]).

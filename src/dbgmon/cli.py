@@ -5,7 +5,8 @@ Client der REST-API (``client.py``).
 Ein Befehl besteht aus einer ``_add_<name>``-Funktion für die Argumente und einem
 Handler ``cmd_<name>``, der den Exit-Code liefert. Fehler des Clients werden in
 ``main`` auf die Exit-Codes abgebildet (3 = Daemon nicht erreichbar, 4 = sonstiger
-Fehler, 5 = Board nur für andere Projekte eingetragen, ``device_owned``);
+Fehler, 5 = Board nur für andere Projekte eingetragen, ``device_owned``; ``esp-flash``
+behandelt seine Fehler selbst und endet bei Strg+C mit 130);
 argparse-Fehler enden ebenfalls mit 4 (nicht mit argparse' 2, das bei ``wait``
 „Fehlschlag“ bedeutet).
 
@@ -36,6 +37,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
 from . import __version__, libcore
+from . import flash as flash_mod
 from .apiinfo import DOC_FILES, REPO_ROOT, parse_version
 from .client import (
     CONNECT_TIMEOUT_S,
@@ -47,6 +49,7 @@ from .client import (
     Unreachable,
     daemon_url,
     device_path,
+    flash_job_path,
     is_off,
     project_path,
 )
@@ -72,6 +75,7 @@ EXIT_WAIT_FAIL = 2
 EXIT_UNREACHABLE = 3
 EXIT_ERROR = 4
 EXIT_DEVICE_OWNED = 5  # 409 device_owned: Board nur für andere Projekte eingetragen
+EXIT_INTERRUPTED = 130  # nur esp-flash: Strg+C beendet das Mitlesen, der Flash läuft weiter
 
 DEFAULT_BAUD = 115200
 DEFAULT_HTTP_PORT = 3333
@@ -1295,7 +1299,14 @@ def _post_release(
 
 def _forced_text(resp: dict[str, Any]) -> str:
     st = resp.get("status") or {}
-    return f"board {resp.get('mac') or '?'} also registered for project {st.get('name')} (--force-flash)"
+    return _forced_line(resp.get("mac") or "?", st.get("name"))
+
+
+def _forced_line(mac: str | None, project_name: Any) -> str:
+    """Hinweis auf eine per ``--force-flash`` zusätzlich eingetragene Zuordnung (release, flash,
+    esp-flash); ohne bekannte MAC (``FlashJob`` trägt keine) nur ``board``."""
+    board = f"board {mac}" if mac else "board"
+    return f"{board} also registered for project {project_name} (--force-flash)"
 
 
 def _add_release(sub: SubParsers) -> None:
@@ -1734,6 +1745,264 @@ def _exit_code(rc: int) -> int:
     return 128 - rc if rc < 0 else rc  # POSIX: durch Signal beendet
 
 
+# ---------------------------------------------------------------------- esp-flash
+
+# Daemon-Flash (spec_rest_flash, spec_cli_geraete „esp-flash“): Start per POST /api/flash
+# mit dem Lese-Timeout von release (der Flash-Schutz identifiziert ggf. zuerst), danach den
+# Job etwa zweimal je Sekunde abfragen. Bricht die Verbindung beim Mitlesen ab, versucht die
+# CLI es noch ESP_FLASH_LOST_S lang, dann Exit 3 (Stand des Flashs unbekannt).
+ESP_FLASH_POLL_S = 0.5
+ESP_FLASH_POLL_TIMEOUT_S = 10.0
+ESP_FLASH_LOST_S = 3.0
+ESP_FLASH_STEP = 10  # ohne Terminal eine Fortschrittszeile je 10 %
+ESP_FLASH_BAR_WIDTH = 30
+ESP_FLASH_FALLBACK = (
+    "esp-flash only works through the daemon — use your own tool with `dbgmon flash -- COMMAND`"
+    " or run esptool directly"
+)
+ESP_FORCE_FLASH_HELP = (
+    "flash even if the board is registered only for other projects: also register it for this"
+    " project (it stays in its other projects) — only after asking the user, never by default"
+)
+
+
+def _choices_help(text: str, values: Sequence[Any], default: Any) -> str:
+    return f"{text}: {', '.join(str(v) for v in values)} (default {default})"
+
+
+def _add_esp_flash(sub: SubParsers) -> None:
+    p = _add(
+        sub,
+        "esp-flash",
+        "let the daemon flash an ESP board (esptool) and show the progress",
+        cmd_esp_flash,
+        project_flag=True,
+    )
+    p.add_argument(
+        "--port",
+        metavar="COMn",
+        help="flash port (default: the project's port); a project from -p, DBGMON_PROJECT or"
+        " .dbgmon.json is sent along (flash protection), without one only the port",
+    )
+    p.add_argument(
+        "--chip",
+        metavar="C",
+        help="chip of the installed esptool, e.g. esp32, esp32s3, esp32c3"
+        f" (default {flash_mod.DEFAULT_CHIP})",
+    )
+    p.add_argument(
+        "--baud",
+        type=int,
+        choices=flash_mod.BAUD_RATES,
+        metavar="N",
+        help=_choices_help("baud rate", flash_mod.BAUD_RATES, flash_mod.DEFAULT_BAUD),
+    )
+    p.add_argument(
+        "--flash-mode",
+        choices=flash_mod.FLASH_MODES,
+        metavar="M",
+        help=_choices_help("flash mode", flash_mod.FLASH_MODES, "keep"),
+    )
+    p.add_argument(
+        "--flash-freq",
+        choices=flash_mod.FLASH_FREQS,
+        metavar="F",
+        help=_choices_help("flash frequency", flash_mod.FLASH_FREQS, "keep"),
+    )
+    p.add_argument(
+        "--flash-size",
+        choices=flash_mod.FLASH_SIZES,
+        metavar="S",
+        help=_choices_help("flash size", flash_mod.FLASH_SIZES, "keep"),
+    )
+    p.add_argument("--erase-all", action="store_true", help="erase the whole flash before writing")
+    p.add_argument("--force-flash", action="store_true", help=ESP_FORCE_FLASH_HELP)
+    p.add_argument(
+        "images",
+        nargs="+",
+        metavar="OFFSET FILE",
+        help=f"offset (decimal or 0x…) and .bin file, 1–{flash_mod.MAX_IMAGES} pairs",
+    )
+
+
+def _esp_flash_images(values: Sequence[str]) -> list[dict[str, str]]:
+    """``OFFSET FILE``-Paare als ``images``; ``FILE`` absolut, ``OFFSET`` prüft der Daemon."""
+    if len(values) % 2:
+        raise UsageError(f"esp-flash: OFFSET FILE come in pairs — {values[-1]!r} has no partner")
+    pairs = len(values) // 2
+    if not 1 <= pairs <= flash_mod.MAX_IMAGES:
+        raise UsageError(f"esp-flash: 1 to {flash_mod.MAX_IMAGES} OFFSET FILE pairs allowed, got {pairs}")
+    return [
+        {"offset": offset, "file": os.path.abspath(file)}
+        for offset, file in zip(values[::2], values[1::2], strict=True)
+    ]
+
+
+def _esp_flash_body(
+    args: argparse.Namespace, images: list[dict[str, str]], project: str | None
+) -> dict[str, Any]:
+    """Body von ``POST /api/flash``; nicht angegebene Optionen fehlen (Standard des Daemons)."""
+    body: dict[str, Any] = {"images": images}
+    for key in ("port", "chip", "baud", "flash_mode", "flash_freq", "flash_size"):
+        value = getattr(args, key)
+        if value is not None:
+            body[key] = value
+    if args.erase_all:
+        body["erase_all"] = True
+    if args.force_flash and project:  # nur mit Projekt wirksam
+        body["force_flash"] = True
+    return body
+
+
+class FlashProgress:
+    """Fortschritt eines ``FlashJob`` auf stderr: am Terminal eine überschriebene Zeile mit
+    Balken, sonst eine Zeile je 10 % (und je Phasenwechsel) eines laufenden Jobs."""
+
+    def __init__(self, stream: TextIO, tty: bool | None = None):
+        self.stream = stream
+        self.tty = _isatty(stream) if tty is None else tty
+        self._width = 0  # Länge der zuletzt geschriebenen Terminalzeile
+        self._step = -1
+        self._phase: str | None = None
+
+    def update(self, job: dict[str, Any]) -> None:
+        if self.tty:
+            self._overwrite(self._bar_text(job))
+            return
+        if job.get("state") != flash_mod.JOB_RUNNING:
+            return  # das Ergebnis schreibt der Befehl
+        step = _percent(job) // ESP_FLASH_STEP
+        phase = job.get("phase")
+        if step > self._step or phase != self._phase:
+            self._step, self._phase = max(step, self._step), phase
+            print(self._plain_text(job), file=self.stream, flush=True)
+
+    def close(self) -> None:
+        """Am Terminal die Fortschrittszeile abschließen (sie bleibt stehen)."""
+        if self.tty and self._width:
+            self.stream.write("\n")
+            self.stream.flush()
+            self._width = 0
+
+    def _overwrite(self, text: str) -> None:
+        pad = " " * max(0, self._width - len(text))
+        self.stream.write(f"\r{text}{pad}")
+        self.stream.flush()
+        self._width = len(text) + len(pad)  # so viel steht jetzt in der Zeile
+
+    @staticmethod
+    def _files(job: dict[str, Any]) -> str:
+        return f"file {job.get('file_index', 0)}/{job.get('file_count', '?')}"
+
+    def _bar_text(self, job: dict[str, Any]) -> str:
+        pct = _percent(job)
+        filled = pct * ESP_FLASH_BAR_WIDTH // 100
+        bar = "#" * filled + "." * (ESP_FLASH_BAR_WIDTH - filled)
+        return f"Flashing {job.get('port')} [{bar}] {pct:3d} %  {self._files(job)}  {job.get('phase')}"
+
+    def _plain_text(self, job: dict[str, Any]) -> str:
+        return f"Flashing {job.get('port')}: {_percent(job)} %, {self._files(job)}, {job.get('phase')}"
+
+
+def _isatty(stream: TextIO) -> bool:
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def _percent(job: dict[str, Any]) -> int:
+    try:
+        return max(0, min(100, int(job.get("percent") or 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _flash_seconds(job: dict[str, Any]) -> str:
+    start, end = _parse_ts(job.get("started")), _parse_ts(job.get("ended"))
+    if start is None or end is None:
+        return "?"
+    return f"{(end - start).total_seconds():.1f}"
+
+
+def _poll_flash_job(client: Client, job_id: str) -> dict[str, Any]:
+    """``GET /api/flash/{job}``; ist der Daemon kurz nicht erreichbar, erneut bis ``ESP_FLASH_LOST_S``."""
+    deadline = time.monotonic() + ESP_FLASH_LOST_S
+    while True:
+        try:
+            return client.get(flash_job_path(job_id), timeout=ESP_FLASH_POLL_TIMEOUT_S)
+        except Unreachable:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(ESP_FLASH_POLL_S)
+
+
+def _follow_flash(client: Client, job: dict[str, Any], progress: FlashProgress) -> dict[str, Any]:
+    """Den Job etwa zweimal je Sekunde abfragen, bis er nicht mehr läuft; liefert den letzten Stand."""
+    job_id = str(job["id"])
+    progress.update(job)
+    while job.get("state") == flash_mod.JOB_RUNNING:
+        time.sleep(ESP_FLASH_POLL_S)
+        job = _poll_flash_job(client, job_id)
+        progress.update(job)
+    return job
+
+
+def cmd_esp_flash(args: argparse.Namespace) -> int:
+    out = _output(args)
+    images = _esp_flash_images(args.images)
+    # Projektwahl wie flash: --port genügt; liefert die Projektauswahl ein Projekt, geht es mit
+    project = _release_project(args)
+    body = _esp_flash_body(args, images, project)
+    client = Client()
+    try:
+        resp = client.post(
+            "/api/flash", body, _pq(project) if project else None, timeout=RELEASE_READ_TIMEOUT_S
+        )
+    except Unreachable as exc:
+        _err(f"{exc} — is `dbgmon serve` running? (address via {URL_ENV}); {ESP_FLASH_FALLBACK}")
+        return EXIT_UNREACHABLE
+    except ApiError as exc:
+        if exc.code != "device_owned":
+            raise  # main: Exit 4
+        _err(f"error: {_device_owned_text(exc)} — not flashing. {FORCE_FLASH_HINT}")
+        return EXIT_DEVICE_OWNED
+    except KeyboardInterrupt:
+        _err("interrupted — the flash may have started in the daemon anyway (check: dbgmon status)")
+        return EXIT_INTERRUPTED
+
+    job: dict[str, Any] = resp["job"]
+    job_id = str(job.get("id"))
+    if job.get("forced"):
+        _err(_forced_line(None, (job.get("project") or {}).get("name")))
+    unknown = f"the state of the flash (job {job_id}) is unknown"
+    progress = FlashProgress(sys.stderr)
+    try:
+        job = _follow_flash(client, job, progress)
+    except KeyboardInterrupt:
+        progress.close()
+        _err(f"interrupted — stopped following; the flash keeps running in the daemon (job {job_id})")
+        return EXIT_INTERRUPTED
+    except Unreachable as exc:
+        progress.close()
+        _err(f"{exc} — lost the daemon while flashing; {unknown}")
+        return EXIT_UNREACHABLE
+    except ApiError as exc:
+        progress.close()
+        _err(f"error: {exc.message} ({exc.code}) — {unknown}")
+        return EXIT_ERROR
+    progress.close()
+
+    done = job.get("state") == flash_mod.JOB_DONE
+    if out.as_json:
+        out.json(job)
+    elif done:
+        out.text(f"Flash finished in {_flash_seconds(job)} s")
+    else:
+        print(f"Flash failed: {job.get('error')} (exit code {job.get('rc')})", file=sys.stderr, flush=True)
+    return EXIT_OK if done else EXIT_ERROR
+
+
 # ---------------------------------------------------------------------- lib
 
 
@@ -1820,6 +2089,7 @@ def build_parser() -> argparse.ArgumentParser:
         _add_reset,
         _add_shutdown,
         _add_flash,
+        _add_esp_flash,
         _add_lib,
     ):
         add(sub)

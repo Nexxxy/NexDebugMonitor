@@ -178,6 +178,11 @@ def device_path(mac: str) -> str:
     return f"/api/devices/{urllib.parse.quote(mac, safe='')}"
 
 
+def flash_job_path(job: str) -> str:
+    """``/api/flash/{job}`` mit URL-kodierter Job-Kennung."""
+    return f"/api/flash/{urllib.parse.quote(job, safe='')}"
+
+
 def _query_string(query: dict[str, Any]) -> str:
     """Query-String; ``None`` entfällt, Listen werden zu wiederholten Parametern."""
     pairs: list[tuple[str, str]] = []

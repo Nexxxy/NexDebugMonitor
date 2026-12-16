@@ -15,7 +15,7 @@ import subprocess
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import FakeFactory, FakeMacReader, assign, connected, make_manager, wait_until
+from conftest import FakeFactory, FakeMacReader, LocalClient, assign, connected, make_manager, wait_until
 from dbgmon.projects import ProjectManager
 from dbgmon.server import WEB_DIR, create_app
 from dbgmon.store import UNKNOWN_ID, Store
@@ -33,12 +33,13 @@ PROJECT_SCOPED = (
     "/api/port/release",
     "/api/port/acquire",
     "/api/reset",
+    "/api/flash",
 )
 
 
 @pytest.fixture
 def client(manager: ProjectManager):
-    with TestClient(create_app(manager)) as c:
+    with LocalClient(create_app(manager)) as c:
         yield c
 
 
@@ -47,7 +48,7 @@ def two(manager: ProjectManager, factory: FakeFactory):
     """Zwei Projekte mit Fake-Serial, laufende App."""
     a = manager.create("a", "COM3")
     b = manager.create("b", "COM4")
-    with TestClient(create_app(manager)) as c:
+    with LocalClient(create_app(manager)) as c:
         assign(manager, "COM3", a["id"])
         assign(manager, "COM4", b["id"])
         yield c, a["id"], b["id"], factory
@@ -480,6 +481,81 @@ def test_obfuscate_send(client: TestClient) -> None:
     assert "prefs.obfuscate = dom.obfuscate.checked;" in code
 
 
+def test_app_js_flash_progress_inline() -> None:
+    """Daemon-Flash: Fortschritt nur als Balken in der Zeile „Flash started …“ (start_line_id)."""
+    code = _app_js_code()
+    # WS-Nachricht flash → onFlash; der Job wird nach start_line_id gemerkt
+    handler = code[code.index("ws.onmessage = (ev) => {") : code.index("ws.onclose = () => {")]
+    assert "msg.type === 'flash'" in handler and "onFlash(msg.flash)" in handler
+    on_flash = _function(code, "function onFlash(")
+    assert "job.start_line_id" in on_flash and "S.flashJobs.set(key, job)" in on_flash
+    assert "staleFlash(" in on_flash  # ein älterer Stand überschreibt keinen neueren
+    assert "FLASH_JOBS_MAX" in on_flash  # gekappt
+    # nur diese eine Zeile wird aktualisiert, kein Neuaufbau des Logs
+    assert "renderFlashBar(" in on_flash
+    for rebuild in ("renderView(", "resetLive(", "selectProject("):
+        assert rebuild not in on_flash, rebuild
+    # zentrale Render-Funktion einer Zeile hängt den Balken an (auch nach Filter-/Sitzungs-/
+    # Projektwechsel und vor der Zeile eingetroffenen Ereignissen)
+    row = _function(code, "function makeRow(")
+    assert "S.flashJobs.get(line.id)" in row and "renderFlashBar(text, job)" in row
+    # Map bleibt über Projektwechsel erhalten (Zeilen-ids sind global)
+    assert "flashJobs" not in _function(code, "function resetProjectView(")
+    # Balken: Füllung = percent, dahinter Prozent und Phase; done voll, failed behält den Stand
+    view = _function(code, "function flashView(")
+    for text in ("'100 %'", "% · failed", "connecting …", "verifying …", "file ${i}/${n}", "cls: 'busy'"):
+        assert text in view, text
+    bar = _function(code, "function renderFlashBar(")
+    assert "'progressbar'" in bar and ".style.width" in bar and "aria-valuenow" in bar
+    # Wiederherstellung: Project.flash und GET /api/flash (Fehler, z. B. 404, still ignoriert)
+    assert "if (st.flash) onFlash(st.flash);" in _function(code, "function setStatus(")
+    load = _function(code, "async function initialLoad(")
+    assert "api('GET', pq('/api/flash', pid)).catch(() => null)" in load
+    assert load.index("onFlash(flashData.job)") < load.index("resetLive(data.lines)")
+    assert "api('GET', pq('/api/flash', pid))" in _function(code, "async function loadFlashJob(")
+    # kein Flash-Dialog, kein zusätzliches Element: kein POST /api/flash aus der UI
+    assert "'POST', pq('/api/flash'" not in code
+
+
+def test_app_js_flashing_state_locks_controls(client: TestClient) -> None:
+    source = _app_js()
+    code = _app_js_code()
+    assert "flashing: 'flashing …'" in source and "flashing: '↯'" in source
+    controls = _function(code, "function applyControls(")
+    block = controls[controls.index("st.state === 'flashing'") :]
+    for ctl in ("dom.btnSend", "dom.btnReset", "dom.btnRelease", "dom.btnAcquire", "dom.portSel", "dom.baud",
+                "dom.configApply"):
+        assert ctl in block, ctl
+    # bestehende Sperrgründe bleiben
+    assert "c.disabled = off || sys;" in controls and "st.state === 'standby'" in controls
+    assert "S.status.state === 'flashing'" in _function(code, "async function send(")
+    # Identify/Zuordnen im Popup gesperrt, solange die Verbindung flasht
+    detect = _function(code, "function renderDetect(")
+    assert "conn.state === 'flashing'" in detect
+    assert "dom.ddAutodetect.disabled = d.busy || flashing;" in detect
+    assert "dom.ddSelect.disabled = d.busy || flashing" in detect
+    # Fehlertexte
+    failure = _function(code, "function failureText(")
+    assert "'port_flashing'" in failure and "'flash_running'" in failure
+    css = client.get("/ui/style.css").text
+    for rule in (".badge.state-flashing", ".dot.state-flashing", "#project-select option.state-flashing"):
+        assert rule in css, rule
+
+
+def test_css_flash_bar(client: TestClient) -> None:
+    css = client.get("/ui/style.css").text
+    track = re.search(r"\.flash-track \{(.*?)\}", css, flags=re.S)
+    assert track and "width: 15cm;" in track.group(1) and "max-width:" in track.group(1)
+    for rule in (".flash-bar {", ".flash-fill {", ".flash-label {", ".flash-done .flash-fill",
+                 ".flash-failed .flash-fill", ".flash-busy .flash-fill", "@keyframes flash-slide"):
+        assert rule in css, rule
+    # helles und dunkles Theme
+    dark = css[css.index("@media (prefers-color-scheme: dark)") :]
+    for var in ("--flash-bg:", "--flash-fill:", "--flash-done:", "--flash-failed:", "--state-flashing:"):
+        assert var in css[: css.index("@media (prefers-color-scheme: dark)")], var
+        assert var in dark, var
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="node nicht installiert")
 def test_app_js_syntax() -> None:
     node = shutil.which("node")
@@ -583,7 +659,7 @@ def boards(store: Store, factory: FakeFactory, macs: FakeMacReader):
     m = make_manager(store, factory, macs, buffer_seconds=0.2, buffer_lines=50)
     a = m.create("a", "COM3")["id"]
     b = m.create("b", "COM4")["id"]
-    with TestClient(create_app(m)) as c:
+    with LocalClient(create_app(m)) as c:
         connected(m, "COM3")
         connected(m, "COM4")
         yield c, a, b, factory, macs

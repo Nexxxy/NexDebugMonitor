@@ -17,7 +17,8 @@ Beendet den Daemon geordnet (daemonweit, alle Projekte): schreibt je Projekt
 die `system`-Zeile `Daemon shutting down (<anlass>)`, schließt alle COM-Ports,
 beendet offene `wait`-Aufrufe (Antwort `timeout`) und WebSocket-Verbindungen,
 schließt die Datenbank und beendet den Prozess. Laufende Freigaben enden
-dabei; die Ports bleiben geschlossen.
+dabei; die Ports bleiben geschlossen. Ein laufender Flash wird abgebrochen
+([[spec_rest_flash#Ablauf]]).
 
 **Request:** `{ "reason": "web UI" }` — optional, Freitext für den
 Anlass in der `system`-Zeile, Standard `API`.
@@ -40,6 +41,9 @@ enden sofort: `wait` mit `timeout`, `WS /api/stream` mit `shutdown`.
 ## `WS /api/stream`
 
 WebSocket für den Live-Strom **eines Projekts** (Web-UI, `dbgmon tail -f`).
+Nennen `Host` oder `Origin` des Aufbaus keinen lokalen Hostnamen
+([[spec_rest#Allgemeines]], Zugriffsschutz), lehnt der Server den Aufbau mit
+einer HTTP-Antwort 403 ohne Body ab.
 
 | Parameter | Bedeutung |
 |---|---|
@@ -56,9 +60,18 @@ Der Server sendet JSON-Nachrichten, eine je Frame:
 { "type": "project_deleted" }
 { "type": "project_deleted", "moved_to": "<neue id>" }
 { "type": "lines_moved", "port": "COM3", "to": { "id": "<id>", "name": "<name>" }, "first_id": 4502, "last_id": 4711, "count": 38 }
+{ "type": "flash",  "flash":  { /* FlashJob */ } }
 { "type": "error",  "error":  { "code": "invalid_param", "message": "…" } }
 { "type": "shutdown" }
 ```
+
+- `flash` kommt für den `FlashJob` ([[spec_rest_flash#FlashJob (Datenobjekt)]]) des
+  Projekts, in dessen Verlauf die Flash-Zeilen stehen (ohne Projekt: auf dem
+  Strom von `Unknown`): beim Start, bei jeder Fortschrittsänderung und am
+  Ende (`state` `done` oder `failed`). Der Fortschritt ist gedrosselt — höchstens
+  etwa 5 Nachrichten je Sekunde, nur bei Änderung. Die `status`-Nachrichten
+  kommen davon unabhängig bei den Zustandswechseln; `Project.flash` trägt den
+  laufenden Job.
 
 - `shutdown` kommt, wenn der Daemon über `POST /api/shutdown` beendet
   wird, nach den noch ausstehenden `line`- und `status`-Nachrichten;

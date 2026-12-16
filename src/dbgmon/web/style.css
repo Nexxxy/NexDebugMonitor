@@ -35,7 +35,15 @@
   --state-no_port: #6b7280;
   --state-unknown: #6b7280;
   --state-system: #6d4fa3;
+  --state-flashing: #0e7490;
   --danger: #c81e1e;
+
+  /* Flash-Fortschritt inline in der Zeile „Flash started …“ */
+  --flash-bg: #e5e7eb;
+  --flash-border: #c3c8d0;
+  --flash-fill: #2563eb;
+  --flash-done: #16a34a;
+  --flash-failed: #dc2626;
 
   /* Zustandspunkte der Projektauswahl: grün / gelb / grau; standby neutral (Port offen,
      Board gehört gerade einem anderen bzw. keinem Projekt) */
@@ -44,6 +52,7 @@
   --dot-connecting: #eab308;
   --dot-released: #9ca3af;
   --dot-no_port: #d1d5db;
+  --dot-flashing: #0891b2;
 
   --toast-error-bg: #c81e1e;
   --toast-ok-bg: #15803d;
@@ -87,13 +96,21 @@
     --state-no_port: #5b6370;
     --state-unknown: #5b6370;
     --state-system: #9d84d2;
+    --state-flashing: #0e7c94;
     --danger: #dc2626;
+
+    --flash-bg: #2a2e36;
+    --flash-border: #454c58;
+    --flash-fill: #6d9eff;
+    --flash-done: #22c55e;
+    --flash-failed: #ef4444;
 
     --dot-connected: #22c55e;
     --dot-standby: #64748b;
     --dot-connecting: #facc15;
     --dot-released: #8d95a0;
     --dot-no_port: #4b5260;
+    --dot-flashing: #22d3ee;
 
     --toast-error-bg: #b91c1c;
     --toast-ok-bg: #15803d;
@@ -186,6 +203,7 @@ header { flex: none; border-bottom: 1px solid var(--border); background: var(--b
 .badge.state-released { background: var(--state-released); }
 .badge.state-no_port { background: var(--state-no_port); }
 .badge.state-identifying { background: var(--accent); }
+.badge.state-flashing { background: var(--state-flashing); }
 .badge.state-system { background: var(--state-system); }
 
 header.stale .badge { opacity: 0.5; }
@@ -292,6 +310,7 @@ fieldset label.lvl-error { color: var(--lvl-error); }
 .dot.state-released { background: var(--dot-released); }
 .dot.state-no_port { background: var(--dot-no_port); }
 .dot.state-identifying { background: var(--accent); }
+.dot.state-flashing { background: var(--dot-flashing); }
 header.stale .dot { opacity: 0.5; }
 
 /* Farbe in der aufgeklappten Liste (nicht jeder Browser zeigt sie; das Symbol
@@ -303,6 +322,7 @@ header.stale .dot { opacity: 0.5; }
 #project-select option.state-released { color: var(--muted); }
 #project-select option.state-no_port { color: var(--muted); }
 #project-select option.state-identifying { color: var(--accent); }
+#project-select option.state-flashing { color: var(--dot-flashing); }
 #project-select option.system { color: var(--state-system); font-style: italic; }
 
 /* System-Projekt Unknown: Markierung neben der Projektauswahl */
@@ -520,6 +540,57 @@ main {
 .tag-partial { margin: 0 0 0 1ch; color: var(--lvl-warn); border-style: dashed; }
 
 .row.partial .c-text { text-decoration: underline dotted var(--muted); text-underline-offset: 3px; }
+
+/* Flash-Fortschritt: Balken (~15 cm) inline hinter dem Text der Zeile „Flash started …“,
+   dahinter Prozent und Phase. Kein eigenes UI-Element außerhalb der Zeile. */
+.flash-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 1ch;
+  margin-left: 2ch;
+  font-style: normal;
+  white-space: nowrap;
+  vertical-align: -2px;
+}
+.flash-track {
+  position: relative;
+  display: inline-block;
+  width: 15cm;
+  max-width: 45vw;
+  height: 0.95em;
+  border: 1px solid var(--flash-border);
+  border-radius: 3px;
+  background: var(--flash-bg);
+  overflow: hidden;
+}
+.flash-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 0;
+  background: var(--flash-fill);
+  transition: width 0.2s linear;
+}
+.flash-label { color: var(--fg); font-variant-numeric: tabular-nums; }
+.flash-done .flash-fill { background: var(--flash-done); }
+.flash-done .flash-label { color: var(--flash-done); font-weight: 600; }
+.flash-failed .flash-track { border-color: var(--flash-failed); }
+.flash-failed .flash-fill { background: var(--flash-failed); }
+.flash-failed .flash-label { color: var(--flash-failed); font-weight: 600; }
+/* unbekannter Fortschritt (Verbinden/Löschen): ein Stück wandert durch den Balken */
+.flash-busy .flash-fill {
+  width: 30%;
+  transition: none;
+  animation: flash-slide 1.2s ease-in-out infinite;
+}
+@keyframes flash-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(334%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .flash-busy .flash-fill { animation: none; width: 100%; opacity: 0.35; }
+}
 
 .session-sep {
   margin: 8px 0 2px;

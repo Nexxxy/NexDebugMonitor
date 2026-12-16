@@ -12,7 +12,8 @@ Debuggen von Arduino- und ESP32-Programmen: Ein Daemon hält die serielle
 Verbindung zum Board, speichert jede Zeile und stellt sie über REST-API, CLI
 `dbgmon` und Web-UI bereit. Ein fremdes Projekt kann darüber Logs mitlesen,
 die History durchsuchen, auf bestimmte Ausgaben warten, an das Board senden
-und den COM-Port zum Flashen freigeben. Diese Seite zeigt nur den Einstieg;
+und den COM-Port zum Flashen freigeben — oder ESP-Boards vom Daemon flashen
+lassen. Diese Seite zeigt nur den Einstieg;
 die Verträge stehen in den verlinkten Notes ([[#Wo steht was]]).
 
 > [!important] Ändert sich die Version, Spec durchsehen
@@ -74,6 +75,11 @@ dbgmon handshake --known 0.4.0
 - Basis-URL ist `http://127.0.0.1:3333`; clientseitig lesen CLI und Skripte
   die Umgebungsvariable `DBGMON_URL`, wenn der Daemon woanders lauscht.
 - Der Daemon lauscht nur auf `127.0.0.1`, es gibt keine Authentifizierung.
+  Beantwortet werden nur Anfragen, deren `Host` (und `Origin`) `127.0.0.1`,
+  `localhost` oder `[::1]` nennt (Port beliebig); jeder andere Name — auch die
+  LAN-IP oder der Rechnername — bekommt 403 `forbidden`. Clients sprechen den
+  Daemon deshalb über `127.0.0.1` bzw. `localhost` an
+  ([[spec_rest#Allgemeines]]).
 - Antwortet nichts, läuft er nicht: Starte ihn nach [[howto_betrieb]]
   (`run.bat` bzw. `run.sh` im Root von debugMonitor).
 
@@ -97,9 +103,22 @@ Firmware-Repo legt `dbgmon init` die Projekt-Datei `.dbgmon.json` an, aus der
 die CLI das Projekt ohne `-p` liest — Details in [[spec_cli#Projekt-Datei]]
 und die Einrichtung in [[howto_esp32]].
 
-## 4. Flashen: Port freigeben, Board schützen
+## 4. Flashen: Daemon flasht oder Port freigeben, Board schützen
 
-Flash-Werkzeuge brauchen den COM-Port exklusiv. Am einfachsten:
+**ESP-Boards flasht der Daemon auf Wunsch selbst:** `dbgmon esp-flash OFFSET
+FILE …` bzw. `POST /api/flash?project=<id aus .dbgmon.json>` mit Parametern und
+`images` (Offset, absolute `.bin`-Datei) — keine rohen `esptool`-Argumente. Der
+Daemon schließt den Port, führt `esptool` aus, meldet den Fortschritt
+(`GET /api/flash/{job}`, WebSocket-Nachricht `flash`, Web-UI-Balken), öffnet den
+Port wieder und startet das Board neu. Während des Flashs steht das Projekt im
+Zustand `flashing` (`send`/`reset` sind 409 `port_not_connected`, `release` und
+Port-Änderungen 409 `port_flashing`). Der Flash-Schutz (`device_owned`,
+`force_flash` nur nach Rückfrage beim Nutzer) gilt wie unten. Einzelheiten:
+[[spec_rest_flash]] und [[howto_esp32#6. Flashen]].
+
+Der Weg unten bleibt für eigene Flash-Werkzeuge, andere Boards und den Fall,
+dass der Daemon-Flash nicht geht. Flash-Werkzeuge brauchen den COM-Port
+exklusiv. Am einfachsten:
 `dbgmon flash --port COMx -- <Flash-Befehl>` (gibt den Port frei und holt ihn
 zurück). Bindet dein Skript den Monitor selbst ein, folgt es dem
 [[spec_rest_port#Flash-Hook (Vertrag für Flash-Werkzeuge)]]:
@@ -174,6 +193,7 @@ Auswahl und Flash-Freigabe. Das Makro gehört zum Lib-Kern: Nach einer Aktualisi
 | Welches Board an einem Port steckt, wem es gehört, wohin die Zeilen gehen (Projekt `Unknown`) | [[spec_rest_geraete]] |
 | Zeilen lesen, suchen, warten; Sitzungen; senden (Geheimnisse mit `obfuscate` senden, damit nur `***` im Verlauf steht) | [[spec_rest_zeilen]] |
 | Port freigeben, wieder holen, Flash-Hook | [[spec_rest_port]] |
+| Flashen über den Daemon (`POST /api/flash`, `FlashJob`, Fortschritt) | [[spec_rest_flash]] |
 | Live-Stream (WebSocket) | [[spec_rest_stream]] |
 | CLI-Befehle, Exit-Codes, Projekt-Datei | [[spec_cli]] |
 | Zeilenformat, Level, Sitzungen | [[spec_protokoll]] |

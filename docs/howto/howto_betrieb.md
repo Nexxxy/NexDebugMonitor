@@ -59,6 +59,11 @@ Zustand **je Projekt** aus (Zustand, Port, Baudrate, letzter Fehler) und
 öffnen die Web-UI im Browser: <http://127.0.0.1:3333/>. Meldungen,
 Logdateien und Exit-Codes sind bei beiden gleich.
 
+Die Web-UI und die API sind **nur über `127.0.0.1` bzw. `localhost`** (auch
+`[::1]`) erreichbar. Ruft du sie über die LAN-IP oder den Rechnernamen auf,
+antwortet der Daemon mit 403 `forbidden` — das ist Absicht, kein Fehler
+([[spec_rest#Allgemeines]]).
+
 `run.bat` und `kill.bat` lassen sich auch per Doppelklick im Explorer
 starten (ohne Argumente, also mit der gespeicherten Konfiguration). Das
 Fenster wartet am Ende auf einen Tastendruck, damit du die Ausgabe lesen
@@ -194,7 +199,12 @@ Board-Zeit; das Zeilenformat steht in [[spec_protokoll]].
   Programm (Arduino-IDE, Flash-Werkzeug, Terminal) hält den COM-Port. Beende
   es oder gib den Port frei — der Daemon versucht es jede Sekunde neu.
 - **Port wird von einem Flash-Werkzeug gebraucht:** `dbgmon release`
-  bzw. der Flash-Hook ([[howto_esp32]]).
+  bzw. der Flash-Hook ([[howto_esp32]]). ESP-Boards kann der Daemon auch selbst
+  flashen (`dbgmon esp-flash`, [[howto_esp32#6. Flashen]]).
+- **Die Web-UI oder die API antwortet mit 403 `forbidden`:** Du hast den Daemon
+  nicht über `127.0.0.1`/`localhost` aufgerufen (z. B. LAN-IP oder
+  Rechnername). Nimm `http://127.0.0.1:<port>/` bzw. setze `DBGMON_URL`
+  entsprechend.
 - **Zeilen erscheinen nicht im erwarteten Projekt:** Das Board ist noch keinem
   Projekt zugeordnet — die Zeilen stehen im System-Projekt `Unknown`
   (`dbgmon tail -p Unknown`) und wandern ins Projekt, sobald das Board

@@ -36,6 +36,14 @@ Zeile in einen gelöschten bzw. umgehängten Verlauf fällt.
 Die Freigabe mit Flash-Schutz identifiziert das Board ohne Sperre (das dauert Sekunden)
 und prüft, ordnet zu und gibt danach unter ``_lock`` und der Verbindungs-Sperre frei
 (``_release_protected``).
+
+Daemon-Flash (spec_rest_flash, ``flash``): dieselben Runden des Flash-Schutzes
+(``_flash_protected_rounds``), aber ``Link.flash_begin`` statt der Freigabe; Registry und
+Hintergrund-Thread je Job stehen in ``flashjobs.FlashJobs``. Solange ein Port geflasht
+wird, sind alle Operationen, die ihn anfassen würden (``release``, ``acquire``,
+``identify``, ``assign``, Port-/Baud-Änderung, Löschen eines Projekts mit diesem Port),
+409 ``port_flashing``; ``sync_baud`` wartet bis nach dem Flash. ``stop`` bricht laufende
+Flashs ab.
 """
 
 from __future__ import annotations
@@ -60,11 +68,22 @@ from .connection import (
     Connection,
 )
 from .errors import ProjectError
+from .flash import (
+    DEFAULT_RUNNER,
+    DEFAULT_TIMEOUT_S,
+    FlashError,
+    FlashJob,
+    FlashRequest,
+    FlashRunner,
+    after_mode,
+    parse_request,
+)
+from .flashjobs import AfterMode, FlashJobs, FlashRun, new_job_id, start_text
 from .identify import DEFAULT_READER, MacReader, normalize_mac
-from .link import RELEASED, PortLister, SerialFactory, open_serial, system_ports
+from .link import FLASHING, IDENTIFYING, RELEASED, PortLister, SerialFactory, open_serial, system_ports
 from .monitor import CLEARED_TEXT, Monitor
 from .projectfile import canonical_uuid
-from .store import DEFAULT_BAUD, END_PORT_REMOVED, KEEP, UNKNOWN_ID, UNKNOWN_NAME, Store
+from .store import DEFAULT_BAUD, END_PORT_REMOVED, KEEP, UNKNOWN_ID, UNKNOWN_NAME, Store, iso, now_local
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +98,10 @@ _NOT_RELEASED: dict[str, Any] = {
 }
 # Runden der Freigabe mit Flash-Schutz (neu, wenn dazwischen ein anderes Identifizieren begann)
 _RELEASE_ROUNDS = 3
+
+
+class _Retry(Exception):
+    """Daemon-Flash mit Schutz: gerade läuft ein anderes Ermitteln — neue Runde."""
 
 
 # ---------------------------------------------------------------------- Prüfungen
@@ -178,8 +201,12 @@ class ProjectManager:
         mac_reader: MacReader = DEFAULT_READER,
         buffer_seconds: float = BUFFER_SECONDS,
         buffer_lines: int = BUFFER_LINES,
+        flash_runner: FlashRunner = DEFAULT_RUNNER,
+        flash_after: AfterMode = after_mode,
+        flash_timeout_s: float = DEFAULT_TIMEOUT_S,
     ):
         self.store = store
+        self._flash = FlashJobs(self, flash_runner, flash_after, flash_timeout_s)
         self._factory = serial_factory
         self._retry_interval = retry_interval
         self._clock = clock
@@ -209,13 +236,15 @@ class ProjectManager:
             if self._started:
                 return
             self._started = True
+            self._flash.reset()
             for mon in self.monitors:
                 if not mon.system:
                     mon.note(f"Daemon started, {mon.config_text()}")
             self._sync_connections()
 
     def stop(self) -> None:
-        """Alle Verbindungen schließen."""
+        """Laufende Flashs abbrechen (kurz auf sie warten), alle Verbindungen schließen."""
+        self._flash.stop()
         with self._lock:
             self._started = False
             conns = list(self._connections.values())
@@ -329,7 +358,8 @@ class ProjectManager:
             return
         st = conn.link.status()
         baud = self.connection_baud(conn)
-        if st.baud == baud or (st.state == RELEASED and not end_release):
+        # während flashing gilt die Baudrate beim Wiederöffnen nach dem Flash
+        if st.baud == baud or st.state == FLASHING or (st.state == RELEASED and not end_release):
             return
         fut = conn.link.configure(baud=baud)
         if wait:
@@ -348,6 +378,7 @@ class ProjectManager:
     def identify(self, port: str | None, timeout_s: float = IDENTIFY_TIMEOUT_S) -> dict[str, Any]:
         """Identität der Verbindung ermitteln: ``{identified, message, connection}``."""
         conn = self._conn_for(port)
+        self._refuse_flashing(conn.port)
         identified, message = conn.identify(timeout_s)
         return {"identified": identified, "message": message, "connection": conn.status()}
 
@@ -358,6 +389,7 @@ class ProjectManager:
             raise ProjectError("invalid_param", "project is missing")
         mon = self.get(project)
         with self._lock:
+            self._refuse_flashing(conn.port)
             conn.assign(mon.project_id, BY_SELECT, force=force)
         return conn.status()
 
@@ -486,6 +518,7 @@ class ProjectManager:
                     )
             if port is None:
                 raise ProjectError("invalid_param", "project (query) or port (body) is missing")
+            self._refuse_flashing(port)
             if mon is None or mon.system:
                 return self._release_unprotected(port, timeout_s)
         return self._release_protected(mon.project_id, port, timeout_s, force_flash)
@@ -525,27 +558,43 @@ class ProjectManager:
         Hat in der Zwischenzeit ein anderes Ermitteln begonnen oder wurde die Verbindung des
         Ports ersetzt, beginnt die Runde neu (höchstens ``_RELEASE_ROUNDS``).
         """
+
+        def release(conn: Connection, mon: Monitor, final: bool) -> dict[str, Any] | None:
+            self._refuse_flashing(conn.port)  # ein Daemon-Flash kann dazwischen begonnen haben
+            result = conn.release_for_flash(project_id, force_flash, timeout_s, final=final)
+            if result is None:
+                return None
+            mac, forced = result
+            return {
+                "released": True, "project": mon.project_id, "port": conn.port, "mac": mac,
+                "forced": forced, "status": mon.status(),
+            }
+
+        # ohne Verbindung bzw. wenn sie ständig ersetzt wurde: nichts freigegeben
+        return self._flash_protected_rounds(project_id, port, release) or dict(_NOT_RELEASED)
+
+    def _flash_protected_rounds(
+        self, project_id: str, port: str, action: Callable[[Connection, Monitor, bool], Any]
+    ) -> Any:
+        """Runden des Flash-Schutzes (``release`` und ``flash``): ohne Sperre die Identität
+        ermitteln (``prepare_flash``), dann unter ``_lock`` ``action(conn, mon, final)`` — das
+        prüft, ordnet zu und schickt das Link-Kommando. ``action`` liefert ``None``, wenn
+        gerade ein anderes Ermitteln läuft (neue Runde). Ergebnis: das von ``action`` bzw.
+        ``None`` ohne Verbindung (oder wenn sie in jeder Runde ersetzt wurde)."""
         for round_nr in range(_RELEASE_ROUNDS):
             conn = self.connection(port)
             if conn is None:
                 self.get(project_id)  # Projekt inzwischen gelöscht: not_found
-                return dict(_NOT_RELEASED)
+                return None
             conn.prepare_flash()
             with self._lock:
                 mon = self.get(project_id)
                 if self.connection(port) is not conn:
                     continue
-                result = conn.release_for_flash(
-                    project_id, force_flash, timeout_s, final=round_nr == _RELEASE_ROUNDS - 1
-                )
-                if result is None:
-                    continue
-                mac, forced = result
-                return {
-                    "released": True, "project": mon.project_id, "port": conn.port, "mac": mac,
-                    "forced": forced, "status": mon.status(),
-                }
-        return dict(_NOT_RELEASED)  # Verbindung des Ports wurde ständig ersetzt
+                result = action(conn, mon, round_nr == _RELEASE_ROUNDS - 1)
+                if result is not None:
+                    return result
+        return None
 
     def acquire(self, project: str | None, port: str | None) -> dict[str, Any]:
         """``POST /api/port/acquire``: Freigabe beenden; Ergebnis ``Project``.
@@ -569,10 +618,166 @@ class ProjectManager:
             else:
                 raise ProjectError("invalid_param", "project (query) or port (body) is missing")
             if conn is not None:
+                self._refuse_flashing(conn.port)
                 conn.link.acquire().result(COMMAND_TIMEOUT_S)
                 self.sync_baud(conn)
             assert mon is not None
             return mon.status()
+
+    # ------------------------------------------------------------------ Daemon-Flash
+
+    def is_flashing(self, port: str | None) -> bool:
+        """Läuft am Port ein Daemon-Flash (Job reserviert bzw. Verbindung in ``flashing``)?"""
+        if not port:
+            return False
+        if self._flash.active(port) is not None:
+            return True
+        conn = self.connection(port)
+        return conn is not None and conn.link.status().state == FLASHING
+
+    def _refuse_flashing(self, port: str | None) -> None:
+        """409 ``port_flashing``, solange der Daemon den Port flasht (spec_rest_flash#Ablauf)."""
+        if self.is_flashing(port):
+            raise ProjectError("port_flashing", f"Port {port} is being flashed")
+
+    def flash_status(self, port: str | None) -> dict[str, Any] | None:
+        """``Project.flash``: der Job, der den Port gerade belegt (der Aufrufer prüft ``flashing``)."""
+        job = self._flash.active(port)
+        return job.to_dict() if job is not None else None
+
+    def flash_job(self, job_id: str) -> dict[str, Any]:
+        """``GET /api/flash/{job}``; ``not_found`` für unbekannte (bzw. herausgefallene) Jobs."""
+        job = self._flash.get(job_id)
+        if job is None:
+            raise ProjectError("not_found", f"Flash job {job_id} does not exist")
+        return job.to_dict()
+
+    def flash_job_of(self, project: str) -> dict[str, Any] | None:
+        """``GET /api/flash?project=``: laufender Job des Projekts, sonst sein letzter."""
+        mon = self.get(project)
+        job = self._flash.for_project(mon.project_id, mon.port)
+        return job.to_dict() if job is not None else None
+
+    def flash(self, project: str | None, body: Any) -> dict[str, Any]:
+        """``POST /api/flash``: Auftrag prüfen, Flash starten, ``FlashJob`` (läuft im Hintergrund).
+
+        Semantik von Projekt und Port wie ``release`` (spec_rest_flash): mit Projekt (nicht
+        ``Unknown``) und einer Verbindung am Port greift der Flash-Schutz
+        (``_flash_protected_rounds`` mit ``Connection.begin_flash`` statt der Freigabe); nur
+        mit Port bzw. mit ``Unknown`` ohne Schutz. Ohne Verbindung am Port (kein Projekt trägt
+        ihn ein) flasht der Daemon ohne Zeilen und ohne Link.
+        """
+        try:
+            request = parse_request(body)
+        except FlashError as exc:
+            raise ProjectError(exc.code, exc.message) from exc
+        port = request.port
+        with self._lock:
+            mon = self.get(project) if project else None
+            if mon is not None and port is None:
+                port = mon.port
+                if port is None:
+                    raise ProjectError(
+                        "no_port_configured", f"Project {mon.name} has no port — nothing to flash"
+                    )
+            if port is None:
+                raise ProjectError("invalid_param", "project (query) or port (body) is missing")
+            conn = self.connection(port)
+            self._check_flash_start(port, conn, entry=True)
+            if conn is None:
+                return self._start_flash(request, port, None, None, UNKNOWN_ID, lambda job: None)
+            if mon is None or mon.system:
+                owner = self.port_owner(conn)
+
+                def begin(job: FlashJob) -> None:
+                    conn.link.flash_begin().result(COMMAND_TIMEOUT_S)
+
+                return self._start_flash(
+                    request, conn.port, conn, owner.project_id if owner else None, conn.target, begin
+                )
+            project_id = mon.project_id
+
+        def protected(conn: Connection, mon: Monitor, final: bool) -> dict[str, Any] | None:
+            def begin(job: FlashJob) -> None:
+                result = conn.begin_flash(
+                    project_id, request.force_flash, final=final,
+                    check=lambda: self._check_flash_start(conn.port, conn, entry=False),
+                )
+                if result is None:  # gerade läuft ein anderes Ermitteln: neue Runde
+                    raise _Retry
+                job.update(forced=result[1])  # per force_flash eingetragen (wie release)
+
+            try:
+                return self._start_flash(request, conn.port, conn, project_id, project_id, begin)
+            except _Retry:
+                return None
+
+        job = self._flash_protected_rounds(project_id, port, protected)
+        if job is None:
+            raise ProjectError(
+                "port_not_connected", f"The connection of port {port} changed — try again"
+            )
+        return job
+
+    def _check_flash_start(self, port: str, conn: Connection | None, entry: bool) -> None:
+        """Zustandsprüfungen vor dem Start (unter ``_lock``): ``flash_running``,
+        ``port_released`` und — nur beim Eintritt (``entry``), bevor der Flash-Schutz selbst
+        identifiziert — ``port_not_connected`` in ``identifying``. Ohne ``entry`` (unter der
+        Verbindungs-Sperre, der eigene Job ist schon reserviert) zählt nur der Link."""
+        job = self._flash.active(port) if entry else None
+        if job is not None:
+            raise ProjectError("flash_running", f"Port {job.port} is already being flashed (job {job.id})")
+        if conn is None:
+            return
+        state = conn.link.status().state
+        if state == FLASHING:
+            raise ProjectError("flash_running", f"Port {conn.port} is already being flashed")
+        if state == RELEASED:
+            raise ProjectError("port_released", f"Port {conn.port} is currently released")
+        if entry and state == IDENTIFYING:
+            raise ProjectError(
+                "port_not_connected", f"Port {conn.port} is not connected (state: {state})"
+            )
+
+    def _start_flash(
+        self,
+        request: FlashRequest,
+        port: str,
+        conn: Connection | None,
+        owner: str | None,
+        line_project: str,
+        begin: Callable[[FlashJob], None],
+    ) -> dict[str, Any]:
+        """Job anlegen, Port reservieren, ``begin`` (Link nach ``flashing``), Start-Zeile,
+        Hintergrund-Thread. Scheitert ``begin``, ist der Port wieder frei."""
+        job = FlashJob(
+            new_job_id(), self.project_ref(owner), port, request.chip, len(request.images),
+            request.total_bytes, iso(now_local()),
+        )
+        self._flash.reserve(port, job)
+        try:
+            begin(job)
+        except BaseException:
+            self._flash.unreserve(port, job)
+            raise
+        run = FlashRun(job, request, port, conn, line_project)
+        if conn is not None:
+            try:
+                line = conn.flash_line(line_project, start_text(job, request))
+            except Exception:  # der Flash läuft trotzdem
+                log.exception("Could not write the flash start line")
+                line = None
+            if line is not None:
+                job.update(start_line_id=line["id"])
+        started = job.to_dict()  # Antwort 202: Stand vor dem ersten Fortschritt (preparing)
+        self._flash.start(run)
+        if conn is not None:
+            self.connection_changed(conn)  # Project.flash mit start_line_id
+        return started
+
+    def publish(self, project_id: str, kind: str, payload: dict[str, Any]) -> None:
+        """Ereignis an die Listener (``flash`` aus dem Flash-Thread)."""
+        self._publish(project_id, kind, payload)
 
     # ------------------------------------------------------------------ Projekte ändern
 
@@ -662,6 +867,13 @@ class ProjectManager:
                 raise ProjectError("id_taken", f"The id {new_id} already belongs to project {other.name}")
             clear_port = clear_port and mon.port is not None  # ohne Port: nichts zu entfernen
             old_port, old_baud = mon.port, mon.baud
+            port_change = clear_port or (
+                port is not None and (old_port is None or _key(port) != _key(old_port))
+            )
+            if port_change or (baud is not None and baud != old_baud):
+                # Port/Baud eines Ports, der gerade geflasht wird (alter wie neuer): nichts ändern
+                self._refuse_flashing(old_port)
+                self._refuse_flashing(port)
             if rekey:
                 assert new_id is not None
                 old_id: str | None = mon.project_id
@@ -799,6 +1011,7 @@ class ProjectManager:
         with self._lock:
             mon = self.get(ref)
             _check_not_system(mon)
+            self._refuse_flashing(mon.port)  # sein Port wird gerade geflasht
             pid = mon.project_id
             with self._all_connections_locked() as conns:
                 affected = [c for c in conns if c.assigned == pid]

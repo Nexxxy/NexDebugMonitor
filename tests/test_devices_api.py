@@ -6,9 +6,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from fastapi.testclient import TestClient
 
-from conftest import FakeFactory, FakeMacReader, connected, make_manager, wait_until
+from conftest import FakeFactory, FakeMacReader, LocalClient, connected, make_manager, wait_until
 from dbgmon.server import create_app
 from dbgmon.store import UNKNOWN_ID, LineFilter, Store
 
@@ -43,7 +42,7 @@ def api(store: Store, factory: FakeFactory, macs: FakeMacReader):
     d = m.create("d", "COM4", 9600)["id"]
     events: list[tuple[str, str, dict]] = []
     m.add_listener(lambda pid, kind, payload: events.append((pid, kind, payload)))
-    with TestClient(create_app(m)) as client:
+    with LocalClient(create_app(m)) as client:
         connected(m, "COM3")
         connected(m, "COM4")
         yield SimpleNamespace(

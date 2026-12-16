@@ -61,7 +61,8 @@ hält die UI höchstens 20000 Zeilen; ältere werden entfernt.
 - **Auswahl:** Die Kopfzeile zeigt links ein Dropdown mit allen Projekten
   (Zustandssymbol und Name; ein Zustandspunkt zeigt den Zustand des
   gewählten, grün/gelb/grau für `connected`/`connecting`/`released`; der
-  Zustand `identifying` hat das Symbol ◌, `standby` das Symbol ◎ und einen
+  Zustand `identifying` hat das Symbol ◌, `flashing` das Symbol ↯ und einen
+  cyanfarbenen Punkt, `standby` das Symbol ◎ und einen
   grauen, hohlen Punkt; ein
   Projekt im Zustand `no_port` bekommt ein helleres Grau, das Abzeichen
   lautet „no port“ und die Portanzeige „no port configured“).
@@ -265,7 +266,9 @@ Status:
 | Stop daemon | solange der Daemon nicht beendet ist (mit Rückfrage) | `POST /api/shutdown` mit Anlass `web UI` |
 
 Die Knöpfe für Ändern, Löschen, Port, Baudrate, Apply, Release, Acquire,
-Reset und Senden sind beim System-Projekt gesperrt ([[#Unknown]]).
+Reset und Senden sind beim System-Projekt gesperrt ([[#Unknown]]); im Zustand
+`flashing` sperrt die UI Release, Acquire, Reset, Senden, Port, Baudrate und
+Apply ([[#Flash-Fortschritt]]).
 
 Die Portliste kommt von `/api/ports`, nennt zu jedem Port Board (MAC) und
 Projekt der Verbindung und lässt sich neu laden. Im Zustand
@@ -312,6 +315,52 @@ nach. „Reconnect“ prüft
 zurück (Projektliste übernehmen, Status, Sitzungen und Ports neu laden,
 WebSocket neu verbinden; ist das Projekt weg, wählt sie ein anderes bzw.
 zeigt den Leerzustand), sonst erscheint ein Hinweis.
+
+## Flash-Fortschritt
+
+Flasht der Daemon einen Port ([[arch_api_flash]], Vertrag
+[[spec_rest_flash]]), zeigt die UI nur den **Fortschritt** — es gibt keinen
+Flash-Dialog und kein eigenes UI-Element. Der Balken steht **inline in der
+`system`-Zeile „Flash started …“** (`FlashJob.start_line_id`), hinter ihrem
+Text.
+
+- **Aufbau:** Ein `span.flash-bar` (`role="progressbar"`, `aria-valuemin`/
+  `aria-valuemax`, `aria-valuenow` bei bekanntem Wert) mit einer Schiene
+  (`.flash-track`, **15 cm** breit, höchstens 45 % der Fensterbreite) samt
+  Füllung und einem Text dahinter. Der Tooltip nennt Job, Port, Bytes und bei
+  einem Fehler die Meldung.
+- **Anzeige** (`flashView`): laufend `42 % · file 2/4`; Phase `verifying`
+  `… · verifying …`; Phase `preparing` (Verbinden oder Löschen ohne
+  Fortschritt) ein **animierter** Balken `connecting …` (ein Stück wandert
+  durch; bei `prefers-reduced-motion` stattdessen eine blasse volle Schiene);
+  `done` grün und `100 %`; `failed` rot mit dem erreichten Stand und
+  „· failed“. Der Balken bleibt nach dem Ende stehen, das Ergebnis steht in der
+  folgenden `system`-Zeile.
+- **Haken:** `makeRow` hängt bei jeder `system`-Zeile, deren `id` in der Map
+  `S.flashJobs` steht, den Balken an (`renderFlashBar`), auch nach jedem
+  Neuaufbau der Ansicht. `S.flashJobs` ist nach `start_line_id` indiziert (die
+  Zeilen-`id`s sind global, die Map gilt also über Projektwechsel hinweg) und
+  hält höchstens 50 Jobs.
+- **Quellen** (`onFlash`): die WebSocket-Nachricht `flash` (aktualisiert nur
+  die eine Zeile); `Project.flash` in jeder Statusmeldung — so stellt ein
+  Neuladen den Balken wieder her; `GET /api/flash?project=<id>` beim Laden eines
+  Projekts (vor dem Aufbau der Zeilen, auch der letzte abgeschlossene Job) und
+  nach dem Ende eines Flashs, falls der Strom das Ende nicht geliefert hat. Ein
+  älterer Stand desselben Jobs (z. B. eine verspätete GET-Antwort) überschreibt
+  keinen neueren (Rangfolge aus Zustand, Phase, Prozent). Ist die Zeile nicht
+  geladen oder ausgefiltert, trägt `makeRow` den Balken beim Einfügen bzw.
+  verborgen mit. Antwortet der Daemon auf `GET /api/flash` nicht (älterer
+  Daemon), bleibt das still.
+- **Zustand `flashing`:** Er erscheint im vorhandenen Zustandsabzeichen
+  („flashing …“, Symbol ↯, cyan) und im Punkt der Projektauswahl.
+- **Sperren:** Send, Reset, Release, Acquire, Port-Auswahl, Baudrate und Apply
+  sind gesperrt, solange `flashing` gilt; ein Klick auf Send zeigt einen
+  Hinweis, die Tooltips von Send und Reset nennen den Grund. Im Popup „Running
+  ESP32 detected“ sind Autodetect und Select für einen Port im Zustand
+  `flashing` gesperrt (Tooltip mit Grund).
+- **Fehlertexte:** `port_flashing` und `flash_running` zeigt die UI als „The
+  daemon is flashing this port right now – try again once the flash has
+  finished“ mit dem Fehlercode in Klammern.
 
 ## Einstellungen im Browser
 

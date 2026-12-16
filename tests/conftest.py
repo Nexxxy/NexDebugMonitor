@@ -9,11 +9,32 @@ from typing import Any
 
 import pytest
 import serial
+from fastapi.testclient import TestClient
+from starlette.testclient import WebSocketTestSession
 
 from dbgmon.connection import Connection
 from dbgmon.identify import IdentifyError, IdentifyResult
 from dbgmon.projects import ProjectManager
 from dbgmon.store import Store
+
+LOCAL_BASE_URL = "http://127.0.0.1"
+
+
+class LocalClient(TestClient):
+    """``TestClient``, der den Daemon wie CLI und Web-UI über ``127.0.0.1`` anspricht.
+
+    Der Standard-Host ``testserver`` des ``TestClient`` würde am Zugriffsschutz
+    (``Host`` muss lokal sein) mit 403 scheitern; das gilt auch für
+    ``websocket_connect``, das ohne Schema-Angabe immer ``ws://testserver`` nimmt.
+    """
+
+    def __init__(self, app: Any, base_url: str = LOCAL_BASE_URL, **kwargs: Any) -> None:
+        super().__init__(app, base_url=base_url, **kwargs)
+
+    def websocket_connect(self, url: str, *args: Any, **kwargs: Any) -> WebSocketTestSession:
+        if "://" not in url:
+            url = "ws://" + self.base_url.netloc.decode("ascii") + "/" + url.lstrip("/")
+        return super().websocket_connect(url, *args, **kwargs)
 
 
 def wait_until(cond: Callable[[], bool], timeout: float = 3.0, interval: float = 0.01) -> None:

@@ -32,7 +32,7 @@ Format-Regeln für Plan-Files:
 | Vorhaben | Stand |
 |---|---|
 | [[plan_mvp]] — serieller Monitor mit REST-API, CLI `dbgmon` und Web-UI | M1–M7 erledigt (Entwurf umgesetzt), M8 (HowTos) in Arbeit, M9 offen, M10 erledigt |
-| [[plan_flash]] — Flashen über den Daemon (esptool gekapselt, Fortschritt live) | in Umsetzung (F1) |
+| [[plan_flash]] — Flashen über den Daemon (esptool gekapselt, Fortschritt live) | umgesetzt (Release 0.6.1); offen: Test am echten Board (F10) |
 
 ## Backlog / zurückgestellt
 
