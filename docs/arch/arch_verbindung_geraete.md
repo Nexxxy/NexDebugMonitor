@@ -14,27 +14,33 @@ anlegt und schließt, in [[arch_api_projekte]].
 
 ## Aufbau
 
-Der `ProjectManager` hält für jeden Port, den mindestens ein Projekt einträgt,
-genau eine `Connection` (Schlüssel: der Port ohne Beachtung der Schreibweise,
+Der `ProjectManager` hält für jeden Port, den mindestens ein Projekt festlegt
+oder den der Port-Wächter automatisch öffnet ([[#Port-Wächter]]), genau eine
+`Connection` (Schlüssel: der Port ohne Beachtung der Schreibweise,
 URL-Ports wie `loop://` eingeschlossen; `Connection.port` trägt die
-Schreibweise des Projekts, das ihn zuerst eingetragen hat). Sie besitzt den
+Schreibweise des Projekts, das ihn zuerst festgelegt hat, bei einem rein
+automatischen Port die der Port-Liste des Systems). Sie besitzt den
 `Link` des Ports, den `LineParser`, die Identität, die Zuordnung und den
 RAM-Puffer und ist der `LinkListener` ihres Links
 ([[arch_verbindung#Ereignisse an die Verbindung]]).
 
 | Teil | Aufgabe |
 |---|---|
-| `Connection` | Routing der Zeilen, Identität, Zuordnung, RAM-Puffer, `status()` als `Connection`-Objekt |
+| `Connection` | Routing der Zeilen, Identität, Zuordnung, RAM-Puffer, `status()` als `Connection`-Objekt (`pinned`: legt mindestens ein Projekt den Port fest, über `projects_on_port`) |
 | `Monitor` (je Projekt, auch `Unknown`) | Verlauf des Projekts: schreibt `host`-Zeilen und Projektmeldungen selbst, die `device`- und `system`-Zeilen einer Verbindung auf deren Anweisung; verteilt Ereignisse an Listener; baut das `Project`-Objekt |
 | `ProjectError` (`errors.py`) | Fehler der Projekt- und Verbindungsverwaltung mit API-Code und optionalen `details` (bei `device_owned`: `mac`, `projects`, `held_by`) |
 
-Der `Monitor` kennt keinen Link. `send` und `reset` gehen über die Verbindung
-des eingetragenen Ports: ohne Port bzw. ohne Verbindung (auch im Projekt
+Der `Monitor` kennt keinen Link. `Monitor.port` ist der **feste** Port des
+Projekts (`None` ohne). `send` und `reset` gehen über die Verbindung seines
+wirksamen Ports ([[#Wirksamer Port]]): ohne Verbindung (auch im Projekt
 `Unknown`) und im Zustand `standby` `port_not_connected`. `Monitor.status()`
-liest Zustand, Freigabe und Fehler aus der Verbindung des eingetragenen Ports;
-`board` ist `own`, `other` oder `unknown` nach deren Zuordnung, `null` ohne
-Port. Ein Projekt mit Port, für den noch keine Verbindung läuft (Daemon nicht
-gestartet), meldet `connecting` und `board: "unknown"`.
+liest Zustand, Freigabe und Fehler aus dieser Verbindung und setzt `port` (wirksam)
+und `port_pinned` (fester Port gesetzt); `board` ist `own`, `other` oder
+`unknown` nach der Zuordnung der Verbindung, `null` ohne Verbindung. Ein Projekt
+mit festem Port, für den noch keine Verbindung läuft (Daemon nicht gestartet),
+meldet `connecting` und `board: "unknown"`; ein Projekt ohne festen Port und ohne
+Verbindung meldet `no_port`, und der Zustand beginnt neu, sobald die Verbindung
+wegfällt.
 
 ### Zustand standby
 
@@ -42,11 +48,13 @@ gestartet), meldet `connecting` und `board: "unknown"`.
 `connected`. `Monitor.status()` ersetzt `connected` durch `standby`, wenn
 `Monitor._may_use(conn)` verneint: Das Projekt darf eine Verbindung bedienen,
 wenn sie ihm zugeordnet ist — oder wenn sie niemandem zugeordnet ist und es als
-einziges Projekt (ohne `Unknown`) ihren Port einträgt
+einziges Projekt (ohne `Unknown`) ihren Port festlegt
 (`ProjectManager.projects_on_port`). Derselbe Test sperrt `send` und `reset`.
-Der Zustand hängt damit an der Zahl der Projekte am Port: Wo sie sich ändert
-(Projekt anlegen, Port ändern oder entfernen, Projekt löschen), veröffentlicht
-der Manager `status` an die übrigen Projekte des Ports
+Ein Projekt ohne festen Port hat nur die ihm zugeordnete Verbindung als
+wirksamen Port und ist darum nie `standby`.
+Der Zustand hängt damit an der Zahl der Projekte, die den Port festlegen: Wo sie
+sich ändert (Projekt anlegen, Port ändern oder entfernen, Projekt löschen),
+veröffentlicht der Manager `status` an die übrigen Projekte des Ports
 (`_publish_port_status`). Der Vertrag steht in
 [[spec_rest#Port-Zustände]].
 
@@ -88,7 +96,8 @@ Die Felder `identity` (`unknown`, `identifying`, `known`, `failed`), `mac` und
   zugeordnete Projekt bekommt eine `system`-Zeile („… unplugged — no longer
   assigned“); keine Sitzung endet vorzeitig, die nächste beendet sie. Der
   Rückruf läuft im Link-Thread, die Baudrate wird deshalb nur angestoßen
-  (`sync_baud(wait=False)`).
+  (`sync_baud(wait=False)`). Bei einem automatischen Port löst ihn der
+  Port-Wächter aus ([[#Port-Wächter]]), bevor er die Verbindung schließt.
 - **`needs_assignment`:** nicht zugeordnet, Identität nicht `identifying`,
   seit Verbindungsbeginn `device`-Zeilen eingetroffen, kein `dismiss` seit dem
   letzten Verschwinden des Ports.
@@ -127,7 +136,10 @@ aus dem Boot-Marker, s. u.):
   `device_left`. Wird zugeordnet, wandert die Strecke ([[#Strecke und Puffer]]),
   oder, ohne Strecke und bei offenem Port, beginnt im neuen Projekt eine
   Sitzung `assign`; ein aktiver Puffer geht ins neue Ziel. Das neue Projekt
-  schreibt „Board … assigned (<Art>)“.
+  schreibt „Board … assigned (<Art>)“. Jede Zuordnung bekommt aus einem
+  prozessweiten Zähler eine laufende Nummer (`assigned_seq`, 0 ohne Zuordnung):
+  Bei mehreren Verbindungen eines Projekts gilt die mit der höchsten als
+  zuletzt zugeordnet ([[#Wirksamer Port]]).
 - Danach, außerhalb von `_lock` (`_after_assignment`): `status` an alle
   Betroffenen und `sync_baud`.
 
@@ -249,22 +261,28 @@ als Tupel mit ihrer Originalzeit durch `_emit` und erreichen über `_apply` das
 ## Der ProjectManager und die Verbindungen
 
 - **Anlegen und Schließen:** `_sync_connections` (unter dem Sperrbereich des
-  Managers) öffnet für jeden eingetragenen Port, der noch keine Verbindung hat,
-  eine neue und schließt die, deren Port kein Projekt mehr einträgt. Gestartet
-  wird erst nach dem Austausch der Tabelle.
+  Managers) arbeitet über die Vereinigung aus den festen Ports der Projekte und
+  den automatischen Ports (`_auto`, [[#Port-Wächter]]): Es öffnet für jeden Port,
+  der noch keine Verbindung hat, eine neue und schließt die, deren Port in
+  keiner von beiden mehr steht. Gestartet wird erst nach dem Austausch der
+  Tabelle. Projekte, denen eine geschlossene Verbindung zugeordnet war und die
+  keinen festen Port haben, melden danach ihren Status (ihr wirksamer Port ist
+  weg).
 - **Baudrate-Regel** (`connection_baud`): Eine zugeordnete Verbindung läuft mit
   der `baud` ihres Projekts; sonst mit der des Projekts, das den Port zuletzt
-  eingetragen oder geändert hat. Das merkt sich der Manager nur im Speicher
+  festgelegt oder geändert hat. Das merkt sich der Manager nur im Speicher
   (`_baud_source`); nach einem Start des Daemons gilt das älteste Projekt (nach
-  `created`), das den Port einträgt. `sync_baud` setzt sie per
+  `created`), das den Port festlegt; legt ihn kein Projekt fest (automatischer
+  Port), gilt `DEFAULT_BAUD` (115200). `sync_baud` setzt sie per
   `Link.configure(baud=…)` um — nicht während einer Freigabe, außer eine
   Konfigurationsänderung beendet sie (`end_release`); `wait=False` aus dem
   Link-Thread.
 - **`release` ohne Schutz:** Ohne Projekt (nur `port`) oder mit dem
   System-Projekt gibt `_release_unprotected` unter `_lock` die Verbindung des
-  Ports frei, ohne zuzuordnen; `force_flash` hat keine Wirkung. Ohne Verbindung
+  Ports frei, ohne zuzuordnen; `force_flash` hat keine Wirkung. Das gilt für
+  jede Verbindung des Ports, auch eine automatische. Ohne Verbindung
   ist die Antwort `released: false`. Die Antwort nennt das zugeordnete bzw.
-  älteste Projekt auf dem Port.
+  älteste festlegende Projekt auf dem Port, sonst `Unknown`.
 - **Gerät ausgetragen, Projekt gelöscht:** `delete` merkt sich die Verbindungen,
   die dem Projekt zugeordnet waren, und lässt sie nach dem Löschen über
   `Connection.device_changed` dem letzten verbleibenden Projekt ihrer MAC folgen
@@ -290,9 +308,10 @@ als Tupel mit ihrer Originalzeit durch `_emit` und erreichen über `_apply` das
   Daemon-Flash unterscheiden sich nur in der Aktion unter den Sperren.
 - **`acquire`:** Mit Port gilt dieser Port auch dann, wenn zusätzlich ein
   Projekt angegeben ist (das Ergebnis ist dann das angegebene Projekt, sonst
-  das der Verbindung); nur mit Projekt gilt dessen eingetragener Port. Auf
-  `Link.acquire` folgt `sync_baud`, damit eine während der Freigabe
-  aufgeschobene Baudrate gilt.
+  das der Verbindung, sonst `Unknown`); nur mit Projekt gilt dessen wirksamer
+  Port ([[#Wirksamer Port]]). Auf `Link.acquire` folgt `sync_baud`, damit eine
+  während der Freigabe aufgeschobene Baudrate gilt; die Freigabe-Zuordnung
+  (`_lease_owner`) endet.
 - **Sperren:** Reihenfolge Manager (`_lock`) → Verbindungen (nach Port sortiert,
   `_all_connections_locked`) → `Monitor` → `Store`. Clear, Umschlüsseln und
   Löschen halten die Sperren aller Verbindungen, damit keine Zeile in einen
@@ -301,7 +320,70 @@ als Tupel mit ihrer Originalzeit durch `_emit` und erreichen über `_apply` das
   angefordert. Unter `Connection._lock` wartet niemand auf ein Link-Future;
   die Freigabe zum Flashen reiht ihr Kommando unter der Sperre ein und wartet
   erst danach darauf.
-- **Copy-on-write:** Die Tabellen `_monitors` und `_connections` ersetzt der
-  Manager nur unter `_lock` als Ganzes; gelesen werden sie ohne Sperre. So finden
+- **Copy-on-write:** Die Tabellen `_monitors`, `_connections`, `_auto` und
+  `_lease_owner` ersetzt der Manager nur unter `_lock` als Ganzes; gelesen werden
+  sie ohne Sperre. So finden
   Link-Threads in ihren Rückrufen Monitore und Verbindungen, ohne je `_lock` zu
   brauchen — API-Threads halten ihn, während sie auf Link-Futures warten.
+
+## Port-Wächter
+
+`portwatch.py` kennt weder Link noch Manager: `BOARD_VIDS` (USB-VIDs bekannter
+Board-Chips, Vertrag [[spec_rest_geraete#Automatische Ports (Port-Wächter)]]),
+`PortInfo` (`device`, `vid`, `pid`), `PortScanner` (liefert die Ports mit
+USB-Kennung; Standard `system_port_infos` über `serial.tools.list_ports`,
+austauschbar), `IgnoreList` (Portnamen und `VID:PID` aus `DBGMON_IGNORE_PORTS`),
+`is_board_port` und `auto_ports_enabled` (`DBGMON_AUTO_PORTS`).
+
+Den Wächter führt der `ProjectManager`; `start()` startet nur dann den Thread
+`dbgmon-portwatch`, wenn ein `port_scanner` übergeben wurde. Ohne Scanner (der
+Standard im Konstruktor) läuft **kein** Wächter, Tests und eingebettete Nutzung
+greifen so nie auf echte Ports zu; nur `dbgmon serve` übergibt
+`system_port_infos` (außer bei `DBGMON_AUTO_PORTS=off`). `stop()` beendet den
+Thread vor dem Schließen der Verbindungen — ohne `_lock`, denn die Runde braucht
+ihn.
+
+`poll_ports()` ist eine Runde (Thread: sofort, dann alle `WATCH_INTERVAL_S` = 1 s;
+Ausnahmen werden protokolliert und beenden den Thread nicht):
+
+1. Die Port-Liste wird **ohne** Sperre gelesen (das dauert); ist sie nicht lesbar,
+   folgert die Runde nichts. Daraus entstehen die vorhandenen automatischen
+   Ports (`is_board_port`: bekannter Chip, kein URL-Port, nicht ignoriert).
+2. Unter `_lock` wird `_auto` (Port ohne Beachtung der Schreibweise → Name laut
+   Liste) angepasst. Ein Port, der fehlt, verlässt `_auto` — **außer** seine
+   Verbindung ist `released`, `flashing` oder `identifying` (`_BUSY_STATES`); dann
+   bleibt er und wird in einer späteren Runde erneut geprüft. Legt kein Projekt
+   den Port fest, ruft die Runde vor dem Schließen `Link.vanished()`: Das Kommando
+   steht in der Queue des Links **vor** dem `stop` aus `_sync_connections` und
+   wird noch ausgeführt, die Identität endet also genau einmal
+   ([[#Identität]]).
+3. **Pause:** Neue Ports kommen nur dazu, solange keine Verbindung in
+   `_BUSY_STATES` ist und kein Daemon-Flash läuft (`FlashJobs.any_active`, auch
+   ohne Verbindung am Port); ein Port, der schon eine Verbindung hat, zählt immer.
+4. Hat sich `_auto` geändert, folgt `_sync_connections`.
+
+Feste Ports bleiben von alledem unberührt: Sie stehen in `_sync_connections` aus
+den Projekten, und ihre Verbindung bleibt offen und versucht es in `connecting`.
+`is_auto_port(info)` liefert `GET /api/ports` das Feld `auto`.
+
+## Wirksamer Port
+
+`ProjectManager.project_connection(mon)` liefert die Verbindung des wirksamen
+Ports eines Projekts, `effective_port(mon)` dessen Namen (`Project.port`):
+
+1. Mit festem Port (`Monitor.port`) die Verbindung dieses Ports (vor dem Start
+   keine).
+2. Sonst die Verbindung, die dem Projekt zugeordnet ist; bei mehreren die mit der
+   höchsten `assigned_seq` ([[#Zuordnung]]). Das System-Projekt hat nie eine.
+3. Sonst die Verbindung, deren Freigabe das Projekt angefordert hat
+   (`_lease_owner`: Port → Projekt, gesetzt von der Freigabe mit Flash-Schutz,
+   gelöscht von `acquire`, von der Freigabe ohne Schutz und mit der Verbindung)
+   und die noch `released` ist. Beim Flashen über natives USB endet die
+   Zuordnung mit dem Neuanmelden des Boards; so bleibt der Port bis zum `acquire`
+   der des Projekts.
+
+`Monitor.status()`, `send`, `reset`, `release`, `acquire`, `flash` und
+`flash_job_of` mit Projekt benutzen diesen Port; ein Projekt ohne wirksamen Port
+meldet `no_port_configured`, `send`/`reset` `port_not_connected`.
+`connection_changed` meldet `status` auch an das Projekt, das die Freigabe
+angefordert hat.

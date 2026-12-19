@@ -152,9 +152,9 @@ Host nicht verhindern.
 
 **Response 200:** `{ "sent_bytes": 8, "line": { /* Line der host-Zeile */ } }`
 
-Steht das Projekt im Zustand `standby` (die Verbindung des eingetragenen
+Steht das Projekt im Zustand `standby` (die Verbindung des festen
 Ports ist einem anderen Projekt zugeordnet bzw. keinem, während mehrere
-Projekte den Port eintragen, [[spec_rest#Port-Zustände]]), sendet der Daemon
+Projekte den Port festlegen, [[spec_rest#Port-Zustände]]), sendet der Daemon
 nichts: 409
 `port_not_connected`. Für das System-Projekt `Unknown` ist `send` ebenfalls
 409 `port_not_connected` ([[spec_rest_geraete#Das Projekt „Unknown“]]).

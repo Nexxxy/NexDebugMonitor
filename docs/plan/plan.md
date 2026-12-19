@@ -33,6 +33,7 @@ Format-Regeln für Plan-Files:
 |---|---|
 | [[plan_mvp]] — serieller Monitor mit REST-API, CLI `dbgmon` und Web-UI | M1–M7 erledigt (Entwurf umgesetzt), M8 (HowTos) in Arbeit, M9 offen, M10 erledigt |
 | [[plan_flash]] — Flashen über den Daemon (esptool gekapselt, Fortschritt live) | umgesetzt (Release 0.6.1); offen: Test am echten Board (F10) |
+| [[plan_autoport]] — Boards an jedem COM-Port finden (Port-Wächter, Port am Projekt optional) | A1–A6 umgesetzt, Release 0.6.3 geplant; offen: Hardwaretest (A7) |
 
 ## Backlog / zurückgestellt
 

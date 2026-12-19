@@ -10,8 +10,9 @@ Ist-Stand: wie `link.py` den COM-Port besitzt, öffnet, liest, freigibt und
 wieder verbindet. Die verbindlichen Zustände und Endpunkte stehen in
 [[spec_rest#Port-Zustände]]; Überblick über die Module in [[arch_system]].
 
-Jeder Port, den mindestens ein Projekt einträgt, besitzt genau **einen** `Link`
-mit eigenem Worker-Thread, Zustand und Lease — der Link gehört dem Port, nicht
+Jeder offene Port — ein Projekt legt ihn fest, oder der Port-Wächter öffnet ihn
+automatisch ([[arch_verbindung_geraete#Port-Wächter]]) — besitzt genau **einen**
+`Link` mit eigenem Worker-Thread, Zustand und Lease — der Link gehört dem Port, nicht
 einem Projekt; mehrere COM-Ports laufen so parallel und unabhängig voneinander.
 Den `Link` hält eine `Connection` und ist sein `LinkListener`: Sie ordnet die
 Zeilen einem Projekt zu und kennt Identität und Zuordnung des Boards
@@ -36,7 +37,7 @@ folgen der neuen `id`.
 
 Ein einziger Worker-Thread (`dbgmon-link`) besitzt das Serial-Objekt.
 `release`, `acquire`, `configure`, `drop_port`, `identify`, `flash_begin`,
-`flash_end`, `send`, `reset` und
+`flash_end`, `send`, `reset`, `vanished` und
 `stop` anderer Threads laufen als Kommando über eine Queue; jeder Aufruf
 liefert ein `concurrent.futures.Future`. Dadurch greifen nie zwei Threads
 gleichzeitig auf den Port zu, und `release` antwortet erst, wenn der Port
@@ -81,6 +82,7 @@ API markiert ihn in `/api/ports` als `in_use`).
 | `flash_begin` | Port schließen (`link_closed`), `last_error` leer, Zustand `flashing` ([[#Flashen durch den Daemon]]); ohne Port `no_port_configured`, im Zustand `released` `port_released`, in `flashing` `port_flashing` |
 | `flash_end` | Zustand `connecting`, Öffnen wiederholen, bei Erfolg `connected` und auf Wunsch der RTS-Puls; nur in `flashing` gültig, sonst `LinkError internal` |
 | Kommandos im Zustand `flashing` | `send`/`reset` sofort `port_not_connected`; `release`, `acquire`, `identify`, `configure` und `drop_port` `port_flashing`; `stop` geht immer |
+| `vanished` | `link_port_vanished` melden, falls dieses Verschwinden noch nicht gemeldet ist ([[#Port-Präsenz]]); Ergebnis `True`, wenn jetzt gemeldet wurde; ändert den Zustand nicht |
 | `stop` | Schleife beenden, Port schließen; noch offene Futures enden mit `LinkError internal` |
 
 `release` ist auch im Zustand `connecting` möglich (es gibt dann nur nichts
@@ -105,6 +107,12 @@ anderer Baudrate (gleicher Port) ist kein Verschwinden; ein anderer Port macht
 den Rückruf wieder scharf. Ist die Port-Liste nicht lesbar, folgert der Link
 nichts. Was das Verschwinden für Identität und Zuordnung bedeutet:
 [[arch_verbindung_geraete#Identität]].
+
+Das Verschwinden kann auch von außen kommen: Der Port-Wächter ruft
+`Link.vanished()`, bevor er die Verbindung eines automatischen Ports schließt.
+Das Kommando läuft im Worker-Thread und teilt sich das Merkmal „schon gemeldet“
+mit der Präsenzprüfung — der Rückruf kommt je Verschwinden höchstens einmal,
+egal welcher Weg zuerst ist.
 
 ## Öffnen
 

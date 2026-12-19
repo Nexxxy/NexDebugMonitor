@@ -17,7 +17,8 @@ und beenden, seinen Zustand zeigen und Zeilen mitlesen oder abwarten:
 `dbgmon serve` startet den Daemon im Vordergrund und lauscht auf
 `127.0.0.1:<http-port>`. Ohne `--port` und `--baud` übernimmt jedes Projekt
 seine gespeicherte Konfiguration (Standard-Baudrate 115200), und **alle**
-Projekte starten ihre Verbindung. `--port` und `--baud` gelten für das
+festen Ports öffnen ihre Verbindung. `--port` legt einen festen Port fest
+(optional, [[spec_rest_projekte#Fester Port]]); `--port` und `--baud` gelten für das
 Projekt `--project NAME` (es wird angelegt, falls es fehlt) und werden
 gespeichert. Ohne `--project` gilt: Ist keins vorhanden, wird `default`
 angelegt (mit `--port`/`--baud`, falls angegeben); ist genau ein Projekt
@@ -28,21 +29,34 @@ Projekte unverändert. Die History-Datenbank liegt unter `--db`, sonst unter
 `DBGMON_DB`, sonst unter `%LOCALAPPDATA%\dbgmon\history.db` (ohne
 `LOCALAPPDATA`: `~/.local/share/dbgmon/history.db`).
 
+`serve` startet den Port-Wächter, der jeden Port eines bekannten Board-Chips
+automatisch öffnet ([[spec_rest_geraete#Automatische Ports (Port-Wächter)]]).
+`DBGMON_AUTO_PORTS=off` schaltet ihn ab, `DBGMON_IGNORE_PORTS` nimmt Ports
+(`COM7`) bzw. USB-Kennungen (`1A86:7523`) aus; beide gelten beim Start.
+Nach den Projektzeilen gibt `serve` eine Zeile `  Auto ports: on` (bzw.
+`  Auto ports: on, ignoring <Liste>`, falls `DBGMON_IGNORE_PORTS` gesetzt ist) oder
+`  Auto ports: off (DBGMON_AUTO_PORTS)` aus; ein Projekt ohne festen Port steht
+dort als `(no fixed port)`.
+
 ## Zustand zeigen (status)
 
 `dbgmon status` ohne Projekt (weder `-p` noch `DBGMON_PROJECT` noch
 Projekt-Datei) zeigt alle Projekte als Tabelle (Spalten `PROJECT`, `STATE`,
-`PORT`, `BAUD`, `SESSION`, `NOTE`), danach — durch eine Leerzeile getrennt,
+`PORT`, `BAUD`, `SESSION`, `NOTE`; `PORT` ist der wirksame Port, ohne festen
+Port mit dem Zusatz ` (auto)` bzw. nur `(auto)`, solange kein Board
+verbunden ist — beim System-Projekt `-`; ebenso bei `projects`), danach — durch eine Leerzeile getrennt,
 und nur wenn es Verbindungen gibt — eine Tabelle der Verbindungen (Spalten
 `PORT`, `STATE`, `MAC`, `PROJECT`; ist keine MAC bekannt, steht in `MAC` die
 Identität `unknown`, `identifying` oder `failed`, ohne Projekt `-`) und als
 letzte Zeile `dbgmon <version>`; mit
 Projekt zeigt es die Felder dieses Projekts (`Project`, `State`, `Port`,
-`Session`, `Last ID`, `Lease`, `Last error`) und eine Zeile `board:` —
+`Session`, `Last ID`, `Lease`, `Last error`; `Port` wie in der Tabelle mit
+` (auto)` ohne festen Port, ohne wirksamen Port `(auto)`, beim
+System-Projekt `(none)`) und eine Zeile `board:` —
 `board: own (24:0a:…)` (die MAC des eigenen Geräts am Port; ohne sie
 `board: own`), `board: assigned to project X` (Zustand `standby`),
 `board: unknown` (Zustand `connected`, wenn nur dieses Projekt den Port
-einträgt, sonst `standby`) oder
+festlegt, sonst `standby`) oder
 `board: -` (nach `board`/`board_owner`, [[spec_rest#Datenobjekte]]). Dieselbe
 Zeile schließt jede Textausgabe, die die Felder eines Projekts zeigt
 (`init`, `project add`, `project set`, `acquire`, `reset`).

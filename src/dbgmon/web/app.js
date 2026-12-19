@@ -23,6 +23,11 @@
  * zugeordneter Verbindungen auf; es ist markiert und ohne Ändern/Löschen/Port-Aktionen.
  * Ohne gewähltes Projekt startet die UI mit dem ersten Nicht-System-Projekt.
  *
+ * Port: Project.port ist der wirksame Port, port_pinned sagt, ob er fest ist. Dialog und
+ * Port-Auswahl zeigen nur den festen Port (pinnedPort) – leer heißt „automatisch“, die
+ * Checkbox „no fixed port“ entfernt die Festlegung; Kopfzeile und Projektliste zeigen den
+ * wirksamen Port, ohne Festlegung mit „auto“ (portLabel).
+ *
  * Verbindungen und Geräte: Die 3-s-Abfrage holt /api/status (Projekte und connections).
  * Hat eine Verbindung needs_assignment, öffnet die UI das Popup „Running ESP32 detected“
  * (eines zur Zeit): Select = POST /api/connections/assign, Autodetect =
@@ -1034,7 +1039,9 @@
   }
 
   function renderProjectSelect() {
-    const sig = JSON.stringify([S.projectId, S.projects.map((p) => [p.id, p.name, p.state, p.port, p.system])]);
+    const sig = JSON.stringify([
+      S.projectId, S.projects.map((p) => [p.id, p.name, p.state, p.port, p.port_pinned, p.system]),
+    ]);
     if (sig !== S.projectSig) {
       // nur bei Änderungen neu aufbauen – sonst schließt sich eine offene Auswahl
       S.projectSig = sig;
@@ -1051,7 +1058,7 @@
         } else {
           o = option(p.id, `${STATE_SYMBOL[p.state] || '○'} ${p.name}`);
           o.className = `state-${p.state}`;
-          o.title = `${STATE_LABEL[p.state] || p.state} · ${p.port ? `${p.port} @ ${p.baud} baud` : 'no port'}`;
+          o.title = `${STATE_LABEL[p.state] || p.state} · ${p.port ? `${portLabel(p)} @ ${p.baud} baud` : portLabel(p)}`;
         }
         opts.push(o);
       }
@@ -1633,9 +1640,21 @@
     dom.pdPortList.replaceChildren(...opts);
   }
 
-  /** Zusatz zu einem Port aus /api/ports: Board (MAC) und Projekt, dem die Verbindung gehört. */
+  /** Fester Port eines Projekts ('' ohne Festlegung – dann ist port der automatisch gefundene). */
+  function pinnedPort(p) {
+    return p && p.port_pinned && p.port ? p.port : '';
+  }
+
+  /** Wirksamer Port eines Projekts für Anzeigen: ohne Festlegung mit „auto“. */
+  function portLabel(p) {
+    if (!p.port) return p.port_pinned === false ? 'auto – no board connected' : 'no port configured';
+    return p.port_pinned === false ? `${p.port} (auto)` : p.port;
+  }
+
+  /** Zusatz zu einem Port aus /api/ports: automatisch, Board (MAC) und Projekt der Verbindung. */
   function portExtra(p) {
     const parts = [];
+    if (p.auto) parts.push('auto');
     if (p.mac) parts.push(`board ${p.mac}`);
     if (p.used_by) parts.push(`project ${p.used_by}`);
     else if (p.in_use) parts.push('open, not assigned');
@@ -1650,10 +1669,12 @@
     dom.pdTitle.textContent = cur ? `Edit project ${cur.name}` : 'Create project';
     dom.pdSubmit.textContent = cur ? 'Save' : 'Create';
     dom.pdName.value = cur ? cur.name : '';
-    dom.pdPort.value = cur && cur.port ? cur.port : '';
-    dom.pdPort.placeholder = cur ? 'empty = unchanged' : 'e.g. COM3 – empty = set later';
-    // „no port“ (Port entfernen) nur beim Ändern eines Projekts mit Port
-    dom.pdNoPortRow.hidden = !(cur && cur.port);
+    // nur der feste Port steht im Feld; ein automatisch gefundener Port ist keine Festlegung
+    const pinned = cur ? pinnedPort(cur) : '';
+    dom.pdPort.value = pinned;
+    dom.pdPort.placeholder = pinned ? 'empty = unchanged' : 'e.g. COM3 – empty = find the board automatically';
+    // „no fixed port“ (Festlegung entfernen) nur beim Ändern eines Projekts mit festem Port
+    dom.pdNoPortRow.hidden = !pinned;
     dom.pdNoPort.checked = false;
     dom.pdPort.disabled = false;
     dom.pdBaud.value = String(cur ? cur.baud : DEFAULT_BAUD);
@@ -1712,8 +1733,8 @@
       }
       const body = {};
       if (name !== cur.name) body.name = name;
-      if (dom.pdNoPort.checked && cur.port) body.port = null; // Port entfernen
-      else if (port && port !== cur.port) body.port = port;
+      if (dom.pdNoPort.checked && cur.port_pinned) body.port = null; // Festlegung entfernen
+      else if (port && port !== pinnedPort(cur)) body.port = port;
       if (baud !== null && baud !== cur.baud) body.baud = baud;
       if (Object.keys(body).length === 0) {
         dom.dialog.close(); // nichts geändert
@@ -1825,7 +1846,8 @@
       dom.badge.className = `badge state-${st.state}`;
       dom.badge.textContent = STATE_LABEL[st.state] || st.state;
       dom.badge.title = `State since ${fmtDateTime(st.state_since)}`;
-      dom.portInfo.textContent = st.port ? `${st.port} @ ${st.baud} baud` : 'no port configured';
+      // wirksamer Port; ohne Festlegung mit „auto“ (der Daemon findet das Board an jedem Port)
+      dom.portInfo.textContent = st.port ? `${portLabel(st)} @ ${st.baud} baud` : portLabel(st);
     }
     if (st.state !== 'released') S.released = null;
     dom.sessionInfo.textContent = st.session !== null && st.session !== undefined ? `Session ${st.session}` : 'no session';
@@ -1950,15 +1972,17 @@
   function syncConfigInputs() {
     const st = S.status;
     if (!st || S.configDirty) return;
-    ensurePortOption(st.port);
-    dom.portSel.value = st.port || '';
+    // nur ein fester Port steht in der Auswahl: „Apply“ legt sonst nichts versehentlich fest
+    const pinned = pinnedPort(st);
+    ensurePortOption(pinned);
+    dom.portSel.value = pinned;
     dom.baud.value = st.baud ?? '';
   }
 
   async function loadPorts() {
     const data = await run(() => api('GET', '/api/ports'));
     if (!data) return;
-    const keep = S.configDirty ? dom.portSel.value : (S.status && S.status.port) || '';
+    const keep = S.configDirty ? dom.portSel.value : pinnedPort(S.status);
     dom.portSel.replaceChildren(option('', '– select port –'));
     for (const p of data.ports) {
       let label = p.port;

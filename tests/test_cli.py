@@ -609,8 +609,25 @@ def test_ports(capsys, daemon, monkeypatch) -> None:
             "in_use": True,
             "used_by": "a",
             "mac": None,
+            "auto": False,  # ohne Port-Wächter öffnet der Daemon nichts automatisch
         }
     ]
+
+
+def test_ports_marks_auto_ports(capsys, daemon, monkeypatch) -> None:
+    """``ports`` markiert Ports, die der Port-Wächter öffnet (``auto: true``)."""
+    fake = [
+        SimpleNamespace(
+            device="COM5", description="CP2102", hwid="USB VID:PID=10C4:EA60", vid=0x10C4, pid=0xEA60
+        ),
+        SimpleNamespace(device="COM7", description="BT", hwid="BTHENUM"),
+    ]
+    monkeypatch.setattr(server_mod.list_ports, "comports", lambda: fake)
+    monkeypatch.setattr(daemon.manager, "is_auto_port", lambda info: info.vid == 0x10C4)
+    rc, out, _ = _run(capsys, "ports")
+    assert rc == 0
+    com5, com7 = out.splitlines()
+    assert com5.endswith("USB VID:PID=10C4:EA60  (auto)") and "(auto)" not in com7
 
 
 def test_projects(capsys, daemon) -> None:
@@ -647,7 +664,8 @@ def test_project_add(capsys, daemon) -> None:
     wait_until(lambda: _state(daemon.manager, "neu") == "connected")
     rc, out, _ = _run(capsys, "project", "add", "ohne")
     assert rc == 0
-    assert re.match(r"Project:\s+ohne \(", out) and "(none) @ 115200 baud" in out
+    # ohne festen Port: der Port wird automatisch gefunden, noch steckt kein Board
+    assert re.match(r"Project:\s+ohne \(", out) and "(auto) @ 115200 baud" in out
 
 
 def test_project_add_errors(capsys, daemon) -> None:
@@ -1368,7 +1386,7 @@ def test_release_by_project(capsys, daemon) -> None:
 
 def test_release_unknown_port_changes_nothing(capsys, daemon) -> None:
     rc, out, _ = _run(capsys, "release", "--port", "COM9")
-    assert rc == 0 and "no project has port COM9" in out
+    assert rc == 0 and "no connection on port COM9" in out
     rc, out, _ = _run(capsys, "release", "--port", "COM9", "--json")
     assert _json_lines(out)[0] == {
         "released": False, "project": None, "port": None, "mac": None, "forced": False, "status": None,
@@ -1582,7 +1600,7 @@ def test_identify(capsys, daemon, requests_log) -> None:
 def test_identify_errors(capsys, daemon, monkeypatch) -> None:
     daemon.manager.create("ohne")
     rc, _, err = _run(capsys, "-p", "ohne", "identify")
-    assert rc == cli.EXIT_ERROR and "has no port" in err and "--port" in err
+    assert rc == cli.EXIT_ERROR and "has no fixed port" in err and "--port" in err
     rc, _, err = _run(capsys, "identify", "--port", "COM9")
     assert rc == cli.EXIT_ERROR and "not_found" in err
     monkeypatch.delenv("DBGMON_PROJECT")
@@ -1694,6 +1712,7 @@ def test_serve_process_exits_after_shutdown(capsys, tmp_path, monkeypatch) -> No
     db = tmp_path / "serve.db"
     env = {k: v for k, v in os.environ.items() if k not in ("DBGMON_DB", "DBGMON_URL", "DBGMON_PROJECT")}
     env["PYTHONUNBUFFERED"] = "1"
+    env["DBGMON_AUTO_PORTS"] = "off"  # nie die echten COM-Ports des Rechners öffnen
     log = (tmp_path / "serve.log").open("wb")
     cmd = [sys.executable, "-m", "dbgmon.cli", "serve", "--port", "loop://", "--db", str(db),
            "--http-port", str(port)]

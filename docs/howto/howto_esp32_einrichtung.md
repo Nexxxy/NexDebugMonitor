@@ -19,12 +19,17 @@ Einmalig, im Firmware-Repo, bei laufendem Daemon:
 
 ```sh
 cd D:\projekte\arduino\ESP32_NodeMCU            # Wurzel des Firmware-Repos
-dbgmon init wetter --port COM3                  # NAME wetter, Port COM3 (nur im Daemon)
+dbgmon init wetter                              # NAME wetter, Board wird an jedem Port gefunden
 git add .dbgmon.json
 ```
 
 `init` legt `.dbgmon.json` im aktuellen Verzeichnis an (ohne `NAME`: mit dem
-Namen des Verzeichnisses) und stellt das Projekt im Daemon sicher. Die Datei
+Namen des Verzeichnisses) und stellt das Projekt im Daemon sicher. Der Port ist
+**optional**: Ohne `--port` findet der Daemon das Board an jedem COM-Port
+bekannter USB-Seriell-Chips (egal ob `COM3` oder `COM5`) und ordnet es per
+Boot-Marker oder eingetragener MAC dem Projekt zu. Mit `--port COM3` legst du
+den Port fest (nur im Daemon, nicht in der Datei) — nötig nur, wenn der Daemon
+ihn immer halten soll oder dein Chip nicht zu den bekannten gehört. Die Datei
 enthält nur `id` und `name`:
 
 ```json
@@ -36,8 +41,8 @@ enthält nur `id` und `name`:
 
 - **Checke die Datei ein.** Sie trägt die Projekt-`id`, die jeder Rechner
   mit eigenem Daemon für dieses Firmware-Projekt verwendet ([[#2. Zweiter PC]]).
-  Den COM-Port enthält sie bewusst nicht — er ist je Rechner verschieden und
-  steht nur im Daemon.
+  Den COM-Port enthält sie bewusst nicht — er ist je Rechner (und je Buchse)
+  verschieden; eine Festlegung steht nur im Daemon.
 - **Die `id` entsteht beim ersten `init`** (zufällige UUID) und wird in der
   Datei gespeichert; der Daemon übernimmt sie als `id` des Projekts. Die `id`
   eines vorhandenen Projekts schreibst du stattdessen von Hand in die Datei
@@ -47,7 +52,7 @@ enthält nur `id` und `name`:
 - **`init` ist wiederholbar.** Gibt es das Projekt mit dieser `id` schon,
   bleibt es unverändert (Zeile „Daemon: project already existed“). Gibst du `--port`
   oder `--baud` an, trägt `init` sie beim vorhandenen Projekt nach, z. B.
-  nach einem Portwechsel: `dbgmon init --port COM5`. Hält ein anderes Projekt
+  einen festen Port: `dbgmon init --port COM5`. Hält ein anderes Projekt
   den Port, siehe [[#3. Board war vorher ein anderes Projekt]]. Ein `NAME`, der vom
   `name` der Datei abweicht, ist ein Fehler (Exit 4); die Datei überschreibt
   `init` nie.
@@ -70,7 +75,8 @@ und eigener History — nur die Projekt-`id` ist gemeinsam:
 
 1. Klone das Repo; `.dbgmon.json` ist dabei.
 2. Starte den Daemon ([[howto_betrieb]]).
-3. Führe im Repo `dbgmon init --port COMy` aus (der Port dieses Rechners).
+3. Führe im Repo `dbgmon init` aus (optional mit `--port COMy`, dem festen
+   Port dieses Rechners).
 
 Gibt es auf dem Daemon dieses Rechners noch kein Projekt mit dieser `id` oder
 diesem Namen, entsteht es mit der `id` aus der Datei — fertig.
@@ -84,7 +90,7 @@ bleiben dabei erhalten:
 ```sh
 dbgmon project set wetter --id 6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33
 dbgmon project set default --id 6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33 --name wetter   # Projekt „default“ übernehmen
-dbgmon init --port COMy                         # danach wie gewohnt
+dbgmon init                                     # danach wie gewohnt
 ```
 
 Das Umschlüsseln öffnet den Port des Projekts neu (neue Sitzung, eine
@@ -102,13 +108,14 @@ gleichen sich nicht ab.
 ## 3. Board war vorher ein anderes Projekt
 
 Ein Board wechselt das Firmware-Projekt (neues Repo, eigene `.dbgmon.json`),
-der COM-Port bleibt. Mehrere Projekte dürfen denselben Port eintragen; der
-Daemon öffnet ihn einmal, eine Übernahme gibt es nicht mehr. Lege das neue
-Projekt einfach an:
+der COM-Port bleibt (oder wechselt — das ist egal, der Daemon findet das Board
+an jedem Port bekannter Chips). Mehrere Projekte dürfen denselben Port
+festlegen; der Daemon öffnet ihn einmal, eine Übernahme gibt es nicht mehr.
+Lege das neue Projekt einfach an:
 
 ```sh
 cd D:\projekte\arduino\<neues-firmware-repo>
-dbgmon init --port COM3                              # Projekt entsteht neu oder gab es schon
+dbgmon init                                          # Projekt entsteht neu oder gab es schon
 ```
 
 Welches Projekt die Zeilen bekommt, entscheidet das Board am Port: Meldet die

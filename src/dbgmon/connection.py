@@ -1,7 +1,8 @@
 """Eine Verbindung je Port: Link, Parser, Identität, Zuordnung, Zeilen-Routing, RAM-Puffer.
 
 Vertrag: docs/spec/spec_rest_geraete.md. Der ``ProjectManager`` hält je Port, den
-mindestens ein Projekt einträgt, genau eine ``Connection``. Sie ist der ``LinkListener``
+mindestens ein Projekt festlegt oder den der Port-Wächter automatisch öffnet, genau eine
+``Connection``. Sie ist der ``LinkListener``
 ihres Links und verteilt alles, was der Link und der Parser liefern, an das
 **Routing-Ziel**: das zugeordnete Projekt, sonst das System-Projekt ``Unknown``.
 
@@ -44,6 +45,7 @@ anderer Verbindungen) und wird nie zusammen mit einer anderen Sperre angefordert
 
 from __future__ import annotations
 
+import itertools
 import logging
 import threading
 import time
@@ -79,6 +81,8 @@ BUFFER_LINES = 500
 COMMAND_TIMEOUT_S = 35.0  # über read_mac (20 s) plus Wiederöffnen
 IDENTIFY_TIMEOUT_S = 20.0
 DEVICE_TOUCH_S = 60.0  # last_seen eines Geräts höchstens so oft aus Gerätezeilen aktualisieren
+
+_ASSIGN_SEQ = itertools.count(1)  # Reihenfolge der Zuordnungen über alle Verbindungen
 
 # Puffer-Ereignisse (in Originalreihenfolge, mit Originalzeit)
 #   ("session", reason, boot_reason, when)
@@ -118,6 +122,7 @@ class Connection:
         self._chip: str | None = None
         self._assigned: str | None = None
         self._assigned_by: str | None = None
+        self._assigned_seq = 0  # wann zugeordnet (steigend über alle Verbindungen): die jüngste zählt
         self._dismissed = False
         self._saw_device_lines = False
 
@@ -170,6 +175,11 @@ class Connection:
         return self._assigned_by
 
     @property
+    def assigned_seq(self) -> int:
+        """Reihenfolge der Zuordnungen (wirksamer Port: die zuletzt zugeordnete Verbindung)."""
+        return self._assigned_seq
+
+    @property
     def target(self) -> str:
         """Routing-Ziel: das zugeordnete Projekt, sonst ``Unknown``."""
         return self._assigned or UNKNOWN_ID
@@ -218,6 +228,7 @@ class Connection:
             "assigned_by": i["assigned_by"],
             "needs_assignment": self.needs_assignment(),
             "projects": self._manager.refs_on_port(self.port),
+            "pinned": bool(self._manager.projects_on_port(self.port)),
         }
 
     def _set_info(self, **fields: Any) -> None:
@@ -538,7 +549,10 @@ class Connection:
                 if nr is not None:
                     mon_a.end_session(END_DEVICE_LEFT, session=nr)
             self._sessions.pop(old, None)
-        self._set_info(assigned=new, assigned_by=by if new is not None else None)
+        self._set_info(
+            assigned=new, assigned_by=by if new is not None else None,
+            assigned_seq=next(_ASSIGN_SEQ) if new is not None else 0,
+        )
         if new is None:
             self._begin_unknown_stretch()
             return None

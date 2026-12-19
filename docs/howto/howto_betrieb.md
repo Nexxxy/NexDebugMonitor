@@ -22,15 +22,18 @@ Ausprobieren und die Fehlersuche; Projekte und Geräte stehen in Teil-Notes
   Git Bash; braucht nur Windows PowerShell 5.1). Beide Paare tun dasselbe;
   die Beispiele unten zeigen beide.
 - `uv` im `PATH`.
-- Für ein echtes Board: der COM-Port, z. B. `COM3`, und das Board per USB
-  verbunden.
+- Für ein echtes Board: das Board per USB verbunden. Den COM-Port musst du
+  nicht kennen: Der Daemon findet Boards bekannter USB-Seriell-Chips an jedem
+  Port (`COM3`, `COM4`, `COM5` …) von selbst. Nur wenn du einen Port festlegen
+  willst (oder dein Chip nicht zu den bekannten gehört), gibst du ihn an, z. B.
+  `COM3`.
 
 ## Daemon starten
 
 ```sh
-./run.sh COM3            # Port COM3 für das Projekt „default“, Baudrate 115200 (oder die gespeicherte)
+./run.sh                 # gespeicherte Konfiguration aller Projekte; Boards werden an jedem Port gefunden
+./run.sh COM3            # legt Port COM3 für das Projekt „default“ fest, Baudrate 115200 (oder die gespeicherte)
 ./run.sh COM3 921600     # mit anderer Baudrate
-./run.sh                 # gespeicherte Konfiguration aller Projekte
 DBGMON_PROJECT=wetter ./run.sh COM5   # Port COM5 für das Projekt „wetter“
 ```
 
@@ -70,11 +73,23 @@ Fenster wartet am Ende auf einen Tastendruck, damit du die Ausgabe lesen
 kannst; aus einer Konsole aufgerufen, kehren die Skripte sofort zurück.
 
 COM-Port und Baudrate gelten für das Projekt aus `DBGMON_PROJECT`, sonst für
-das Projekt `default`; es wird angelegt, falls es fehlt. Ohne Argumente
-nimmt jedes Projekt seinen gespeicherten Port; hat ein Projekt keinen, steht
-es im Zustand `no_port` (der Daemon öffnet nichts und versucht nichts erneut)
-und wartet, bis du in der Web-UI oder per `dbgmon project set` einen Port
-setzt. Gibt es noch gar kein Projekt, legt der Daemon `default` an.
+das Projekt `default`; es wird angelegt, falls es fehlt. Der COM-Port **legt**
+ihn für das Projekt **fest** (der Daemon hält ihn immer offen, auch wenn dort
+gerade kein Board hängt) — er ist optional. Ohne Argumente
+nimmt jedes Projekt seinen gespeicherten Port. Hat ein Projekt keinen
+festen Port, steht es im Zustand `no_port`, bis ein Board an irgendeinem Port
+auftaucht und dem Projekt zugeordnet wird (Boot-Marker, eingetragene MAC oder
+von Hand, [[howto_betrieb_geraete]]); dann zeigt das Projekt diesen Port als
+seinen (in der CLI mit dem Zusatz „(auto)“) und ist `connected`. Wo das Board
+steckt, merkt sich der Daemon nur, solange es steckt. Gibt es noch gar kein
+Projekt, legt der Daemon `default` an.
+
+Den Daemon schaltest du für Tests und Sonderfälle so um: `DBGMON_AUTO_PORTS=off`
+öffnet nur festgelegte Ports; `DBGMON_IGNORE_PORTS=COM7,1A86:7523` nimmt Ports
+(Name oder USB-`VID:PID`) vom automatischen Öffnen aus, etwa ein Board, das
+gerade die Arduino-IDE benutzt. Setze bei manuellen Test-Daemons neben eigenem
+`DBGMON_HTTP_PORT` und `DBGMON_DB` am besten `DBGMON_AUTO_PORTS=off`, damit er
+dem Daemon des Nutzers keine echten Ports wegschnappt.
 
 ### Umgebungsvariablen
 
@@ -84,6 +99,8 @@ setzt. Gibt es noch gar kein Projekt, legt der Daemon `default` an.
 | `DBGMON_DB` | Pfad der History-Datenbank (sonst `%LOCALAPPDATA%\dbgmon\history.db`) |
 | `DBGMON_PROJECT` | für `run.sh`/`run.bat`: Projekt, für das COM-Port und Baudrate gelten (Standard `default`); für die CLI: Vorgabe von `-p` |
 | `DBGMON_NO_BROWSER` | `1`: Browser nicht öffnen |
+| `DBGMON_AUTO_PORTS` | `off` (auch `0`, `false`, `no`): Port-Wächter ausschalten — der Daemon öffnet nur noch festgelegte Ports; sonst öffnet er jeden Port eines bekannten Board-Chips selbst ([[spec_rest_geraete#Automatische Ports (Port-Wächter)]]) |
+| `DBGMON_IGNORE_PORTS` | Komma-Liste aus Portnamen (`COM7`) und USB-Kennungen `VID:PID` in Hex (`1A86:7523`), die der Daemon nie automatisch öffnet; festgelegte Ports betrifft sie nicht |
 
 Setzen: in Git Bash `DBGMON_DB=… ./run.sh` bzw. `export …`, in cmd
 `set DBGMON_DB=…`, in PowerShell `$env:DBGMON_DB = '…'`. Ein relativer
@@ -165,8 +182,10 @@ pyserial bietet mit `loop://` einen virtuellen Port, der gesendete Bytes
 zurückliefert.
 
 Zum Ausprobieren nie Port 3333 und nie die echte History verwenden, wenn dort
-ein Daemon läuft: setze `DBGMON_HTTP_PORT` und `DBGMON_DB` auf eigene Werte;
-die CLI erreicht diesen Daemon dann über `DBGMON_URL`.
+ein Daemon läuft: setze `DBGMON_HTTP_PORT` und `DBGMON_DB` auf eigene Werte
+und `DBGMON_AUTO_PORTS=off` (sonst öffnet der Test-Daemon die echten Board-Ports
+und blockiert sie für den Daemon des Nutzers); die CLI erreicht diesen Daemon
+dann über `DBGMON_URL`.
 
 1. Starte den Daemon: `./run.sh loop://` bzw. `run.bat loop://` — das Projekt
    `default` bekommt den virtuellen Port.
@@ -210,10 +229,17 @@ Board-Zeit; das Zeilenformat steht in [[spec_protokoll]].
   (`dbgmon tail -p Unknown`) und wandern ins Projekt, sobald das Board
   zugeordnet wird ([[spec_rest_geraete#Nachträgliche Zuordnung]]). Zuordnen
   von Hand: `dbgmon identify` bzw. `dbgmon assign` ([[howto_betrieb_geraete#Geräte und Verbindungen]]).
-- **Zustand `no_port`:** Das Projekt hat keinen Port (neu ohne Port angelegt
-  oder `--no-port`); `send`, `reset`,
-  `acquire` und `release` lehnen es ab. `dbgmon project set <name> --port
-  COMx` setzt einen.
+- **Zustand `no_port`:** Das Projekt hat keinen festen Port und gerade kein
+  zugeordnetes Board (neu ohne Port angelegt oder `--no-port`); `send`,
+  `reset`, `acquire` und `release` lehnen es ab. Stecke das Board an (der
+  Daemon findet es an jedem Port bekannter Chips und ordnet es per Boot-Marker
+  oder eingetragener MAC zu, sonst von Hand `dbgmon assign`), oder lege einen
+  Port fest: `dbgmon project set <name> --port COMx`.
+- **Das Board wird nicht gefunden:** Prüfe mit `dbgmon ports`, ob der Port als
+  `(auto)` erscheint. Steht er nicht darin, ist der USB-Chip nicht in der Liste
+  der bekannten (dann den Port am Projekt festlegen) oder steht in
+  `DBGMON_IGNORE_PORTS`; ist `DBGMON_AUTO_PORTS=off` gesetzt, öffnet der Daemon
+  nur festgelegte Ports.
 - **Daemon bricht mit „unknown schema version“ ab:** Die Datenbank hat eine
   neuere Schema-Version, als dieser Daemon kennt (ein neuerer Daemon hat sie
   angehoben). Starte die neuere Version oder stelle eine Sicherungskopie von

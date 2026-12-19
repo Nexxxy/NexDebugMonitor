@@ -115,6 +115,11 @@ class FlashJobs:
             entry = self._active.get(port.casefold())
         return entry.job if isinstance(entry, FlashRun) else entry
 
+    def any_active(self) -> bool:
+        """Belegt gerade irgendein Flash einen Port (Pause des Port-Wächters)?"""
+        with self._lock:
+            return bool(self._active)
+
     def get(self, job_id: str) -> FlashJob | None:
         with self._lock:
             return self._jobs.get(job_id)

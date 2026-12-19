@@ -16,13 +16,73 @@ steht, wo nötig, im Body.
 
 ## Eine Verbindung je Port
 
-- Mehrere Projekte dürfen denselben Port eintragen. Der Daemon öffnet jeden
-  Port, den mindestens ein Projekt eingetragen hat, genau einmal.
+Der Daemon öffnet zwei Arten von Ports, jeden genau einmal:
+
+- **Feste Ports:** jeder Port, den mindestens ein Projekt festlegt
+  (`Project.port_pinned`, [[spec_rest_projekte]]). Mehrere Projekte dürfen
+  denselben Port festlegen. Ein fester Port bleibt offen bzw. wird jede
+  Sekunde erneut versucht, auch wenn er fehlt oder kein bekannter Chip ist.
+- **Automatische Ports:** jeder Port eines bekannten Board-Chips, der gerade
+  in der Port-Liste des Systems steht ([[#Automatische Ports (Port-Wächter)]]).
+
+Ist ein Port zugleich fest und automatisch, ist es dieselbe Verbindung.
+
 - Der Vergleich der Ports geschieht ohne Beachtung der Schreibweise; URL-Ports
-  wie `loop://…` zählen genauso.
-- Trägt kein Projekt den Port mehr ein, schließt der Daemon die Verbindung.
+  wie `loop://…` zählen genauso (sie sind nie automatisch).
+- Legt kein Projekt den Port mehr fest und ist er kein vorhandener
+  automatischer Port, schließt der Daemon die Verbindung.
 - Zustand, Freigabe (Lease) und Fehler gelten je Verbindung
   ([[spec_rest#Port-Zustände]]).
+- Beim Öffnen setzt der Daemon DTR und RTS nicht — auch ein automatisch
+  geöffneter Port setzt das Board nicht zurück. Der Daemon identifiziert ein
+  neu eingestecktes Board **nicht** von selbst (`esptool`); welchem Projekt die
+  Zeilen gehören, entscheidet die [[#Zuordnung]].
+
+### Automatische Ports (Port-Wächter)
+
+Der Daemon liest jede Sekunde die Port-Liste des Systems samt USB-Kennung
+(VID/PID). Automatisch ist ein Port, dessen USB-VID zu einem bekannten
+Board-Chip gehört:
+
+| VID | Chip |
+|---|---|
+| `10C4` | Silicon Labs CP210x |
+| `1A86` | WCH CH340/CH9102 |
+| `0403` | FTDI |
+| `303A` | Espressif (natives USB) |
+| `2341`, `2A03` | Arduino |
+| `067B` | Prolific PL2303 |
+
+Bluetooth-, virtuelle und sonstige Ports öffnet der Daemon nur, wenn ein
+Projekt sie festlegt.
+
+- **Auftauchen:** Ein neuer automatischer Port bekommt sofort eine Verbindung
+  (RAM-Puffer, Boot-Marker und Routing wie bei jeder Verbindung).
+- **Verschwinden:** Fehlt ein automatischer Port, den kein Projekt festlegt,
+  in der Port-Liste, schließt der Daemon seine Verbindung — aber nur in den
+  Zuständen `connected` und `connecting`. In `released`, `flashing` und
+  `identifying` gehört der Port gerade einem Werkzeug (natives USB meldet sich
+  dabei neu an); die Verbindung bleibt, bis sie wieder `connected` oder
+  `connecting` ist. Vor dem Schließen gilt die Verschwinden-Regel aus
+  [[#Identität]] genau einmal: Identität und Zuordnung enden, das zugeordnete
+  Projekt bekommt die `system`-Zeile
+  `Board <mac> on <port> unplugged — no longer assigned`, der RAM-Puffer wird
+  geschrieben. Feste Ports bleiben offen (Zustand `connecting`).
+- **Pause:** Solange irgendeine Verbindung `released`, `flashing` oder
+  `identifying` ist oder ein Daemon-Flash läuft, öffnet der Daemon **keine
+  neuen** automatischen Ports — ein Board im Download-Modus kann als neuer Port
+  erscheinen, und das Flash-Werkzeug braucht ihn frei. Danach öffnet er, was
+  dann noch da ist.
+- **Abschalten und Ausnahmen** (Umgebungsvariablen des Daemons, gelesen beim
+  Start von `dbgmon serve`):
+  - `DBGMON_AUTO_PORTS=off` (ebenso `0`, `false`, `no`; Groß-/Kleinschreibung
+    egal) schaltet den Port-Wächter ab: Der Daemon öffnet nur feste Ports.
+  - `DBGMON_IGNORE_PORTS` ist eine Komma-Liste aus Portnamen (`COM7`) und
+    USB-Kennungen `VID:PID` in Hex (`1A86:7523`); diese Ports öffnet der Daemon
+    nie automatisch (z. B. ein Board, das gerade ein anderes Programm benutzt).
+    Feste Ports betrifft die Liste nicht.
+- `GET /api/ports` zeigt mit `auto`, welche Ports der Daemon automatisch
+  öffnet ([[spec_rest#`GET /api/ports`]]).
 
 ## Datenobjekte
 
@@ -42,7 +102,8 @@ steht, wo nötig, im Body.
   "project": { "id": "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33", "name": "wetterstation" },
   "assigned_by": "device",
   "needs_assignment": false,
-  "projects": [ { "id": "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33", "name": "wetterstation" }, { "id": "0b5e7a9c-1d2f-4a6b-8c3d-9e0f1a2b3c4d", "name": "pet-hwtest" } ]
+  "projects": [ { "id": "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33", "name": "wetterstation" }, { "id": "0b5e7a9c-1d2f-4a6b-8c3d-9e0f1a2b3c4d", "name": "pet-hwtest" } ],
+  "pinned": true
 }
 ```
 
@@ -55,7 +116,8 @@ steht, wo nötig, im Body.
 | `project` | `{ "id", "name" }` des zugeordneten Projekts, `null` ohne Zuordnung |
 | `assigned_by` | `firmware`, `device`, `select`, `flash` oder `null` ([[#Zuordnung]]) |
 | `needs_assignment` | `true`, wenn die Web-UI das Popup „Running ESP32 detected“ zeigt ([[#Wann das Popup kommt]]) |
-| `projects` | alle Projekte, die diesen Port eintragen, nach `created` |
+| `projects` | alle Projekte, die diesen Port festlegen, nach `created` (leer bei einem rein automatischen Port) |
+| `pinned` | `true`, wenn mindestens ein Projekt den Port festlegt; `false` bei einem rein automatischen Port ([[#Eine Verbindung je Port]]) |
 
 **Gerät** (`Device`):
 
@@ -187,10 +249,23 @@ Im Einzelnen:
 `board` und `board_owner` des Projekts ([[spec_rest#Datenobjekte]]) geben
 diese Zuordnung aus Sicht des Projekts wieder. Ist der Port offen und die
 Verbindung einem anderen Projekt zugeordnet — oder keinem, während mehrere
-Projekte den Port eintragen —, steht das Projekt im Zustand `standby`; trägt
-es den Port als einziges ein, ist es auch ohne Zuordnung `connected`
+Projekte den Port festlegen —, steht das Projekt im Zustand `standby`; legt
+es den Port als einziges fest, ist es auch ohne Zuordnung `connected`
 ([[spec_rest#Port-Zustände]]). Die Zeilen gehen dabei weiter nach
 [[#Zeilen-Routing]] (ohne Zuordnung also nach `Unknown`).
+
+### Wirksamer Port eines Projekts
+
+Der **wirksame Port** eines Projekts (`Project.port`) ist sein fester Port;
+ohne festen Port der Port der Verbindung, die ihm gerade zugeordnet ist (bei
+mehreren die zuletzt zugeordnete); während einer Freigabe, die das Projekt
+angefordert hat, bleibt es der freigegebene Port, auch wenn die Zuordnung
+dabei endet (natives USB meldet sich neu an). Sonst hat das Projekt keinen
+wirksamen Port. Zustand, `board`, `send`, `reset`, `release`/`acquire` und
+`POST /api/flash` mit `project` wirken auf die Verbindung des wirksamen Ports.
+Wechselt er (Board zugeordnet, abgesteckt, an einem anderen Port), bekommt das
+Projekt eine `status`-Nachricht. Ein Projekt ohne festen Port ist nie
+`standby`: Die Verbindung seines wirksamen Ports ist ihm zugeordnet.
 
 ## Zeilen-Routing
 
@@ -199,7 +274,7 @@ es den Port als einziges ein, ist es auch ohne Zuordnung `connected`
 - `host`-Zeilen (`send`, `mark`) landen im angesprochenen Projekt.
 - Ein Board, dessen letztes Projekt A ist (bzw. dessen Firmware A meldet),
   schreibt auch dann nach A, wenn es an einem Port steckt, den nur Projekt B
-  eingetragen hat.
+  festgelegt hat, oder an einem automatischen Port.
 
 ### RAM-Puffer
 
@@ -236,7 +311,8 @@ stehen, ins Projekt:
 
 - Eine Verbindung läuft mit der `baud` des zugeordneten Projekts.
 - Ohne Zuordnung läuft sie mit der `baud` des Projekts, das den Port zuletzt
-  eingetragen oder geändert hat (Anlegen, `PATCH` mit `port`/`baud`, `init`).
+  festgelegt oder geändert hat (Anlegen, `PATCH` mit `port`/`baud`, `init`);
+  legt kein Projekt den Port fest (automatischer Port), mit `115200`.
 - Weicht die Baudrate beim Zuordnen ab, öffnet der Daemon den Port mit der
   neuen Baudrate neu. Die Identität bleibt dabei erhalten, denn der Port ist
   nicht verschwunden.

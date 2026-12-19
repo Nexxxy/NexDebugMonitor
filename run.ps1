@@ -10,7 +10,13 @@
 #   DBGMON_DB          path of the history database (optional, default %LOCALAPPDATA%)
 #   DBGMON_PROJECT     project the COM port and baud rate apply to (default: default)
 #   DBGMON_NO_BROWSER  =1: do not open the browser
+#   DBGMON_AUTO_PORTS  =off: do not open the ports of known board chips automatically
+#                      (only fixed ports of projects)
+#   DBGMON_IGNORE_PORTS  comma list of ports (COM7) and VID:PID (1A86:7523) that are
+#                      never opened automatically
 #
+# The COM port argument is optional: without it the daemon finds boards on any port of
+# a known USB serial chip; with it the port is fixed for the project.
 # COM port and baud rate apply to the project from DBGMON_PROJECT, otherwise to the
 # project "default"; it is created if missing. Without arguments every project keeps
 # its stored configuration (more projects: dbgmon project add).

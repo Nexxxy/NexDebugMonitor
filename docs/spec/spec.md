@@ -21,7 +21,7 @@ debugMonitor ist die **PC-Gegenseite zum Debuggen von Arduino- und
 ESP32-Programmen**. Ein Hintergrunddienst (Daemon) hält als einziger
 Prozess die Verbindungen zu den Boards, zerlegt jede eingehende Zeile,
 speichert sie dauerhaft und stellt sie zwei Abnehmern bereit. Die Verbindungen
-sind in **Projekten** organisiert (je Projekt ein eingetragener COM-Port und
+sind in **Projekten** organisiert (je Projekt optional ein fester COM-Port und
 eine Liste von Geräten, eigene History); mehrere Projekte laufen
 gleichzeitig:
 
@@ -39,6 +39,12 @@ Zum Scope gehören:
   **Port** genau eine Verbindung, ihre Zeilen landen im zugeordneten
   Projekt (eigene Zeilen und Sitzungen je Projekt), alle Projekte in einer
   Datenbank.
+- Boards an **jedem Port** finden: Der Daemon überwacht die COM-Ports
+  bekannter USB-Seriell-Chips und öffnet jeden, der auftaucht — gleich, unter
+  welcher Nummer das Board gerade erscheint. Welchem Projekt die Zeilen
+  gehören, entscheidet das Board (Boot-Marker, eingetragene MAC, Auswahl); ein
+  fester Port am Projekt ist optional
+  ([[spec_rest_geraete#Eine Verbindung je Port]]).
 - Boards per MAC (`esptool`) bzw. per Projekt-`id` im Boot-Marker der
   Firmware erkennen, Geräte je Projekt führen (ein Board darf für mehrere
   Projekte eingetragen sein) und das falsche Board nicht flashen
@@ -61,7 +67,11 @@ Ausdrücklich **nicht** im Scope:
 
 - LAN/Telnet-Verbindungen (Backlog in [[plan]]); mehrere Projekte und
   COM-Ports gleichzeitig sind dagegen Scope.
-- Mehrere eingetragene Ports je Projekt.
+- Mehrere feste Ports je Projekt; Merken, an welchem Port ein Board zuletzt
+  steckte.
+- Ein neu eingestecktes Board von selbst identifizieren (`esptool`) — das
+  setzt das Board zurück; der Daemon identifiziert nur auf Anfrage
+  (Autodetect, Freigabe und Flash mit Projekt).
 - Flashen anderer Boards als ESP-Chips und mit eigenen Werkzeugen —
   debugMonitor gibt dafür nur den Port frei, der Flash-Befehl kommt vom
   Aufrufer ([[spec_rest_port]]). ESP-Boards flasht der Daemon auf Wunsch

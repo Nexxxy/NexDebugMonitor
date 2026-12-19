@@ -22,8 +22,10 @@ vorhandene, unveränderte Projekt.
 `project set` ändert Name, Port, Baudrate oder `id` (die Projektangabe ist
 hier das Positionsargument, nicht `-p`); `--id` stellt das Projekt samt
 Zeilen und Sitzungen auf die neue `id` um (Umschlüsseln nach
-[[spec_rest_projekte]]). `--no-port` entfernt den Port (`"port": null`,
-[[spec_rest_projekte#Port entfernen]]); zusammen mit `--port` ist es ein
+[[spec_rest_projekte]]). `--port` legt einen festen Port fest; er ist
+optional — ohne ihn findet das Projekt sein Board an jedem automatischen Port
+([[spec_rest_projekte#Fester Port]]). `--no-port` entfernt die Festlegung
+(`"port": null`, [[spec_rest_projekte#Port entfernen]]); zusammen mit `--port` ist es ein
 Parameterfehler (Exit 4). Ohne `--id`, `--name`, `--port`, `--no-port`
 und `--baud` endet `project set` mit Exit 4 („nothing to change“). `--id`
 wird lokal geprüft (kanonische UUID); ein ungültiger Wert ist ein
@@ -33,7 +35,8 @@ Parameterfehler (Exit 4). Lehnt der Daemon eine neue `id` bei `add` mit
 
 Die CLI schickt `port` nur mit, wenn `--port` angegeben ist, und
 `"port": null` nur bei `--no-port`. Mehrere Projekte dürfen denselben Port
-eintragen ([[spec_rest_geraete#Eine Verbindung je Port]]).
+festlegen ([[spec_rest_geraete#Eine Verbindung je Port]]). `project add`
+ohne `--port` legt ein Projekt ohne festen Port an.
 
 ## Firmware-Projekt einrichten (init)
 
@@ -52,8 +55,10 @@ Firmware-Projekts (`-p` und `DBGMON_PROJECT` gelten hier nicht):
      die Datei zu schreiben.
 2. `POST /api/projects` mit `id`, `name` und, falls angegeben, `port`/`baud`.
    Gab es das Projekt schon (200) und sind `--port` oder `--baud` angegeben,
-   folgt `PATCH /api/projects/{p}` mit genau diesen Werten — der Port eines
-   Projekts, das der Daemon schon kennt, lässt sich so setzen.
+   folgt `PATCH /api/projects/{p}` mit genau diesen Werten — der feste Port
+   eines Projekts, das der Daemon schon kennt, lässt sich so setzen. Ohne
+   `--port` bleibt ein neues Projekt ohne festen Port (das Board wird an jedem
+   automatischen Port gefunden).
 3. Ausgabe auf stdout: der Pfad der Datei mit dem Zusatz `created` bzw.
    `found` (Zeile `Project file:`), ob das Projekt im Daemon neu angelegt
    wurde oder es schon gab (Zeile `Daemon:` mit `project created` bzw.

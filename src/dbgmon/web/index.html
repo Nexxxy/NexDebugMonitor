@@ -55,7 +55,7 @@
         <option value="460800"></option>
         <option value="921600"></option>
       </datalist>
-      <button id="config-apply" type="button" title="Set the project's port and baud rate (reopens the port)">Apply</button>
+      <button id="config-apply" type="button" title="Set the project's fixed port and baud rate (reopens the port)">Apply</button>
       <span class="divider"></span>
       <label title="Release duration in seconds (1–3600)">Timeout (s)
         <input id="release-timeout" type="number" min="1" max="3600" step="1" value="120" class="num">
@@ -160,11 +160,11 @@
       <label for="pd-name">Name</label>
       <input id="pd-name" type="text" maxlength="40" required spellcheck="false" autocomplete="off"
              placeholder="e.g. weatherstation">
-      <label for="pd-port">Port</label>
+      <label for="pd-port" title="Fixed port of the project. Leave it empty to find the board automatically on any port of a known USB serial chip.">Port (optional, otherwise automatic)</label>
       <input id="pd-port" type="text" list="pd-port-list" spellcheck="false" autocomplete="off">
       <datalist id="pd-port-list"></datalist>
-      <label id="pd-no-port-row" class="pd-check" title="Close and remove the port (state no_port)" hidden>
-        <input id="pd-no-port" type="checkbox"> no port (remove port)</label>
+      <label id="pd-no-port-row" class="pd-check" title="Remove the fixed port – the board is then found automatically on any port" hidden>
+        <input id="pd-no-port" type="checkbox"> no fixed port (find the board automatically)</label>
       <label for="pd-baud">Baud</label>
       <input id="pd-baud" type="number" min="1" step="1" list="baud-list" class="num-wide">
       <label id="pd-id-label" for="pd-id">ID (optional, UUID)</label>

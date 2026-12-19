@@ -70,7 +70,11 @@ uv run --project D:\projekte\arduino\debugMonitor dbgmon <befehl>
 | Starten | `./run.sh [COMx\|loop://] [baud]` | `run.bat [COMx\|loop://] [baud]` |
 | Stoppen | `./kill.sh` | `kill.bat` |
 
-Umgebungsvariablen und Details: [docs/howto/howto_betrieb.md](docs/howto/howto_betrieb.md).
+Der COM-Port ist optional: Ohne ihn findet der Daemon Boards bekannter
+USB-Seriell-Chips an jedem Port (`COM3`, `COM4`, `COM5` …) von selbst; ein
+angegebener Port legt ihn für das Projekt fest.
+
+Umgebungsvariablen (u. a. `DBGMON_AUTO_PORTS`, `DBGMON_IGNORE_PORTS`) und Details: [docs/howto/howto_betrieb.md](docs/howto/howto_betrieb.md).
 
 ## Entwicklung
 

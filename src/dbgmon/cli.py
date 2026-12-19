@@ -55,6 +55,7 @@ from .client import (
 )
 from .identify import normalize_mac
 from .parser import ALL_LEVELS as LEVELS
+from .portwatch import AUTO_PORTS_ENV, IGNORE_PORTS_ENV, IgnoreList, auto_ports_enabled, system_port_infos
 from .projectfile import (
     PROJECT_FILE,
     ProjectFile,
@@ -234,7 +235,7 @@ def format_status(st: dict[str, Any]) -> list[str]:
     rows = [
         ("Project", f"{st.get('name')} ({st.get('id')})"),
         ("State", f"{st.get('state')} since {_clock(st.get('state_since'))}"),
-        ("Port", f"{st.get('port') or '(none)'} @ {st.get('baud')} baud"),
+        ("Port", f"{_port_text(st, '(none)')} @ {st.get('baud')} baud"),
         ("Session", "(none)" if st.get("session") is None else str(st["session"])),
         ("Last ID", str(st.get("last_id"))),
     ]
@@ -247,6 +248,16 @@ def format_status(st: dict[str, Any]) -> list[str]:
     if "board" in st:
         lines.append(format_board(st))
     return lines
+
+
+def _port_text(st: dict[str, Any], none: str) -> str:
+    """Wirksamer Port eines ``Project``: ohne festen Port mit „(auto)“ (bzw. nur „(auto)“, solange
+    kein Board verbunden ist); System-Projekt bzw. ohne ``port_pinned`` (älterer Daemon): ``none``."""
+    port = st.get("port")
+    auto = st.get("port_pinned") is False and not st.get("system")
+    if port:
+        return f"{port} (auto)" if auto else str(port)
+    return "(auto)" if auto else none
 
 
 def format_board(st: dict[str, Any]) -> str:
@@ -295,7 +306,7 @@ def format_projects(projects: list[dict[str, Any]], with_id: bool = False) -> li
                 str(p.get("name")),
                 *([str(p.get("id"))] if with_id else []),
                 str(p.get("state")),
-                str(p.get("port") or "-"),
+                _port_text(p, "-"),
                 str(p.get("baud")),
                 session,
                 _project_note(p),
@@ -544,7 +555,11 @@ def _add_serve(sub: SubParsers) -> None:
         metavar="NAME",
         help="project that --port/--baud apply to (created if missing)",
     )
-    p.add_argument("--port", help="COM port, e.g. COM3 (otherwise the project's stored port)")
+    p.add_argument(
+        "--port",
+        help="fixed COM port of the project (optional), e.g. COM3; otherwise the stored setting —"
+        f" boards on known USB serial chips are found on any port (off: {AUTO_PORTS_ENV}=off)",
+    )
     p.add_argument(
         "--baud", type=int, help=f"baud rate (otherwise the project's stored rate, default {DEFAULT_BAUD})"
     )
@@ -567,9 +582,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # Port-Wächter (spec_rest_geraete#Automatische Ports): nur serve greift auf echte Ports zu
+    scanner = system_port_infos if auto_ports_enabled(os.environ) else None
+    ignore = IgnoreList.parse(os.environ.get(IGNORE_PORTS_ENV))
     store = Store(args.db or default_db_path())
     try:
-        manager = ProjectManager(store)
+        manager = ProjectManager(store, port_scanner=scanner, ignore_ports=ignore)
         try:
             _prepare_projects(manager, args.project, args.port, args.baud)
         except ProjectError as exc:
@@ -596,7 +614,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         print(f"dbgmon {__version__}: http://127.0.0.1:{args.http_port}  DB: {store.path}", flush=True)
         for mon in manager.monitors:
             if not mon.system:
-                print(f"  Project {mon.name}: {mon.port or '(no port)'}", flush=True)
+                print(f"  Project {mon.name}: {mon.port or '(no fixed port)'}", flush=True)
+        print(f"  {_auto_ports_text(manager.auto_ports, ignore)}", flush=True)
         with suppress(KeyboardInterrupt):  # Strg+C beendet den Daemon regulär
             server.run()
         if not server.started:  # z. B. HTTP-Port belegt (wie uvicorn.run)
@@ -604,6 +623,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
     finally:
         store.close()
     return EXIT_OK
+
+
+def _auto_ports_text(enabled: bool, ignore: IgnoreList) -> str:
+    """Startzeile von ``serve`` zum Port-Wächter (spec_cli_daemon)."""
+    if not enabled:
+        return f"Auto ports: off ({AUTO_PORTS_ENV})"
+    return f"Auto ports: on, ignoring {ignore.text}" if ignore else "Auto ports: on"
 
 
 def _prepare_projects(
@@ -759,8 +785,9 @@ def cmd_ports(args: argparse.Namespace) -> int:
         if out.as_json:
             out.json(p)
         else:
+            auto = "  (auto)" if p.get("auto") else ""
             mark = f"  (opened by project {p.get('used_by')})" if p.get("in_use") else ""
-            out.text(f"{p.get('port')}  {p.get('description')}  {p.get('hwid')}{mark}")
+            out.text(f"{p.get('port')}  {p.get('description')}  {p.get('hwid')}{auto}{mark}")
     if not ports and not out.as_json:
         _err("no serial ports found")
     return EXIT_OK
@@ -793,7 +820,9 @@ def _add_project(sub: SubParsers) -> None:
     add.add_argument(
         "--id", type=_uuid_arg, metavar="UUID", help="use this project id (if it already exists: unchanged)"
     )
-    add.add_argument("--port", help="COM port, e.g. COM3")
+    add.add_argument(
+        "--port", help="fixed COM port (optional), e.g. COM3; without it the board is found on any port"
+    )
     add.add_argument("--baud", type=_positive_int, help=f"baud rate (default {DEFAULT_BAUD})")
 
     upd = _add(psub, "set", "change name, port, baud rate or id of a project", cmd_project_set)
@@ -806,8 +835,12 @@ def _add_project(sub: SubParsers) -> None:
     )
     upd.add_argument("--name", help="new name")
     port_group = upd.add_mutually_exclusive_group()
-    port_group.add_argument("--port", help="new COM port, e.g. COM5")
-    port_group.add_argument("--no-port", action="store_true", help="remove the port (state no_port)")
+    port_group.add_argument("--port", help="set a fixed COM port (optional), e.g. COM5")
+    port_group.add_argument(
+        "--no-port",
+        action="store_true",
+        help="remove the fixed port (the board is then found on any port)",
+    )
     upd.add_argument("--baud", type=_positive_int, help="new baud rate")
 
     rm = _add(psub, "rm", "delete a project with all its lines and sessions", cmd_project_rm)
@@ -882,7 +915,11 @@ def _add_init(sub: SubParsers) -> None:
         metavar="NAME",
         help=f"project name for a new {PROJECT_FILE} (default: name of the current directory)",
     )
-    p.add_argument("--port", help="COM port, e.g. COM3 (daemon only, not stored in the file)")
+    p.add_argument(
+        "--port",
+        help="fixed COM port (optional), e.g. COM3 — daemon only, not stored in the file;"
+        " without it the board is found on any port",
+    )
     p.add_argument("--baud", type=_positive_int, help=f"baud rate (default {DEFAULT_BAUD})")
 
 
@@ -1341,7 +1378,7 @@ def cmd_release(args: argparse.Namespace) -> int:
         if resp.get("forced"):
             out.text(_forced_text(resp))
     else:
-        out.text(f"not released: no project has port {args.port} configured")
+        out.text(f"not released: there is no connection on port {args.port}")
     return EXIT_OK
 
 
@@ -1492,13 +1529,15 @@ def cmd_device_rm(args: argparse.Namespace) -> int:
 
 
 def _connection_port(client: Client, args: argparse.Namespace, project: str | None) -> str:
-    """Port für ``identify``/``assign``: ``--port``, sonst der eingetragene Port des Projekts."""
+    """Port für ``identify``/``assign``: ``--port``, sonst der wirksame Port des Projekts."""
     if args.port:
         return str(args.port)
     assert project is not None
     port = client.get(project_path(project)).get("port")
     if not port:
-        raise UsageError(f"project {project} has no port — specify --port COMn")
+        raise UsageError(
+            f"project {project} has no fixed port and no board connected — specify --port COMn"
+        )
     return str(port)
 
 

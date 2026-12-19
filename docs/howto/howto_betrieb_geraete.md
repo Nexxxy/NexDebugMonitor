@@ -15,7 +15,9 @@ die Web-UI dabei hilft (Popup, Geräteleiste). Projekte selbst verwalten:
 
 ## Geräte und Verbindungen
 
-Der Daemon hält je COM-Port eine **Verbindung** und erkennt das Board daran
+Der Daemon hält je COM-Port eine **Verbindung** — für festgelegte Ports und für
+jeden Port eines bekannten Board-Chips, der gerade auftaucht (egal ob `COM3`
+oder `COM5`) — und erkennt das Board daran
 über seine MAC; ein Projekt hat eine Liste solcher Geräte, und dasselbe Board
 darf für **mehrere** Projekte eingetragen sein (verschiedene, kompatible
 Firmwares auf einem Board). `dbgmon status`
@@ -34,6 +36,14 @@ uv run dbgmon device rm -p wetter 24:0a:c4:12:34:56   # Gerät nur aus diesem Pr
 uv run dbgmon device rm 24:0a:c4:12:34:56        # Gerät ganz freigeben (aus allen Projekten)
 ```
 
+- **Neues Board einstecken:** Der Daemon öffnet den Port sofort, liest aber
+  nicht von selbst die MAC (`esptool` würde das Board neu starten). Zugeordnet
+  wird es, wie unten beschrieben, über den Boot-Marker der Firmware, eine
+  bekannte MAC (nach `identify`) oder von Hand. Zieht man es von einem nicht
+  festgelegten Port ab, schließt der Daemon die Verbindung (Zeile „… unplugged“
+  im Projekt) und das Projekt hat keinen Port mehr; beim nächsten Einstecken an
+  beliebiger Buchse beginnt es von vorn. Festgelegte Ports bleiben offen. Während ein Flash läuft oder ein Port freigegeben ist, öffnet er keine
+  neuen Ports.
 - **Projekt `Unknown`:** Ein festes System-Projekt nimmt alle Zeilen auf, die
   sich keinem Projekt zuordnen lassen (keine Identität, unbekannte MAC). Es
   lässt sich weder löschen noch umbenennen. Mitlesen:
@@ -61,8 +71,10 @@ uv run dbgmon device rm 24:0a:c4:12:34:56        # Gerät ganz freigeben (aus al
 - **Zustand `standby`:** Teilen sich mehrere Projekte einen Port, steht nur das
   Projekt, dem das Board zugeordnet ist, auf `connected`; die übrigen zeigen
   `standby` (auch ein Projekt, dem das Board nicht zugeordnet ist, solange die
-  Verbindung einem anderen gehört). Trägt nur ein Projekt den Port ein und ist
-  das Board noch nicht zugeordnet, ist es `connected`. In `standby` sind
+  Verbindung einem anderen gehört). Legt nur ein Projekt den Port fest und ist
+  das Board noch nicht zugeordnet, ist es `connected`. Ein Projekt ohne festen
+  Port ist nie `standby`: Es hat entweder ein zugeordnetes Board
+  (`connected`) oder keins (`no_port`). In `standby` sind
   `send` und `reset` gesperrt (Exit 4); `release` und `acquire` gehen.
 
 ## Web-UI: Popup, Geräteleiste und Unknown
@@ -72,8 +84,8 @@ Die Web-UI bietet dieselben Aktionen wie die Befehle oben ([[arch_ui]]):
 - **Popup „Running ESP32 detected“:** Es öffnet sich, sobald ein Board an
   einem Port Ausgaben schickt, aber keinem Projekt zugeordnet ist (immer nur
   eines zur Zeit, mit dem Port im Text). Die Zeilen gehen bis dahin nach
-  `Unknown`. Das Dropdown listet alle Projekte außer `Unknown`; trägt ein
-  Projekt den Port ein, ist es vorgewählt. Escape schließt das Popup nicht —
+  `Unknown`. Das Dropdown listet alle Projekte außer `Unknown`; legt ein
+  Projekt den Port fest, ist es vorgewählt. Escape schließt das Popup nicht —
   entscheide mit einem der Knöpfe:
   - **Select** ordnet die Verbindung dem gewählten Projekt zu (eine bekannte
     MAC trägt es dort ein) und lädt das Projekt; ohne Auswahl bleibt der Knopf
@@ -89,10 +101,12 @@ Die Web-UI bietet dieselben Aktionen wie die Befehle oben ([[arch_ui]]):
 - **Geräteleiste** unter der Steuerleiste: „Board“ zeigt, ob das Board am
   Port dem Projekt gehört (`own board`), einem anderen zugeordnet ist (`board
   of project X`, das Projekt steht dann in `standby`), unbekannt ist oder das
-  Projekt keinen Port hat (`none`). „Devices“ listet die für das Projekt
+  Projekt keinen Port hat (`none`: kein fester Port, kein Board verbunden).
+  „Devices“ listet die für das Projekt
   eingetragenen Geräte, bei weiteren Projekten mit „also in: …“; ✎ ändert das
   Label, ✕ trägt das Gerät nach Rückfrage nur aus **diesem** Projekt aus. Die
-  Portlisten nennen zu jedem Port Board (MAC) und Projekt. In `standby` ist
+  Portlisten nennen zu jedem Port, ob der Daemon ihn automatisch öffnet
+  („auto“), Board (MAC) und Projekt. In `standby` ist
   Send gesperrt (Punkt grau, hohl).
 - **Rückfrage beim Eintragen:** Ist ein Board nur für andere Projekte
   eingetragen (Select, Label ändern, Release), fragt die UI „Board <mac> is

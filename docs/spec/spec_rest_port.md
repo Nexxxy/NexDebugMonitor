@@ -22,9 +22,11 @@ dieses Flashs (Zustand `flashing`) sind `release` und `acquire` 409
 
 Die Verbindung eines Ports freigeben (z. B. zum Flashen). Ist sie bereits
 freigegeben, wird der Lease auf den neuen Timeout gesetzt. Die Freigabe ist
-in jedem Zustand mit eingetragenem Port möglich, auch in `connecting` (z. B.
-wenn der Port belegt ist). Ein Projekt im Zustand `no_port` hat nichts
-freizugeben: mit `project` ohne `port` 409 `no_port_configured`.
+in jedem Zustand einer Verbindung möglich, auch in `connecting` (z. B.
+wenn der Port belegt ist) — an festen wie an automatischen Ports
+([[spec_rest_geraete#Eine Verbindung je Port]]). Ein Projekt im Zustand
+`no_port` (kein wirksamer Port) hat nichts freizugeben: mit `project` ohne
+`port` 409 `no_port_configured`.
 
 Angegeben wird **mindestens eins** von Query-Parameter `project` und
 Body-Feld `port`; fehlen beide: 400 `invalid_param`. Flash-Werkzeuge kennen
@@ -40,13 +42,13 @@ den Port, nicht das Projekt; kennt ein Werkzeug das Projekt (z. B. aus
 | Feld | Bedeutung | Standard |
 |---|---|---|
 | `timeout_s` | Dauer des Lease, 1–3600 | `120` |
-| `port` | der freizugebende Port (Vergleich ohne Beachtung der Schreibweise) | mit `project`: der eingetragene Port des Projekts |
+| `port` | der freizugebende Port (Vergleich ohne Beachtung der Schreibweise) | mit `project`: der wirksame Port des Projekts ([[spec_rest_geraete#Wirksamer Port eines Projekts]]) |
 | `force_flash` | nur mit `project`: ein Board, das nur für andere Projekte eingetragen ist, zusätzlich für das anfragende Projekt eintragen, zuordnen und freigeben ([[spec_rest_geraete#Geräte und Projekte]]). Ohne `project` hat das Feld keine Wirkung. **Nur nach Rückfrage beim Nutzer, nie als Standardweg.** | `false` |
 
 ### Mit `project` (Flash-Schutz)
 
-1. Der Port ist `port` aus dem Body, sonst der eingetragene Port des
-   Projekts. Trägt kein Projekt den Port ein, ist `released: false`.
+1. Der Port ist `port` aus dem Body, sonst der wirksame Port des
+   Projekts. Hat der Port keine Verbindung, ist `released: false`.
 2. Ist die Identität der Verbindung `unknown`, ermittelt der Daemon sie
    zuerst (Zustand `identifying`; das Board startet neu, es wird ohnehin
    geflasht). `failed` wiederholt er nicht
@@ -77,10 +79,12 @@ den Port, nicht das Projekt; kennt ein Werkzeug das Projekt (z. B. aus
 
 ### Nur mit `port`
 
-Ohne `project` gibt es keinen Schutz. `project` in der Antwort ist das der
-Verbindung zugeordnete Projekt, sonst das älteste Projekt (ohne
-System-Projekt), das den Port einträgt. Trägt kein Projekt den Port ein, ist
-`released: false`.
+Ohne `project` gibt es keinen Schutz. Freigegeben wird jede Verbindung des
+Ports, auch eine automatische, die kein Projekt festlegt. `project` in der
+Antwort ist das der Verbindung zugeordnete Projekt, sonst das älteste Projekt
+(ohne System-Projekt), das den Port festlegt, sonst das System-Projekt
+`Unknown` (dorthin gehen die Zeilen der Verbindung). Hat der Port keine
+Verbindung, ist `released: false`.
 
 **Response 200:**
 
@@ -92,7 +96,8 @@ System-Projekt), das den Port einträgt. Trägt kein Projekt den Port ein, ist
   danach), `status.state` ist `released`; `port` ist der freigegebene Port,
   mit dem der Flash-Hook danach `acquire` aufruft, `project` die `id` des
   betroffenen Projekts, an die er seine Marker schickt.
-- `released: false` — kein Projekt hat diesen Port eingetragen; der Daemon
+- `released: false` — der Port hat keine Verbindung (kein Projekt legt ihn
+  fest, und er ist kein vorhandener automatischer Port); der Daemon
   ändert nichts, `project`, `port`, `mac` und `status` sind `null`,
   `forced` ist `false`.
 - `mac` ist die Identität der Verbindung zum Zeitpunkt der Freigabe, sonst
@@ -110,14 +115,17 @@ Das Lese-Timeout der Clients beträgt 45 s, weil das Identifizieren (bis
 ## `POST /api/port/acquire`
 
 Freigabe beenden, Port wieder öffnen. Angegeben wird das Projekt
-(Query-Parameter `project`, dessen eingetragener Port) oder der Port im Body
+(Query-Parameter `project`, dessen wirksamer Port) oder der Port im Body
 `{ "port": "…" }`. Sind beide angegeben, gilt `port`: So bekommt ein Flash
-auf einen anderen als den im Projekt eingetragenen Port den richtigen Port
-zurück. Im Zustand `connected`, `standby` oder `connecting` ohne Wirkung; mit
-nur `project` und ohne eingetragenen Port 409 `no_port_configured`.
+auf einen anderen als den wirksamen Port des Projekts den richtigen Port
+zurück. Mit `port` wirkt `acquire` auf jede Verbindung des Ports, auch eine
+automatische. Im Zustand `connected`, `standby` oder `connecting` ohne
+Wirkung; mit nur `project` und ohne wirksamen Port 409 `no_port_configured`;
+mit einem `port` ohne Verbindung 404 `not_found`.
 
 **Response 200:** `Project` — bei `project` das angegebene Projekt, nur mit
-`port` das Projekt der Verbindung ([[spec_rest_geraete#Zuordnung]]). Der
+`port` das Projekt der Verbindung (wie `project` der `release`-Antwort:
+zugeordnet, sonst das älteste festlegende, sonst `Unknown`). Der
 Zustand ist danach `connected` (bzw. `standby`, [[spec_rest#Port-Zustände]])
 oder, wenn der Port noch belegt ist,
 `connecting`.
@@ -168,9 +176,9 @@ Ergänzungen für Flash-Werkzeuge:
 - **Port und Projekt-`id` aus Schritt 2 merken.** `acquire` braucht den Port
   (Body `{"port": …}`, der `port` der `release`-Antwort), die Marker brauchen
   die Projekt-`id` (`?project=<id>`, die `id` aus der `release`-Antwort). Der
-  Port der Antwort ist der Port der Verbindung, nicht zwingend der im Projekt
-  eingetragene — so holt der Hook auch bei einem Flash auf einen anderen Port
-  den richtigen zurück. Ein `acquire` ohne `project` und ohne `port`
+  Port der Antwort ist der Port der Verbindung, nicht zwingend der wirksame
+  Port des Projekts — so holt der Hook auch bei einem Flash auf einen anderen
+  Port den richtigen zurück. Ein `acquire` ohne `project` und ohne `port`
   scheitert mit 400 `invalid_param`, und der Port bliebe bis zum Ablauf des
   Lease freigegeben (Startzeilen des Boards nach dem Flashen fehlen dann in
   der History).
@@ -193,7 +201,7 @@ Board des Projekts (Query-Parameter `project`, **Pflicht**) zurücksetzen:
 RTS für 100 ms aktiv (zieht bei ESP32-Boards mit Auto-Reset-Schaltung EN auf
 low). Startet über die Boot-Erkennung eine neue Sitzung des Projekts. Steht
 das Projekt im Zustand `standby` (die Verbindung ist einem anderen Projekt
-zugeordnet bzw. keinem, während mehrere Projekte den Port eintragen,
+zugeordnet bzw. keinem, während mehrere Projekte den Port festlegen,
 [[spec_rest#Port-Zustände]]) oder `flashing`, setzt der Daemon nichts zurück:
 409 `port_not_connected`.
 

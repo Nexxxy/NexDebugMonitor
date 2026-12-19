@@ -15,8 +15,10 @@ stehen die Abläufe rund um Projekte: anlegen, ändern, Port entfernen, dieselbe
 
 ## Projekte verwalten
 
-Ein Projekt ist ein Board an einem COM-Port mit eigenen Zeilen und
-Sitzungen; der Daemon betreut beliebig viele gleichzeitig. Die CLI braucht für
+Ein Projekt ist ein Board mit eigenen Zeilen und Sitzungen; der Daemon
+betreut beliebig viele gleichzeitig. An welchem COM-Port das Board hängt,
+spielt keine Rolle: Der Daemon findet es an jedem Port bekannter Chips. Ein
+Port am Projekt ist nur eine optionale Festlegung. Die CLI braucht für
 projektbezogene Befehle ein Projekt: `-p NAME` (vor oder nach dem Befehl),
 sonst die Umgebungsvariable `DBGMON_PROJECT`, sonst die `id` aus der
 Projekt-Datei `.dbgmon.json` (ab dem aktuellen Verzeichnis aufwärts gesucht;
@@ -25,9 +27,10 @@ Projekt, nennt der Befehl alle drei und listet die vorhandenen Projekte.
 
 ```sh
 uv run dbgmon projects                                   # alle Projekte
-uv run dbgmon project add wetter --port COM5 --baud 115200
-uv run dbgmon project set wetter --port COM7             # Port ändern (öffnet neu)
-uv run dbgmon project set wetter --no-port               # Port entfernen (Zustand no_port)
+uv run dbgmon project add wetter --baud 115200           # ohne festen Port: Board wird automatisch gefunden
+uv run dbgmon project add wetter --port COM5 --baud 115200   # mit festem Port
+uv run dbgmon project set wetter --port COM7             # festen Port ändern (öffnet neu)
+uv run dbgmon project set wetter --no-port               # feste Festlegung entfernen
 uv run dbgmon project set wetter --name wetterstation    # umbenennen
 uv run dbgmon project rm wetterstation                   # löschen, fragt nach
 export DBGMON_PROJECT=wetterstation                      # Vorgabe für -p
@@ -40,9 +43,19 @@ uv run dbgmon status -p wetterstation                    # Felder eines Projekts
 `dbgmon config` gibt es nicht mehr: Port und Baudrate setzt `project set`
 (oder die Web-UI).
 
-### Port entfernen und teilen
+### Fester Port: optional, entfernen und teilen
 
-Mehrere Projekte dürfen denselben COM-Port eintragen; der Daemon öffnet ihn
+Ein Projekt braucht keinen Port. Ohne festen Port öffnet der Daemon jeden
+COM-Port eines bekannten Board-Chips selbst (egal ob `COM3`, `COM4` oder
+`COM5`); das Projekt, dem das Board zugeordnet ist, zeigt den Port als seinen
+(in `status`/`projects` mit „(auto)“) und ist `connected`. Den Port musst du
+nicht merken — wo das Board hängt, weiß der Daemon nur, solange es steckt.
+Einen Port legst du nur fest, wenn der Daemon ihn immer halten soll (auch ohne
+Board) oder dein USB-Chip nicht zu den bekannten gehört. Ein fest eingetragener
+Port bleibt auch dann offen, wenn dort gerade kein Board hängt; vorhandene
+Festlegungen aus früheren Versionen bleiben bestehen, bis du sie entfernst.
+
+Mehrere Projekte dürfen denselben COM-Port festlegen; der Daemon öffnet ihn
 trotzdem nur einmal. Die Zeilen bekommt das Projekt, dem das Board am Port
 zugeordnet ist, sonst das System-Projekt `Unknown`
 (`dbgmon tail -p Unknown`). Wie ein Board einem Projekt zugeordnet wird,
@@ -54,15 +67,19 @@ Rückfrage beim Nutzer, [[howto_esp32]]). Teilen sich mehrere Projekte den Port,
 steht jedes Projekt, dem das Board gerade nicht zugeordnet ist, im Zustand
 `standby` ([[howto_betrieb_geraete]]).
 
-- **Port entfernen:** `dbgmon project set <projekt> --no-port` schließt den
-  Port und lässt das Projekt im Zustand `no_port` stehen. Zeilen, Sitzungen
+- **Festlegung entfernen:** `dbgmon project set <projekt> --no-port` entfernt
+  den festen Port. Ist der Port ein bekannter Board-Chip, bleibt er für den
+  Daemon offen (automatisch) — sonst schließt er; das Projekt steht dann im
+  Zustand `no_port`, bis ihm ein Board zugeordnet ist. Zeilen, Sitzungen
   und Baudrate bleiben. Die laufende Sitzung endet mit dem Grund
-  `port_removed`. Hatte das Projekt keinen Port, passiert nichts. `--no-port`
+  `port_removed`. Hatte das Projekt keinen festen Port, passiert nichts. `--no-port`
   zusammen mit `--port` ist ein Parameterfehler (Exit 4). In der Web-UI
-  setzt du im Dialog „Edit project“ die Checkbox „no port (remove port)“.
+  setzt du im Dialog „Edit project“ die Checkbox „no fixed port (find the
+  board automatically)“.
 
-Ein Projekt ohne Port (`no_port`) kann weder `send`, `reset`, `acquire` noch
-`release`; setze zuerst einen Port.
+Ein Projekt ohne wirksamen Port (`no_port`: kein fester Port und gerade kein
+Board verbunden) kann weder `send`, `reset`, `acquire` noch `release`; stecke
+das Board an oder lege einen Port fest.
 
 ## Projekt-ID und mehrere Rechner
 

@@ -18,12 +18,12 @@ from dbgmon.store import UNKNOWN_ID, Store
 NAME = "wetter"
 
 PROJECT_KEYS = {
-    "id", "name", "state", "state_since", "port", "baud", "session", "last_id",
+    "id", "name", "state", "state_since", "port", "port_pinned", "baud", "session", "last_id",
     "lease_remaining_s", "last_error", "created", "system", "devices", "board", "board_owner", "flash",
 }
 CONNECTION_KEYS = {
     "port", "baud", "state", "state_since", "lease_remaining_s", "last_error", "identity", "mac",
-    "chip", "project", "assigned_by", "needs_assignment", "projects",
+    "chip", "project", "assigned_by", "needs_assignment", "projects", "pinned",
 }
 
 

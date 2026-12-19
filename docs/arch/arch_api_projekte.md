@@ -18,8 +18,9 @@ Zeilen zuordnet, steht in [[arch_verbindung_geraete]].
 
 `ProjectManager` besitzt den gemeinsamen `Store`, je Projekt einen `Monitor`
 (auch für das System-Projekt `Unknown`, das immer einen hat und nie einen
-Port) und je Port, den mindestens ein Projekt einträgt, eine `Connection`.
-Er erzeugt die `Monitor` beim Aufbau aus den Projekten des Stores und
+Port) und je offenem Port eine `Connection`: je Port, den mindestens ein Projekt
+festlegt, und je automatischem Port, den der Port-Wächter öffnet
+([[arch_verbindung_geraete#Port-Wächter]]). Er erzeugt die `Monitor` beim Aufbau aus den Projekten des Stores und
 startet die Verbindungen erst mit `start()` (Lifespan der App). Ein Projekt
 ist über `id` oder `name` ansprechbar (`get`, ohne Beachtung der
 Schreibweise); `PATCH` und `DELETE` auf `Unknown` sind `system_project`
@@ -27,7 +28,10 @@ Schreibweise); `PATCH` und `DELETE` auf `Unknown` sind `system_project`
 
 Abfragen ohne Sperre: `projects()` (`Unknown` zuerst), `monitor(id)`,
 `project_ref(id)`, `connection(port)`, `connections()` (nach Port
-sortiert), `projects_on_port(port)`. Die Tabellen dahinter sind copy-on-write
+sortiert), `projects_on_port(port)` (die Projekte, die den Port festlegen),
+`project_connection(mon)` und `effective_port(mon)` (wirksamer Port eines
+Projekts, [[arch_verbindung_geraete#Wirksamer Port]]), `is_auto_port(info)`.
+Die Tabellen dahinter sind copy-on-write
 ([[arch_verbindung_geraete#Der ProjectManager und die Verbindungen]]).
 
 ## Anlegen und Ändern
@@ -39,8 +43,9 @@ sortiert), `projects_on_port(port)`. Die Tabellen dahinter sind copy-on-write
   kleingeschrieben). Namenskonflikte (ohne Beachtung der Schreibweise)
   liefern `name_taken`, auch für den reservierten Namen `Unknown`; die
   Null-UUID ist `id_taken`. Es gibt keine Prüfung auf einen Port, den schon
-  ein anderes Projekt einträgt: Mehrere Projekte dürfen ihn eintragen
-  ([[arch_verbindung_geraete]]).
+  ein anderes Projekt festlegt: Mehrere Projekte dürfen ihn festlegen
+  ([[arch_verbindung_geraete]]). Der Port ist optional; er legt nur fest und
+  hat keinen Einfluss darauf, ob der Daemon das Board eines Projekts findet.
 - **Anlegen:** `create` (`POST` ohne `id`: neue UUID, Status 201) und
   `ensure` (`POST` mit `id`): Gibt es die `id` schon, liefert `ensure` das
   vorhandene Projekt unverändert (Status 200, keine Zeile, kein
@@ -50,7 +55,8 @@ sortiert), `projects_on_port(port)`. Die Tabellen dahinter sind copy-on-write
   `PATCH` zum Umschlüsseln. Läuft der Daemon, schreibt das neue Projekt
   „Project created, …“, `_sync_connections` öffnet die Verbindung des Ports,
   falls noch keine läuft, und die Baudrate folgt der Baudrate-Regel. Ohne
-  Port steht das Projekt im Zustand `no_port`.
+  festen Port steht das Projekt im Zustand `no_port`, bis ihm eine Verbindung
+  zugeordnet ist.
 - **Ändern:** `PATCH` ist ein JSON-Merge-Patch: Das Request-Modell merkt sich
   über `model_fields_set`, ob `port` ausdrücklich gesetzt war; `"port": null`
   wird so zu `clear_port=True`, ein fehlendes Feld lässt den Port
@@ -64,7 +70,8 @@ sortiert), `projects_on_port(port)`. Die Tabellen dahinter sind copy-on-write
   endet sie — beim Entfernen des Ports mit `end_reason` `port_removed`, beim
   Wechsel auf einen anderen Port ohne. Das Projekt schreibt „Port … removed“
   bzw. „Configuration: …“; `_sync_connections` öffnet neue und schließt
-  verwaiste Verbindungen (ein Port, den kein Projekt mehr einträgt), danach
+  verwaiste Verbindungen (ein Port, den kein Projekt mehr festlegt und der
+  nicht automatisch geöffnet wird), danach
   setzt `_sync_port_baud` die Baudrate beider Ports neu (beendet dabei eine
   Freigabe, `end_release`). Weil der Zustand `standby` an der Zahl der Projekte
   am Port hängt ([[arch_verbindung_geraete#Zustand standby]]), veröffentlicht
@@ -109,8 +116,10 @@ sortiert), `projects_on_port(port)`. Die Tabellen dahinter sind copy-on-write
 einer `Connection`, die der Manager unter seiner Sperre ausführt
 ([[arch_verbindung_geraete#Zuordnung]]). `server.py` ruft `release` und
 `acquire` über `/api/port/*`: ohne Projekt wird der Port aus dem Body gesucht,
-mit Projekt dessen eingetragener Port; `acquire` mit beiden nimmt den Port aus
-dem Body. `release` mit Projekt (nicht `Unknown`) läuft mit Flash-Schutz
+mit Projekt dessen wirksamer Port ([[arch_verbindung_geraete#Wirksamer Port]]);
+`acquire` mit beiden nimmt den Port aus dem Body. Ein Port aus dem Body wirkt auf
+jede Verbindung, auch eine automatische; das `project` der Antwort ist dann das
+zugeordnete bzw. älteste festlegende Projekt, sonst `Unknown`. `release` mit Projekt (nicht `Unknown`) läuft mit Flash-Schutz
 (Identifizieren ohne Sperre, dann Prüfen, Zuordnen und Freigeben unter der
 Manager- und der Verbindungs-Sperre, bis zu drei Runden;
 [[arch_verbindung_geraete#Der ProjectManager und die Verbindungen]]);
@@ -123,7 +132,9 @@ hin) und das Löschen eines Projekts mit diesem Port mit `port_flashing` ab
 (`_refuse_flashing`). Ohne Verbindung für den Port ist
 `release` ein `released: false`, `acquire` mit `port` ein 404 `not_found`. `GET
 /api/ports` setzt `in_use` (Port offen), `used_by` (Name des zugeordneten
-Projekts) und `mac` (bei bekannter Identität) aus der Verbindung des Ports;
+Projekts) und `mac` (bei bekannter Identität) aus der Verbindung des Ports und
+`auto` aus `is_auto_port` (die USB-Kennung liefert `port_info` aus
+`serial.tools.list_ports`);
 `GET /api/status` nennt zusätzlich alle Verbindungen (`connections`).
 
 ## Geräte und Verbindungen
@@ -178,5 +189,5 @@ Der Manager hängt sich als Listener an jeden Monitor und veröffentlicht
 `moved_to` im Payload) oder `flash` (der `FlashJob`, aus dem Flash-Thread über
 `ProjectManager.publish`, [[arch_api_flash]]). Listener werden im auslösenden Thread aufgerufen und
 dürfen nicht blockieren. `connection_changed` meldet `status` an alle Projekte,
-die eine Verbindung betrifft: die den Port eintragen, das zugeordnete und
-übergebene weitere.
+die eine Verbindung betrifft: die den Port festlegen, das zugeordnete, das die
+Freigabe angefordert hat und übergebene weitere.

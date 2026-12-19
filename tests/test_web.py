@@ -263,8 +263,8 @@ def test_app_js_no_port_and_states(client: TestClient) -> None:
     source = _app_js()
     # port_released: eigene Meldung
     assert "e.code === 'port_released'" in source
-    # „no port“ im Ändern-Dialog schickt "port": null; Zustand no_port wird angezeigt
-    assert "if (dom.pdNoPort.checked && cur.port) body.port = null;" in source
+    # „no fixed port“ im Ändern-Dialog schickt "port": null; Zustand no_port wird angezeigt
+    assert "if (dom.pdNoPort.checked && cur.port_pinned) body.port = null;" in source
     assert "no_port: 'no port'" in source and "no_port: '–'" in source
     # neuer Zustand identifying (esptool liest die MAC)
     assert "identifying: 'identifying …'" in source
@@ -280,6 +280,37 @@ def test_app_js_no_port_and_states(client: TestClient) -> None:
     # standby: eigener Zustand mit Text und Symbol (nicht grün wie connected)
     assert "standby: 'standby'" in source and "standby: '◎'" in source
     assert "--dot-standby" in css
+
+
+def test_app_js_auto_port(client: TestClient) -> None:
+    """Port optional: Dialog und Port-Auswahl zeigen nur den festen Port, Kopfzeile und
+    Projektliste den wirksamen mit „auto“; /api/ports ``auto`` erscheint in der Portliste."""
+    source = _app_js_code()
+    html = client.get("/").text
+    assert "Port (optional, otherwise automatic)" in html
+    assert "no fixed port (find the board automatically)" in html
+    # nur der feste Port steht im Dialog bzw. in der Auswahl (sonst legte „Save“/„Apply“ ihn fest)
+    assert "return p && p.port_pinned && p.port ? p.port : '';" in source
+    assert "dom.pdPort.value = pinned;" in source and "dom.pdNoPortRow.hidden = !pinned;" in source
+    assert "else if (port && port !== pinnedPort(cur)) body.port = port;" in source
+    assert "dom.portSel.value = pinned;" in source
+    assert "pinnedPort(S.status)" in source
+    # Kopfzeile: wirksamer Port, ohne Festlegung mit „auto“
+    assert "`${p.port} (auto)`" in source and "'auto – no board connected'" in source
+    header = "dom.portInfo.textContent = st.port ? `${portLabel(st)} @ ${st.baud} baud` : portLabel(st);"
+    assert header in source
+    assert "if (p.auto) parts.push('auto');" in source
+
+
+def test_ui_auto_port_fields_against_daemon(two) -> None:
+    """Felder, die die UI für den automatischen Port liest: ``port_pinned`` am Projekt,
+    ``auto`` je Port; ein Projekt ohne festen Port zeigt ``port: null``."""
+    c, a, _b, _factory = two
+    st = c.get(f"/api/projects/{a}").json()
+    assert st["port"] == "COM3" and st["port_pinned"] is True
+    st = c.post("/api/projects", json={"name": "frei"}).json()
+    assert st["port"] is None and st["port_pinned"] is False and st["state"] == "no_port"
+    assert all("auto" in p for p in c.get("/api/ports").json()["ports"])
 
 
 def test_take_over_code_is_gone(client: TestClient) -> None:

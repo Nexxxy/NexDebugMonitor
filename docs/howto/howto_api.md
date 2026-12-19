@@ -63,12 +63,18 @@ dbgmon handshake --known 0.4.0
     (`send`/`reset` gesperrt): **nicht flashen**, dem Nutzer melden.
   - `unknown` — das Board ist noch keinem Projekt zugeordnet: dem Nutzer
     melden und mit `dbgmon identify` und `dbgmon assign` bzw.
-    `dbgmon device set` zuordnen ([[#5. Board und Geräte]]). Trägt außer dir
-    kein Projekt den Port ein, ist dein Projekt trotzdem `connected`; teilen
+    `dbgmon device set` zuordnen ([[#5. Board und Geräte]]). Legt außer dir
+    kein Projekt den Port fest, ist dein Projekt trotzdem `connected`; teilen
     sich mehrere Projekte den Port, stehen alle auf `standby`, bis das Board
     zugeordnet ist.
-  - `null` — das Projekt hat keinen Port. Ein unbekanntes Projekt ist ein 404
+  - `null` — das Projekt hat keinen Port (kein fester Port, kein Board
+    verbunden). Ein unbekanntes Projekt ist ein 404
     `not_found` (dann `dbgmon init`, [[howto_esp32]]).
+- **Der Port ist optional und wechselt.** `project.port` ist der wirksame Port:
+  der feste (`port_pinned: true`), sonst der, an dem das zugeordnete Board
+  gerade steckt — das kann je Einstecken ein anderer COM-Port sein. Der Daemon
+  öffnet Ports bekannter Board-Chips selbst; merke dir keinen Port, frage ihn
+  jedes Mal aus `project.port` bzw. der `release`-Antwort ab.
 - Jede HTTP-Antwort des Daemons trägt `X-Dbgmon-Version`; wer mitten in der
   Sitzung prüfen will, ob der Daemon aktualisiert wurde, vergleicht den Header
   mit der festgehaltenen Version.

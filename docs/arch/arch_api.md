@@ -317,12 +317,14 @@ Befehl ein dünner Client.
   `identify` endet bei `identified: false` mit `EXIT_NOT_IDENTIFIED` (1), auch
   mit `--json`.
 - **Textformate:** `format_board` (Zeile `board:` aus `board`/`board_owner`,
-  die MAC aus dem Gerät am eingetragenen Port; auch für `status`, `init` und
+  die MAC aus dem Gerät am wirksamen Port; auch für `status`, `init` und
   `handshake`), `format_connections` (PORT/STATE/MAC/PROJECT, `status` ohne
   Projekt) und `format_devices` (MAC/LABEL/PROJECTS/PORT/CHIP/LAST SEEN, die Projekte
   kommagetrennt mit dem letzten zuerst) bauen
   Tabellen über den gemeinsamen Helfer `_table`; `format_projects` nutzt ihn
-  ebenfalls.
+  ebenfalls. Den Port eines `Project`-Objekts formatiert `_port_text`: der
+  wirksame Port, ohne `port_pinned` mit dem Zusatz „ (auto)“ (ohne Port nur
+  „(auto)“); `ports` markiert Ports mit `auto` ebenso.
 - **Ausgabe:** Die Klasse `Output` schreibt Text oder JSON-Zeilen
   ([[spec_cli#Textformat]]). Farbe nur an einem Terminal ohne `NO_COLOR`;
   unter Windows wird dafür der VT-Modus der Konsole eingeschaltet. Die
@@ -365,7 +367,12 @@ Befehl ein dünner Client.
   Port/Baud setzen, bei mehreren Projekten ohne `--project` ein Fehler,
   wenn `--port`/`--baud` kommen; das System-Projekt `Unknown` zählt dabei
   nicht mit und steht weder in der Startausgabe noch in der Liste „Existing
-  projects“ von `_require_project`) und startet uvicorn (über
+  projects“ von `_require_project`), übergibt dem `ProjectManager` den
+  System-Scanner `system_port_infos` und die Ignorier-Liste aus
+  `DBGMON_IGNORE_PORTS` — der Scanner entfällt bei `DBGMON_AUTO_PORTS=off`, dann
+  läuft kein Port-Wächter ([[arch_verbindung_geraete#Port-Wächter]]) — gibt
+  nach den Projektzeilen eine Zeile zum Port-Wächter aus (`_auto_ports_text`) und
+  startet uvicorn (über
   `uvicorn.Server`) mit der App ([[arch_system#Lebenszyklus des Daemons]],
   Beenden: [[#Beenden]]).
 - **`shutdown`:** `POST /api/shutdown` mit Anlass `CLI`, Ausgabe „Daemon is

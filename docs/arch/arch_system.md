@@ -19,6 +19,7 @@ src/dbgmon/
   link.py      serielle Verbindung (Worker-Thread)
   store.py     SQLite: Projekte, Zeilen, Sitzungen, Geräte
   identify.py  MAC eines ESP32 über esptool lesen (Subprozess)
+  portwatch.py Port-Wächter: bekannte Board-Chips (USB-VIDs), Port-Scanner, Ignorier-Liste
   flash.py     Daemon-Flash: Auftrag prüfen, Runner (Kindprozess esptool), Fortschritt, FlashJob
   flashrun.py  Kindprozess des Daemon-Flashs (esptool-Logger -> JSON-Zeilen)
   flashjobs.py Registry der Flash-Jobs, ein Thread je Job
@@ -52,13 +53,14 @@ kill.ps1       Daemon beenden (Windows PowerShell 5.1)
 | `link.py` | besitzt den COM-Port: Öffnen, Lesen, Wiederverbinden, Freigabe-Lease, Senden, Reset, Identifizieren (Port für `esptool` räumen), Zustand `flashing` (Daemon-Flash), Port-Präsenz | [[arch_verbindung]] |
 | `store.py` | SQLite-History: Projekte (auch das System-Projekt `Unknown`), Zeilen, Sitzungen, Geräte (MAC je Projekt), Abfragen mit Filtern, Clear, Zeilen zwischen Projekten verschieben | [[arch_history]] |
 | `identify.py` | liest MAC und Chip-Typ eines ESP32 über `python -m esptool read-mac` (Subprozess mit Zeitlimit); austauschbarer Leser für Tests; der `Link` ruft ihn, Server und CLI noch nicht | [[arch_verbindung#Board identifizieren]] |
+| `portwatch.py` | Grundlagen des Port-Wächters ohne Bezug zu Link und Manager: `BOARD_VIDS` (USB-VIDs bekannter Board-Chips), `PortInfo`/`PortScanner` (Port-Liste mit USB-Kennung, `system_port_infos` über pyserial, austauschbar), `IgnoreList` (`DBGMON_IGNORE_PORTS`), `is_board_port`, `auto_ports_enabled` (`DBGMON_AUTO_PORTS`); den Thread führt der `ProjectManager` | [[arch_verbindung_geraete#Port-Wächter]] |
 | `flash.py` | Daemon-Flash ohne Bezug zu Link und Server: Auftrag gegen feste Wertemengen prüfen (`parse_request`), `--after`-Modus nach USB-VID/PID, Runner `run_flash_process` (Kindprozess `esptool`, Gesamt-Timeout 600 s, Abbruch), `ProgressAggregator` (Gesamtprozent nach Dateigröße, gedrosselt), `FlashJob`; Runner austauschbar | [[arch_api_flash]] |
 | `flashrun.py` | Einstieg des Kindprozesses `python -m dbgmon.flashrun`: baut das `esptool`-argv aus dem JSON-Auftrag und schreibt den Fortschritt über einen eigenen `esptool`-Logger als JSON-Zeilen | [[arch_api_flash#Kindprozess und Runner]] |
 | `flashjobs.py` | `FlashJobs` (gehört dem `ProjectManager`): Registry der letzten 20 Jobs, Reservierung je Port, ein Thread je Job, Ablauf am Ende, Abbruch beim Daemon-Stopp | [[arch_api_flash#Jobs]] |
 | `errors.py` | `ProjectError` mit API-Fehlercode und optionalen `details` | [[arch_api#Fehlerbehandlung]] |
-| `connection.py` | `Connection` (eine je Port, den ein Projekt einträgt): besitzt den `Link` als `LinkListener` und den `LineParser`, hält Identität (`unknown`/`identifying`/`known`/`failed`) und Zuordnung zu einem Projekt, verteilt `device`- und `system`-Zeilen ans Routing-Ziel (zugeordnetes Projekt, sonst `Unknown`), puffert sie bis zur Zuordnung im RAM und verschiebt sie danach aus `Unknown` | [[arch_verbindung_geraete]] |
+| `connection.py` | `Connection` (eine je offenem Port: fest durch ein Projekt oder automatisch durch den Port-Wächter): besitzt den `Link` als `LinkListener` und den `LineParser`, hält Identität (`unknown`/`identifying`/`known`/`failed`) und Zuordnung zu einem Projekt, verteilt `device`- und `system`-Zeilen ans Routing-Ziel (zugeordnetes Projekt, sonst `Unknown`), puffert sie bis zur Zuordnung im RAM und verschiebt sie danach aus `Unknown` | [[arch_verbindung_geraete]] |
 | `monitor.py` | `Monitor` (einer je Projekt, auch `Unknown`): der Verlauf des Projekts; schreibt `host`-Zeilen und Projektmeldungen, nimmt Sitzungen und die Zeilen seiner Verbindungen entgegen, baut das `Project`-Objekt und verteilt Ereignisse an Listener; kennt keinen Link | [[arch_protokoll#Sitzungen anlegen]], [[arch_verbindung_geraete#Aufbau]] |
-| `projects.py` | `ProjectManager`: besitzt den gemeinsamen `Store`, je Projekt einen `Monitor` und je Port eine `Connection`; legt Projekte an (auch mit vorgegebener `id`, idempotent über `ensure`), ändert und löscht sie, schlüsselt ein Projekt auf eine andere `id` um, prüft Namen und `id`s, führt Clear, Port-Freigabe, Daemon-Flash (`flash`, mit dem Flash-Schutz der Freigabe) und Zuordnung aus und verteilt die Ereignisse aller Monitore als `(project_id, kind, payload)` | [[arch_api_projekte]], [[arch_api_flash#Ablauf im Manager]] |
+| `projects.py` | `ProjectManager`: besitzt den gemeinsamen `Store`, je Projekt einen `Monitor` und je offenem Port eine `Connection`; führt den Port-Wächter-Thread (`dbgmon-portwatch`, nur mit übergebenem Scanner) und bestimmt den wirksamen Port je Projekt; legt Projekte an (auch mit vorgegebener `id`, idempotent über `ensure`), ändert und löscht sie, schlüsselt ein Projekt auf eine andere `id` um, prüft Namen und `id`s, führt Clear, Port-Freigabe, Daemon-Flash (`flash`, mit dem Flash-Schutz der Freigabe) und Zuordnung aus und verteilt die Ereignisse aller Monitore als `(project_id, kind, payload)` | [[arch_api_projekte]], [[arch_api_flash#Ablauf im Manager]] |
 | `projectfile.py` | `canonical_uuid` (kanonische UUID prüfen, kleinschreiben), Suchen, Lesen und Schreiben der Projekt-Datei `.dbgmon.json`; kennt weder Daemon noch Netz | [[arch_api#CLI]] |
 | `server.py` | FastAPI-App: REST, `wait`, WebSocket-Strom, statische Web-UI; Middleware `_VersionHeaders` und `_LocalOnly` (Zugriffsschutz) | [[arch_api#Server]], [[arch_api_flash#Zugriffsschutz]] |
 | `client.py` | HTTP-Client der CLI | [[arch_api#Client]] |
@@ -85,8 +87,12 @@ kill.ps1       Daemon beenden (Windows PowerShell 5.1)
 - `connection` baut auf `link`, `parser`, `identify`, `store` und `errors` auf
   und fragt den `ProjectManager` (nur als Typ importiert) nach Monitoren,
   Projektverweisen und Baudrate.
+- `portwatch` ist unabhängig vom Rest (Standardbibliothek, pyserial erst beim
+  Lesen der Port-Liste).
 - `projects` baut auf `connection`, `monitor`, `link`, `identify`, `flash`,
-  `flashjobs` und `store` auf.
+  `flashjobs`, `portwatch` und `store` auf; `server` nutzt `portwatch` für die
+  USB-Kennung in `GET /api/ports`, `cli` für den Scanner und die Ignorier-Liste
+  von `serve`.
 - `server` baut auf `projects` auf (und nutzt `monitor`, `errors`,
   `LinkError`, `flash` für die Wertemengen und die Auftragsprüfung, die
   Level-Regeln des Parsers sowie `store`).
@@ -131,8 +137,11 @@ Board <-> pyserial <-> Link (Worker-Thread je Port)
   feststeht, hält die Verbindung die Zeilen kurz im RAM.
 - **Mehrere Projekte, mehrere Ports:** Jeder Port hat eigenen Link, Parser,
   Identität und Freigabe-Lease, jedes Projekt einen Monitor und seinen
-  Sitzungszähler; mehrere Projekte dürfen denselben Port eintragen und teilen
-  sich dann dessen Verbindung. Nur der `Store` und der `ProjectManager` sind
+  Sitzungszähler; mehrere Projekte dürfen denselben Port festlegen und teilen
+  sich dann dessen Verbindung. Ein Port muss nicht festgelegt sein: Der
+  Port-Wächter öffnet jeden Port eines bekannten Board-Chips selbst, und das
+  Projekt, dem das Board zugeordnet ist, hat ihn als wirksamen Port. Nur der
+  `Store` und der `ProjectManager` sind
   gemeinsam. Der `ProjectManager` hängt sich als Listener an jeden Monitor und
   reicht dessen Ereignisse mit der Projekt-`id` weiter.
 - **API-Anfragen:** HTTP-Endpunkte lösen die Projektangabe (`project`) in den
@@ -283,7 +292,9 @@ der Test übersprungen.
 ## Grenzen
 
 - Mehrere COM-Ports laufen parallel, je Port eine Verbindung mit einem Board;
-  mehrere Projekte dürfen denselben Port eintragen. Kein LAN/Telnet.
+  mehrere Projekte dürfen denselben Port festlegen. Automatisch öffnet der Daemon
+  nur Ports bekannter Board-Chips, keine Bluetooth- oder virtuellen Ports. Kein
+  LAN/Telnet.
 - API und UI nur auf `127.0.0.1`, ohne Authentifizierung; beantwortet werden
   nur Anfragen mit lokalem `Host` (und `Origin`), sonst 403
   ([[arch_api_flash#Zugriffsschutz]]).

@@ -19,7 +19,8 @@ mit der damaligen ``last_id`` ab; der WebSocket sendet erst die Zeilen bis zu di
 Grenze, dann das Ereignis. Damit kommt ``cleared`` vor allen Zeilen der neuen Sitzung.
 
 Ports: eine Verbindung je Port (``Connection``, spec_rest_geraete); ``GET /api/status``
-nennt sie unter ``connections``. ``take_over`` gibt es nicht mehr (400).
+nennt sie unter ``connections``. ``GET /api/ports`` meldet je Port ``auto`` (öffnet der
+Port-Wächter ihn, ``ProjectManager.is_auto_port``). ``take_over`` gibt es nicht mehr (400).
 ``/api/connections*`` (Liste, ``identify``, ``assign``, ``dismiss``) und ``/api/devices*``
 (Liste, ``PUT``/``DELETE`` je MAC, ``DELETE`` optional mit ``project``) sind daemonweit und
 rufen nur den ``ProjectManager``.
@@ -69,6 +70,7 @@ from .errors import ProjectError
 from .link import LinkError
 from .monitor import Monitor
 from .parser import ALL_LEVELS, levels_at_least
+from .portwatch import port_info
 from .projects import ProjectManager
 from .store import KEEP, SOURCES, LineFilter, epoch_of
 
@@ -674,6 +676,7 @@ def create_app(
                     "in_use": conn is not None and conn.link.status().open_port is not None,
                     "used_by": owner["name"] if owner is not None else None,
                     "mac": info.get("mac") if info.get("identity") == "known" else None,
+                    "auto": manager.is_auto_port(port_info(p)),
                 }
             )
         return {"ports": ports}

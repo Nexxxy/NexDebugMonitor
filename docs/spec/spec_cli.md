@@ -69,7 +69,8 @@ mit eigenem Daemon führt das Projekt so unter derselben `id`.
 - `id` ist eine UUID in kanonischer Form (wie in [[spec_rest#Datenobjekte]]),
   `name` ein nicht leerer Text. Weitere Felder werden ignoriert. Einen
   COM-Port enthält die Datei bewusst **nicht** — er ist je Rechner
-  verschieden und steht nur im Daemon.
+  verschieden; ein fester Port steht nur im Daemon, ohne ihn findet der
+  Daemon das Board an jedem automatischen Port.
 - Gesucht wird ab dem aktuellen Verzeichnis aufwärts bis zur Wurzel des
   Laufwerks; die erste gefundene Datei gilt. Das aktuelle Verzeichnis ist das
   des Aufrufers — auch bei
@@ -153,9 +154,19 @@ Befehl) steht in den Teil-Notes:
 | [[spec_cli_projekte]] | `project add`, `project set`, `init`, `project rm`, `clear` |
 | [[spec_cli_geraete]] | `release`, `flash`, `esp-flash`, `devices`, `device set`, `device rm`, `identify`, `assign`; Board eines anderen Projekts (Exit 5, `--force-flash`, `--force`) |
 
-`lines`, `sessions`, `session`, `send`, `mark`, `acquire`, `reset`, `ports`
+`lines`, `sessions`, `session`, `send`, `mark`, `acquire`, `reset`
 und `projects` haben über die Tabelle und [[spec_rest_zeilen]],
-[[spec_rest_port]] und [[spec_rest_projekte]] hinaus keine eigene Regel.
+[[spec_rest_port]] und [[spec_rest_projekte]] hinaus keine eigene Regel
+(`projects` zeigt den Port wie `status`,
+[[spec_cli_daemon#Zustand zeigen (status)]]). `ports` gibt je Port eine Zeile
+`<port>  <description>  <hwid>` aus, mit dem Zusatz `  (auto)` bei einem
+automatischen Port (`auto: true`) und `  (opened by project <name>)`, solange
+der Daemon ihn offen hält.
+
+Wo ein Befehl „den Port des Projekts“ nimmt (`release`, `flash`,
+`esp-flash`, `identify`, `assign` ohne `--port`), ist das der wirksame Port
+`Project.port` ([[spec_rest_geraete#Wirksamer Port eines Projekts]]): der
+feste Port, sonst der Port, an dem das Board des Projekts gerade steckt.
 
 `send --obfuscate` loggt statt des Textes nur `***` ([[spec_rest_zeilen#`POST /api/send`]]).
 Das Argument `TEXT` selbst steht trotzdem in der Shell-History und in der

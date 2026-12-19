@@ -40,6 +40,9 @@ ist (gefunden oder geöffnet), ist die Meldung wieder scharf. Am Anfang gilt der
 vorhanden — fehlt er schon beim Start, kommt die Meldung beim ersten gescheiterten
 Öffnen. URL-Ports (``://``) verschwinden nie. Neu-Öffnen mit anderer Baudrate (gleicher
 Port) ist kein Verschwinden; ein neuer Port macht die Meldung wieder scharf.
+``vanished()`` meldet das Verschwinden von außen (Port-Wächter, bevor er eine
+automatische Verbindung schließt) — im Worker-Thread und mit derselben Sperre gegen eine
+zweite Meldung, also höchstens einmal je Verschwinden.
 """
 
 from __future__ import annotations
@@ -248,6 +251,12 @@ class Link:
         """
         return self._submit("drop_port", note, baud, refuse_released)
 
+    def vanished(self) -> Future[bool]:
+        """Der Port fehlt in der Port-Liste (Port-Wächter, vor dem Schließen):
+        ``link_port_vanished`` melden, falls dieses Verschwinden noch nicht gemeldet ist.
+        Ergebnis ``True``, wenn jetzt gemeldet wurde."""
+        return self._submit("vanished")
+
     def release(self, timeout_s: float, port: str | None = None) -> Future[bool]:
         return self._submit("release", timeout_s, port)
 
@@ -445,13 +454,18 @@ class Link:
         if port.casefold() in present:
             self._vanished = False
             return
+        self._report_vanished()
+
+    def _report_vanished(self) -> bool:
+        """``link_port_vanished`` einmal je Verschwinden melden; ``True``, wenn jetzt gemeldet."""
         if self._vanished:
-            return
+            return False
         self._vanished = True
         try:
             self._listener.link_port_vanished()
         except Exception:  # der Worker-Thread darf nicht sterben
             log.exception("Listener error (port vanished)")
+        return True
 
     def _close(self, detail: str | None, new_state: str | None) -> None:
         """Port schließen (falls offen); optional Zustand wechseln."""
@@ -498,6 +512,10 @@ class Link:
 
     def _cmd_stop(self) -> None:
         self._stopping = True
+
+    def _cmd_vanished(self) -> bool:
+        # im Worker-Thread: zusammen mit _check_presence höchstens eine Meldung je Verschwinden
+        return self._report_vanished()
 
     def _refuse_flashing(self) -> None:
         if self._state == FLASHING:

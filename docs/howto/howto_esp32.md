@@ -43,9 +43,10 @@ nach [[howto_betrieb]]; Gesamtübersicht: [[howto_api]].
 Die einmalige Einrichtung steht in [[howto_esp32_einrichtung]]:
 
 - **Projekt einrichten:** im Firmware-Repo bei laufendem Daemon
-  `dbgmon init --port COMx`; `.dbgmon.json` (Projekt-`id` und Name) wird
-  eingecheckt ([[howto_esp32_einrichtung#1. Projekt einrichten]]).
-- **Zweiter PC:** Repo klonen, Daemon starten, `dbgmon init --port COMy`;
+  `dbgmon init` (der Port ist optional: der Daemon findet das Board an jedem
+  Port, `--port COMx` legt einen fest); `.dbgmon.json` (Projekt-`id` und Name)
+  wird eingecheckt ([[howto_esp32_einrichtung#1. Projekt einrichten]]).
+- **Zweiter PC:** Repo klonen, Daemon starten, `dbgmon init`;
   bei `name_taken` das vorhandene Projekt per `project set --id` umschlüsseln
   ([[howto_esp32_einrichtung#2. Zweiter PC]]).
 - **Board war vorher ein anderes Projekt:** neues Projekt anlegen, der Port
@@ -65,8 +66,11 @@ prüfen ([[howto_api]], [[spec_lib]]), bevor du weiterarbeitest. `dbgmon status`
 Projekte; `state` und `port` zeigen je Projekt, ob das Board verbunden ist;
 `state` ist `connected`, `standby`, `connecting`, `released` oder `no_port`
 (`standby`: Port offen, aber das Board ist einem anderen Projekt zugeordnet
-bzw. keinem, während mehrere Projekte den Port eintragen — `send`/`reset` sind
-dann gesperrt).
+bzw. keinem, während mehrere Projekte den Port festlegen — `send`/`reset` sind
+dann gesperrt). `port` ist der **wirksame** Port: der feste, sonst der, an dem
+das zugeordnete Board gerade steckt (er wechselt mit der USB-Buchse);
+`port_pinned` sagt, ob er fest ist, ohne Board und ohne festen Port ist der
+Zustand `no_port`.
 
 Mit `project=<id>` (CLI: Projektauswahl wie sonst) liefert der Handshake in
 `project` zusätzlich, ob **dein** Board steckt — auswerten vor dem Flashen:
@@ -78,7 +82,8 @@ Mit `project=<id>` (CLI: Projektauswahl wie sonst) liefert der Handshake in
   `dbgmon identify` und `dbgmon assign` bzw. `dbgmon device set`
   ([[#7. Boards und Geräte]]). Ein Flash über `dbgmon flash` ordnet es dem
   flashenden Projekt zu.
-- `null` — das Projekt hat keinen Port.
+- `null` — das Projekt hat keinen Port (kein fester Port und kein Board
+  verbunden).
 
 `dbgmon handshake` und `dbgmon status` zeigen dasselbe als Zeile `board:`
 ([[spec_cli]]).
@@ -179,8 +184,9 @@ dbgmon flash -- <Flash-Befehl mit Argumenten>             # Port des Projekts (P
   Projekt eingetragen ist oder für noch keins; ein neues Board trägt er beim
   flashenden Projekt ein. Ohne Projekt geht nur der Port mit, dann gibt es
   keinen Schutz.
-- Ohne `--port` nimmt `flash` den konfigurierten Port des Projekts aus der
-  Projektauswahl. Fehlt jede Quelle, endet es mit Exit 4.
+- Ohne `--port` nimmt `flash` den wirksamen Port des Projekts aus der
+  Projektauswahl (der feste Port, sonst der, an dem das Board gerade steckt).
+  Fehlt jede Quelle, endet es mit Exit 4.
 - **Ist das Board nur für andere Projekte eingetragen**, startet der
   Flash-Befehl nicht (Exit 5, Meldung mit den Projekten des Boards und der
   MAC). Das ist kein Fehler, sondern der Schutz vor dem falschen Board: Frag
@@ -301,7 +307,8 @@ als `--after` brauchbar.
   Projekt zugeordnet ist (`project.board_owner`, dein Projekt steht auf
   `standby`): **nicht flashen**, dem Nutzer melden;
   `unknown` → dem Nutzer melden, dann `dbgmon identify` und `dbgmon assign`
-  bzw. `dbgmon device set <MAC>`; `null` → das Projekt hat keinen Port.
+  bzw. `dbgmon device set <MAC>`; `null` → das Projekt hat keinen Port (kein
+  fester Port, kein Board verbunden).
 - `spec_changed: true` (Version geändert): **vor jeder weiteren Nutzung** dem
   Nutzer melden, `docs.entry` und diesen Baustein in `howto_esp32` neu lesen,
   die Specs durchsehen, den Baustein hier aktualisieren (inkl. `version=`).
@@ -314,12 +321,13 @@ als `--after` brauchbar.
 - Das Projekt steht in `.dbgmon.json` im Repo (eingecheckt, enthält die
   Projekt-`id`); `dbgmon` nutzt es selbst im Repo — kein `-p` nötig.
   `-p <name>` oder `DBGMON_PROJECT` überschreiben die Datei.
-- Einrichtung (einmal je Rechner, Daemon muss laufen): `dbgmon init --port COMx`.
-  Fehlt `.dbgmon.json` noch, legt `init NAME --port COMx` sie an (danach
-  einchecken).
+- Einrichtung (einmal je Rechner, Daemon muss laufen): `dbgmon init` — der
+  Port ist optional (`--port COMx` legt einen festen fest), der Daemon findet
+  das Board an jedem Port. Fehlt `.dbgmon.json` noch, legt `init NAME` sie an
+  (danach einchecken).
 - Meldet ein Befehl „no project given“ oder 404 `not_found` mit dem
   Hinweis auf `dbgmon init`: Der Daemon kennt das Projekt nicht →
-  `dbgmon init --port COMx`. Meldet `init` `name_taken`, gibt es ein gleichnamiges
+  `dbgmon init`. Meldet `init` `name_taken`, gibt es ein gleichnamiges
   Projekt mit anderer `id`: `dbgmon project set <name> --id <id aus .dbgmon.json>`
   (History bleibt erhalten) — nur nach Rückfrage beim Nutzer.
 - Logs lesen: `dbgmon tail -n 50`, gezielt `dbgmon lines --session current --level warn`.
@@ -365,7 +373,7 @@ als `--after` brauchbar.
   `not_found`.
 - **404 `not_found` mit Hinweis auf `dbgmon init`:** Die `id` aus
   `.dbgmon.json` ist dem Daemon unbekannt (neuer Rechner, andere Datenbank,
-  Projekt gelöscht). Führe `dbgmon init --port COMx` aus; es legt das
+  Projekt gelöscht). Führe `dbgmon init` aus; es legt das
   Projekt mit dieser `id` an.
 - **`dbgmon init` meldet `name_taken` (Exit 4):** Der Daemon hat ein
   gleichnamiges Projekt mit anderer `id`. Die Meldung nennt den Befehl
@@ -382,12 +390,14 @@ als `--after` brauchbar.
   `init` erzeugt eine **neue** `id`, die nicht mehr zu den anderen Rechnern
   passt.
 - **`send`/`reset` melden 409 `port_not_connected`:** Der Port ist
-  freigegeben oder belegt, oder das Projekt hat keinen Port (`no_port`);
+  freigegeben oder belegt, oder das Projekt hat keinen wirksamen Port
+  (`no_port`: kein fester Port, kein Board verbunden);
   `dbgmon status` zeigt den Zustand, `dbgmon acquire` holt einen
-  freigegebenen Port zurück, einen fehlenden setzt `dbgmon project set <name>
+  freigegebenen Port zurück; stecke das Board an (der Daemon findet es an jedem
+  Port) oder lege einen Port fest mit `dbgmon project set <name>
   --port COMx`. Steht das Projekt auf `standby`, ist das Board am Port einem
   anderen Projekt zugeordnet (oder keinem, während mehrere Projekte den Port
-  eintragen): Ein anderes Projekt darf darauf nicht senden; ordne das Board
+  festlegen): Ein anderes Projekt darf darauf nicht senden; ordne das Board
   zu (`dbgmon identify`, `dbgmon assign`) oder melde es dem Nutzer
   ([[spec_rest_geraete]]).
 - **`release`/`flash` melden 409 `device_owned` (Exit 5):** Das Board am Port
@@ -402,7 +412,9 @@ als `--after` brauchbar.
   antwortet nicht; die Zeilen bleiben im Projekt `Unknown`, bis du sie mit
   `dbgmon assign` zuordnest.
 - **`acquire`/`release` melden 409 `no_port_configured`:** Das Projekt hat
-  keinen Port (Zustand `no_port`). Setze ihn mit `dbgmon init --port COMx`
-  bzw. `dbgmon project set <name> --port COMx`.
+  keinen wirksamen Port (Zustand `no_port`: kein fester Port, kein Board
+  verbunden). Stecke das Board an, damit der Daemon es findet und zuordnet,
+  oder lege den Port mit `dbgmon init --port COMx` bzw.
+  `dbgmon project set <name> --port COMx` fest.
 - **Zeilen ohne Level:** Das Board gibt mit `Serial.print` aus, nicht über
   die Lib-Kanäle; sie erscheinen als `raw` ([[spec_protokoll]]).

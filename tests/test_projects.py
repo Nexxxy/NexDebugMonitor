@@ -779,7 +779,9 @@ def test_remove_port_while_shared_keeps_connection(two) -> None:
     c.post("/api/projects", json={"name": "c", "port": "COM3"})
     ser = two.factory.port("COM3")
     st = c.patch("/api/projects/a", json={"port": None}).json()
-    assert st["state"] == "no_port" and ser.is_open  # c trägt COM3 weiter ein
+    assert ser.is_open  # c legt COM3 weiter fest
+    # die Verbindung bleibt a zugeordnet: ohne festen Port ist COM3 der wirksame Port von a
+    assert st["state"] == "connected" and st["port"] == "COM3" and st["port_pinned"] is False
     assert c.get("/api/sessions/1?project=a").json()["end_reason"] == "port_removed"
 
 

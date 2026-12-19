@@ -35,13 +35,15 @@ befreit und so gespeichert; ein Name nur aus Leerraum ist ein 400
 ## `POST /api/projects`
 
 **Request:** `{ "name": "wetterstation", "port": "COM3", "baud": 115200, "id": "6f1c0a52-8d3e-4b7a-9c21-5e0d4f7a1b33" }` —
-`name` ist Pflicht, `port`, `baud` und `id` sind optional. Ohne
-`port` (fehlt oder `null`) steht das Projekt im Zustand `no_port`; `baud`
+`name` ist Pflicht, `port`, `baud` und `id` sind optional. `port` legt einen
+**festen Port** fest ([[#Fester Port]]). Ohne `port` (fehlt oder `null`) findet
+das Projekt sein Board an jedem automatischen Port und steht im Zustand
+`no_port`, bis ihm eine Verbindung zugeordnet ist; `baud`
 ist ohne Angabe `115200` und muss eine positive Ganzzahl sein. `id` muss
 eine UUID in kanonischer Form mit Bindestrichen sein (36 Zeichen,
 8-4-4-4-12 Hex-Ziffern); Groß- und Kleinschreibung sind egal, gespeichert
 wird sie kleingeschrieben. Der Port darf auch ein anderes Projekt
-eintragen; der Daemon öffnet ihn trotzdem nur einmal
+festlegen; der Daemon öffnet ihn trotzdem nur einmal
 ([[spec_rest_geraete#Eine Verbindung je Port]]). Das Feld `take_over` gibt
 es nicht: Ein Request, der es enthält, ist 400 `invalid_param`; die Meldung
 sagt, dass Ports nicht mehr übernommen werden. Läuft
@@ -72,8 +74,8 @@ im Request), 409 `name_taken` (auch der reservierte Name `Unknown`),
 
 **Request:** `{ "name": "…", "port": "COM5", "baud": 115200, "id": "…" }` —
 alle Felder optional, fehlende bleiben unverändert (JSON-Merge-Patch):
-`null` gilt bei `name`, `baud` und `id` wie „fehlt“; bei
-`port` **entfernt** ein ausdrücklich gesetztes `null` den Port
+`null` gilt bei `name`, `baud` und `id` wie „fehlt“; `port` legt den festen
+Port fest, ein ausdrücklich gesetztes `null` **entfernt** die Festlegung
 ([[#Port entfernen]]). Als `name` ist auch der eigene Name des Projekts
 erlaubt, ebenso in anderer Schreibweise. `take_over` im Request ist 400
 `invalid_param`. Alle
@@ -84,7 +86,8 @@ Eine Änderung von `port` oder `baud` öffnet nur dann neu, wenn sich dadurch
 die Verbindung ändert:
 
 - Ein neuer Port, der noch nicht offen ist, wird geöffnet.
-- Ein alter Port, den sonst kein Projekt einträgt, wird geschlossen.
+- Ein alter Port, den sonst kein Projekt festlegt, wird geschlossen — außer
+  er ist ein vorhandener automatischer Port.
 - Ändert sich die Baudrate der laufenden Verbindung nach der Baudrate-Regel
   ([[spec_rest_geraete#Baudrate]]), wird der Port neu geöffnet.
 
@@ -124,26 +127,43 @@ eine `status`-Nachricht im Strom; der neue Name erscheint mit der nächsten
 bzw. Änderung von `baud`, während der Daemon den Port des Projekts flasht, oder
 Wechsel auf einen Port, den der Daemon gerade flasht, [[spec_rest_flash]])
 
+### Fester Port
+
+Der Port eines Projekts ist **optional**. Ohne festen Port
+(`port_pinned: false`) findet das Projekt sein Board an jedem automatischen
+Port ([[spec_rest_geraete#Automatische Ports (Port-Wächter)]]): Die Zuordnung
+(Boot-Marker, bekanntes Gerät, Auswahl) bestimmt, welche Verbindung ihm gehört,
+und deren Port ist sein wirksamer Port (`Project.port`,
+[[spec_rest_geraete#Wirksamer Port eines Projekts]]). Mit festem Port
+(`port_pinned: true`) hält der Daemon genau diesen Port offen, auch wenn er
+fehlt oder kein bekannter Board-Chip ist; `Project.port` ist dann immer dieser
+Port. Wo ein Board zuletzt steckte, merkt sich der Daemon nicht.
+
 ### Port entfernen
 
-`{"port": null}` entfernt den Port des Projekts:
+`{"port": null}` entfernt die Festlegung des Ports:
 
 - Die Verbindung wird nur geschlossen, wenn kein anderes Projekt den Port
-  einträgt; eine laufende Freigabe endet dann. Das Projekt schreibt die
-  `system`-Zeile „Port COM3 removed“ und wechselt nach `no_port`
-  (`last_error: null`, keine Wiederholungen, [[spec_rest#Port-Zustände]]).
+  festlegt und er kein vorhandener automatischer Port ist; eine laufende
+  Freigabe endet dann. Das Projekt schreibt die `system`-Zeile „Port COM3
+  removed“. Ist ihm danach keine Verbindung zugeordnet, wechselt es nach
+  `no_port` (`last_error: null`, keine Wiederholungen,
+  [[spec_rest#Port-Zustände]]); sonst zeigt es den Port dieser Verbindung als
+  wirksamen Port.
 - Ist die Verbindung diesem Projekt zugeordnet, endet seine Sitzung mit
   `end_reason: "port_removed"`; die Zuordnung der Verbindung bleibt bestehen,
   sie hängt am Gerät.
 - `baud` bleibt erhalten; ein `baud` im selben Request wird gespeichert.
-- Hat das Projekt keinen Port, ändert `"port": null` nichts (keine Zeile).
+- Hat das Projekt keinen festen Port, ändert `"port": null` nichts (keine
+  Zeile).
 
 ## `DELETE /api/projects/{p}`
 
 Löscht Projekt, Zeilen und Sitzungen endgültig und trägt seine Geräte aus
 (ein Gerät ohne weitere Projekte wird gelöscht,
 [[spec_rest_geraete#Geräte und Projekt-Operationen]]); die Verbindung des
-Ports schließt nur, wenn kein anderes Projekt den Port einträgt. Offene
+Ports schließt nur, wenn kein anderes Projekt den Port festlegt und er kein
+vorhandener automatischer Port ist. Offene
 `WS /api/stream`-Verbindungen des Projekts erhalten `project_deleted` und
 schließen; laufende `wait`-Aufrufe des Projekts enden. Anfragen an das
 Projekt, die während des Löschens eintreffen, enden mit 404 `not_found`.

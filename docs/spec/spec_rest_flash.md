@@ -46,7 +46,7 @@ nach einem Neustart des Daemons sind sie weg.
 | Feld | Inhalt |
 |---|---|
 | `id` | Kennung des Jobs (String) |
-| `project` | `{ "id", "name" }` des Projekts, dem der Flash zugeordnet ist (Regel wie beim `project` der `release`-Antwort, [[spec_rest_port]]): bei Flash mit `project` dieses Projekt; nur mit `port` das der Verbindung zugeordnete, sonst das **älteste** Projekt, das den Port einträgt; `null`, wenn kein Projekt den Port einträgt |
+| `project` | `{ "id", "name" }` des Projekts, dem der Flash zugeordnet ist (Regel wie beim `project` der `release`-Antwort, [[spec_rest_port]], aber ohne Rückfall auf `Unknown`): bei Flash mit `project` dieses Projekt; nur mit `port` das der Verbindung zugeordnete, sonst das **älteste** Projekt, das den Port festlegt; `null`, wenn kein Projekt den Port festlegt (etwa an einem automatischen Port ohne Zuordnung) |
 | `port` | der geflashte Port |
 | `chip` | der angefragte Chip (`auto` oder ein fester) |
 | `forced` | `true`, wenn der Flash per `force_flash` eine neue Kombination Gerät ↔ Projekt eingetragen hat (Bedeutung wie `forced` der `release`-Antwort, [[spec_rest_port]]); schon in der Antwort 202 gesetzt. `false` bei Flash nur per `port`, mit `Unknown`, ohne Verbindung am Port und wenn die Kombination schon eingetragen war |
@@ -77,11 +77,12 @@ Body-Feld `port`; die Semantik ist die von `POST /api/port/release`
   ([[spec_rest#Fehlerformat]]) und es geschieht nichts. `force_flash: true`
   trägt das Gerät zusätzlich für das Projekt ein und flasht dann — **nur nach
   Rückfrage beim Nutzer, nie als Standardweg**. Der Port ist `port` aus dem
-  Body, sonst der eingetragene Port des Projekts.
+  Body, sonst der wirksame Port des Projekts
+  ([[spec_rest_geraete#Wirksamer Port eines Projekts]]).
 - **Nur mit `port`** oder mit `Unknown`: ohne Schutz, `force_flash` hat keine
   Wirkung.
 - Fehlen beide: 400 `invalid_param`. Mit `project`, aber ohne Port im Body
-  und ohne eingetragenen Port des Projekts: 409 `no_port_configured`.
+  und ohne wirksamen Port des Projekts: 409 `no_port_configured`.
 
 **Request:**
 
@@ -106,7 +107,7 @@ Body-Feld `port`; die Semantik ist die von `POST /api/port/release`
 | Feld | Bedeutung | Standard |
 |---|---|---|
 | `images` | **Pflicht.** 1–16 Einträge `{ "offset", "file" }` | — |
-| `port` | der zu flashende Port (Vergleich ohne Beachtung der Schreibweise) | mit `project`: der eingetragene Port des Projekts |
+| `port` | der zu flashende Port (Vergleich ohne Beachtung der Schreibweise) | mit `project`: der wirksame Port des Projekts |
 | `chip` | `auto` oder ein Chip der installierten `esptool`-Version (z. B. `esp32`, `esp32s3`, `esp32c3`, …) | `auto` |
 | `baud` | `115200`, `230400`, `460800`, `576000` oder `921600` | `460800` |
 | `flash_mode` | `keep`, `qio`, `qout`, `dio` oder `dout` | `keep` |
@@ -150,7 +151,7 @@ baut die Kommandozeile selbst aus den obigen Feldern.
 | 409 | `flash_running` | an diesem Port läuft schon ein Flash |
 | 409 | `port_released` | der Port ist per `release` freigegeben |
 | 409 | `port_not_connected` | die Verbindung ist beim Eintritt in `identifying` ([[spec_rest#Port-Zustände]]) oder der Daemon beendet sich gerade („The daemon is shutting down“) |
-| 409 | `no_port_configured` | `project` ohne Port im Body, Projekt ohne eingetragenen Port |
+| 409 | `no_port_configured` | `project` ohne Port im Body, Projekt ohne wirksamen Port |
 | 503 | `esptool_missing` | `esptool` ist nicht installiert oder nicht startbar |
 
 Der Zustand `standby` des Projekts ist **kein** Grund für eine Ablehnung: Der
@@ -175,7 +176,7 @@ Der Job eines Projekts: Query-Parameter `project` (**Pflicht**).
 
 **Response 200:** `{ "job": FlashJob | null }` — der laufende Job des Projekts,
 sonst sein letzter; `null`, wenn es keinen gibt. Ein **laufender** Job zählt,
-wenn er dem Projekt gehört (`job.project`) oder an dessen eingetragenem Port
+wenn er dem Projekt gehört (`job.project`) oder an dessen wirksamem Port
 läuft; ein **abgeschlossener** nur, wenn `job.project` das Projekt ist. ·
 **Fehler:** 400 `invalid_param`, 404 `not_found` (unbekanntes Projekt)
 
@@ -226,7 +227,7 @@ läuft; ein **abgeschlossener** nur, wenn `job.project` das Projekt ist. ·
    Während der Daemon sich beendet, sind neue Flashs 409 `port_not_connected`.
 
 Läuft der Flash nur per `port` an einer Verbindung, die keinem Projekt
-zugeordnet ist, während mehrere Projekte den Port eintragen, gehört der Job dem
+zugeordnet ist, während mehrere Projekte den Port festlegen, gehört der Job dem
 **ältesten** dieser Projekte (`job.project`); die Zeilen und die
 `flash`-Nachrichten im Strom gehen nach `Unknown`, und `start_line_id` zeigt in
 `Unknown`. `Project.flash` ([[spec_rest#Datenobjekte]]) des Projekts zeigt den Job trotzdem

@@ -9,13 +9,16 @@ er selbst — und verteilt Ereignisse an seine Abnehmer: ``("line", Line)``,
 werden aus dem Thread aufgerufen, in dem das Ereignis entsteht, und dürfen nicht
 blockieren.
 
-``send``/``reset`` gehen an die Verbindung des eingetragenen Ports: ohne Port bzw.
-Verbindung und im Zustand ``standby`` ``port_not_connected``. ``status()`` baut das
-``Project``-Objekt: Zustand, Freigabe und Fehler aus der Verbindung des eingetragenen
-Ports, ``board``/``board_owner`` aus deren Zuordnung, ``devices`` aus dem Store, ``flash``
-(laufender Daemon-Flash, nur im Zustand ``flashing``) vom Manager. Ist die
-Verbindung ``connected``, aber einem anderen Projekt zugeordnet — oder niemandem, während
-mehrere Projekte den Port eintragen —, zeigt das Projekt ``standby`` (nur Projekt-Sicht).
+``port`` ist der **feste** Port des Projekts (Konfiguration, ``None`` ohne). Die Verbindung
+des Projekts ist die seines **wirksamen** Ports (``ProjectManager.project_connection``): mit
+festem Port dessen Verbindung, sonst die zuletzt diesem Projekt zugeordnete.
+``send``/``reset`` gehen an diese Verbindung: ohne sie und im Zustand ``standby``
+``port_not_connected``. ``status()`` baut das ``Project``-Objekt: ``port`` (wirksam) und
+``port_pinned``, Zustand, Freigabe und Fehler aus der Verbindung, ``board``/``board_owner``
+aus deren Zuordnung, ``devices`` aus dem Store, ``flash`` (laufender Daemon-Flash, nur im
+Zustand ``flashing``) vom Manager. Ist die Verbindung ``connected``, aber einem anderen
+Projekt zugeordnet — oder niemandem, während mehrere Projekte den Port festlegen —, zeigt
+das Projekt ``standby`` (nur Projekt-Sicht).
 
 Die Sperre ``_lock`` ist eine Blatt-Sperre (außer dem Store wird darunter nichts
 gesperrt, auf keinen Link gewartet): Sie macht „Sitzung beginnen + Sitzungszeile“ und
@@ -63,6 +66,7 @@ class Monitor:
         self.port: str | None = project.get("port")
         self.baud: int = project["baud"]
         self._since = now_local()  # Zustand ohne Verbindung (no_port bzw. noch nicht gestartet)
+        self._had_connection = False  # ohne festen Port: hatte das Projekt zuletzt eine Verbindung?
         self._listeners: list[Listener] = []
         self._lock = threading.RLock()
         self._closed = False  # Projekt gelöscht: keine Zeilen mehr
@@ -99,14 +103,20 @@ class Monitor:
     # ------------------------------------------------------------------ Status
 
     def connection(self) -> Connection | None:
-        """Verbindung des eingetragenen Ports (``None`` ohne Port oder vor dem Start)."""
-        return self._manager.connection(self.port) if self.port else None
+        """Verbindung des wirksamen Ports (``None`` ohne wirksamen Port oder vor dem Start)."""
+        return self._manager.project_connection(self)
 
     def status(self) -> dict[str, Any]:
         """Das ``Project``-Objekt nach spec_rest."""
         conn = self.connection()
+        port = self.port if self.port is not None else (conn.port if conn is not None else None)
         board: str | None = None
         owner: dict[str, str] | None = None
+        if self.port is None and not self.system:
+            # ohne festen Port: der Zustand ohne Verbindung (no_port) beginnt, wenn sie wegfällt
+            if conn is None and self._had_connection:
+                self._since = now_local()
+            self._had_connection = conn is not None
         if conn is None:
             state = NO_PORT if self.port is None else CONNECTING
             since, lease, error = self._since, None, None
@@ -130,7 +140,8 @@ class Monitor:
             "name": self.name,
             "state": state,
             "state_since": iso(since),
-            "port": self.port,
+            "port": port,
+            "port_pinned": self.port is not None,
             "baud": self.baud,
             "session": self.store.current_session(self.project_id),
             "last_id": self.store.last_id,
@@ -141,8 +152,8 @@ class Monitor:
             "devices": self._devices(),
             "board": board,
             "board_owner": owner,
-            # der laufende Daemon-Flash am eingetragenen Port (spec_rest_flash), nur in flashing
-            "flash": self._manager.flash_status(self.port) if state == FLASHING else None,
+            # der laufende Daemon-Flash am wirksamen Port (spec_rest_flash), nur in flashing
+            "flash": self._manager.flash_status(port) if state == FLASHING else None,
         }
 
     def _may_use(self, conn: Connection) -> bool:
@@ -258,8 +269,11 @@ class Monitor:
         self._check_open()
         conn = self.connection()
         if conn is None:
-            where = f"Port {self.port}" if self.port else "No port"
-            raise ProjectError("port_not_connected", f"{where} is not connected (state: {self.state})")
+            if self.port:
+                message = f"Port {self.port} is not connected (state: {self.state})"
+            else:
+                message = f"No fixed port and no board of project {self.name} connected (state: {self.state})"
+            raise ProjectError("port_not_connected", message)
         assigned = conn.assigned
         if not self._may_use(conn):
             board = f"board {conn.mac}" if conn.mac else f"the board on {conn.port}"

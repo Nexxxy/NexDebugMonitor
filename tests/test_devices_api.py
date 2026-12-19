@@ -16,7 +16,7 @@ MAC2 = "24:0a:c4:65:43:21"
 
 CONNECTION_KEYS = {
     "port", "baud", "state", "state_since", "lease_remaining_s", "last_error", "identity", "mac",
-    "chip", "project", "assigned_by", "needs_assignment", "projects",
+    "chip", "project", "assigned_by", "needs_assignment", "projects", "pinned",
 }
 DEVICE_KEYS = {"mac", "project", "projects", "label", "chip", "port", "first_seen", "last_seen"}
 ENTRY_KEYS = {"id", "name", "added", "last_used"}

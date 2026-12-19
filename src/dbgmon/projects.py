@@ -10,10 +10,27 @@ Ein Projekt ist über seine ``id`` (UUID) oder seinen ``name`` ansprechbar (ohne
 Beachtung der Groß-/Kleinschreibung). Das System-Projekt ``Unknown`` hat immer einen
 Monitor, nie einen Port; ``PATCH``/``DELETE`` darauf sind ``system_project``.
 
-Verbindungen (spec_rest_geraete): Läuft der Daemon, gibt es je Port, den mindestens ein
-Projekt einträgt, genau eine ``Connection`` (Vergleich ohne Beachtung der Schreibweise,
+Verbindungen (spec_rest_geraete): Läuft der Daemon, gibt es je **festem** Port (mindestens
+ein Projekt legt ihn fest, ``Monitor.port``) und je **automatischem** Port (``_auto``, vom
+Port-Wächter) genau eine ``Connection`` (Vergleich ohne Beachtung der Schreibweise,
 URL-Ports eingeschlossen). Anlegen, Ändern und Löschen öffnen bzw. schließen sie nach
-Bedarf (``_sync_connections``). ``identify``, ``assign`` und ``dismiss`` wirken je Port auf
+Bedarf (``_sync_connections`` über die Vereinigung beider).
+
+Port-Wächter (``poll_ports``, Thread ``dbgmon-portwatch``, nur mit ``port_scanner``): liest
+jede Sekunde die Port-Liste mit USB-Kennung; ein neuer Port eines bekannten Board-Chips
+kommt nach ``_auto`` — außer, solange eine Verbindung ``released``/``flashing``/
+``identifying`` ist oder ein Daemon-Flash läuft (Pause). Fehlt ein automatischer Port,
+verlässt er ``_auto`` (nicht in den genannten Zuständen); legt ihn kein Projekt fest, meldet
+der Link vorher das Verschwinden genau einmal (``Link.vanished``), dann schließt
+``_sync_connections`` die Verbindung. Ohne Scanner läuft kein Wächter (Tests, eingebettete
+Nutzung) — nur ``dbgmon serve`` übergibt den System-Scanner.
+
+Wirksamer Port eines Projekts (``project_connection``): der feste Port, sonst der Port der
+zuletzt diesem Projekt zugeordneten Verbindung, sonst der einer Freigabe, die das Projekt
+angefordert hat und die noch läuft (``_lease_owner``). ``Monitor.status``, ``send``/``reset``,
+``release``/``acquire``/``flash`` per Projekt nutzen ihn.
+
+``identify``, ``assign`` und ``dismiss`` wirken je Port auf
 eine Verbindung (``/api/connections/*``); ``put_device``/``delete_device`` ändern Geräte
 (``/api/devices/{mac}``) und lassen Verbindungen mit dieser MAC sofort dem Store folgen.
 Ein Gerät kann für mehrere Projekte eingetragen sein; ``device_owned_error`` baut den
@@ -26,8 +43,9 @@ merkt sich der Manager nur im Speicher; nach einem Daemon-Start gilt das ältest
 Projekt (nach ``created``), das den Port einträgt.
 
 Threads und Sperren: ``_lock`` (RLock) serialisiert die Verwaltungsoperationen der
-API-Threads. Die Tabellen ``_monitors`` und ``_connections`` werden nur unter ``_lock``
-und nur durch Ersetzen geändert (copy-on-write); gelesen werden sie ohne Sperre — so
+API-Threads und des Port-Wächters. Die Tabellen ``_monitors``, ``_connections``, ``_auto``
+und ``_lease_owner`` werden nur unter ``_lock`` und nur durch Ersetzen geändert
+(copy-on-write); gelesen werden sie ohne Sperre — so
 können Link-Threads in ihren Callbacks Monitore und Verbindungen finden, ohne je
 ``_lock`` zu brauchen (API-Threads warten unter ``_lock`` auf Link-Futures).
 Reihenfolge der Sperren: Manager → Verbindung(en, nach Port sortiert) → Monitor → Store.
@@ -82,6 +100,7 @@ from .flashjobs import AfterMode, FlashJobs, FlashRun, new_job_id, start_text
 from .identify import DEFAULT_READER, MacReader, normalize_mac
 from .link import FLASHING, IDENTIFYING, RELEASED, PortLister, SerialFactory, open_serial, system_ports
 from .monitor import CLEARED_TEXT, Monitor
+from .portwatch import WATCH_INTERVAL_S, IgnoreList, PortInfo, PortScanner, is_board_port
 from .projectfile import canonical_uuid
 from .store import DEFAULT_BAUD, END_PORT_REMOVED, KEEP, UNKNOWN_ID, UNKNOWN_NAME, Store, iso, now_local
 
@@ -98,6 +117,10 @@ _NOT_RELEASED: dict[str, Any] = {
 }
 # Runden der Freigabe mit Flash-Schutz (neu, wenn dazwischen ein anderes Identifizieren begann)
 _RELEASE_ROUNDS = 3
+# Zustände, in denen ein Werkzeug den Port hat: der Port-Wächter öffnet dann nichts Neues und
+# schließt eine automatische Verbindung in diesem Zustand nie
+_BUSY_STATES = frozenset({RELEASED, FLASHING, IDENTIFYING})
+WATCH_JOIN_S = 5.0
 
 
 class _Retry(Exception):
@@ -204,8 +227,20 @@ class ProjectManager:
         flash_runner: FlashRunner = DEFAULT_RUNNER,
         flash_after: AfterMode = after_mode,
         flash_timeout_s: float = DEFAULT_TIMEOUT_S,
+        port_scanner: PortScanner | None = None,
+        ignore_ports: IgnoreList | None = None,
+        watch_interval: float = WATCH_INTERVAL_S,
     ):
+        """``port_scanner``: Port-Liste mit USB-Kennung für den Port-Wächter; ``None`` (Standard)
+        heißt kein Wächter — nur feste Ports. ``ignore_ports`` öffnet der Wächter nie."""
         self.store = store
+        self._scanner = port_scanner
+        self._ignore = ignore_ports or IgnoreList()
+        self._watch_interval = watch_interval
+        self._watch_stop = threading.Event()
+        self._watch_thread: threading.Thread | None = None
+        self._auto: dict[str, str] = {}  # automatischer Port (casefold) -> Name laut Port-Liste
+        self._lease_owner: dict[str, str] = {}  # Port (casefold) -> Projekt, das ihn freigeben ließ
         self._flash = FlashJobs(self, flash_runner, flash_after, flash_timeout_s)
         self._factory = serial_factory
         self._retry_interval = retry_interval
@@ -241,16 +276,106 @@ class ProjectManager:
                 if not mon.system:
                     mon.note(f"Daemon started, {mon.config_text()}")
             self._sync_connections()
+            if self._scanner is not None:
+                self._watch_stop.clear()
+                self._watch_thread = threading.Thread(
+                    target=self._watch, name="dbgmon-portwatch", daemon=True
+                )
+                self._watch_thread.start()
 
     def stop(self) -> None:
-        """Laufende Flashs abbrechen (kurz auf sie warten), alle Verbindungen schließen."""
+        """Port-Wächter beenden, laufende Flashs abbrechen (kurz auf sie warten), alle
+        Verbindungen schließen."""
+        self._watch_stop.set()
+        thread, self._watch_thread = self._watch_thread, None
+        if thread is not None:
+            thread.join(WATCH_JOIN_S)  # ohne _lock: poll_ports braucht ihn
         self._flash.stop()
         with self._lock:
             self._started = False
             conns = list(self._connections.values())
             self._connections = {}
+            self._auto = {}
+            self._lease_owner = {}
         for conn in conns:
             conn.stop()
+
+    @property
+    def auto_ports(self) -> bool:
+        """Läuft (bzw. liefe nach ``start``) der Port-Wächter?"""
+        return self._scanner is not None
+
+    def is_auto_port(self, info: PortInfo) -> bool:
+        """``GET /api/ports`` ``auto``: würde der Wächter diesen Port öffnen?"""
+        return self._scanner is not None and is_board_port(info, self._ignore)
+
+    @property
+    def ignore_ports(self) -> IgnoreList:
+        return self._ignore
+
+    def _watch(self) -> None:
+        """Thread des Port-Wächters: sofort, dann alle ``watch_interval`` Sekunden."""
+        while not self._watch_stop.is_set():
+            try:
+                self.poll_ports()
+            except Exception:  # der Wächter darf nicht sterben
+                log.exception("Port watcher error")
+            self._watch_stop.wait(self._watch_interval)
+
+    def poll_ports(self) -> None:
+        """Eine Runde des Port-Wächters: Port-Liste lesen, ``_auto`` anpassen, Verbindungen
+        öffnen bzw. schließen (spec_rest_geraete#Automatische Ports (Port-Wächter)).
+
+        Die Liste wird ohne Sperre gelesen (das dauert); unter ``_lock``: Fehlt ein Port, verlässt
+        er ``_auto`` — außer seine Verbindung ist ``released``/``flashing``/``identifying``. Legt
+        ihn kein Projekt fest, meldet der Link vorher das Verschwinden (``Link.vanished``, im
+        Link-Thread vor dem ``stop`` aus ``_sync_connections``, also genau einmal). Neue Ports
+        kommen nur dazu, solange keine Verbindung in diesen Zuständen ist und kein Flash läuft
+        (ein Port, der schon eine Verbindung hat, zählt immer)."""
+        scanner = self._scanner
+        if scanner is None:
+            return
+        try:
+            infos = list(scanner())
+        except Exception:  # Liste nicht lesbar: nichts folgern
+            log.exception("Could not list serial ports")
+            return
+        present: dict[str, str] = {}
+        for info in infos:
+            if is_board_port(info, self._ignore):
+                present.setdefault(_key(info.device), info.device)
+        with self._lock:
+            if not self._started:
+                return
+            conns = self._connections
+            auto = dict(self._auto)
+            gone: list[Connection] = []
+            for key in list(auto):
+                if key in present:
+                    continue
+                conn = conns.get(key)
+                if conn is not None and conn.link.status().state in _BUSY_STATES:
+                    continue  # das Werkzeug hat den Port; später erneut prüfen
+                del auto[key]
+                if conn is not None and not self.projects_on_port(conn.port):
+                    gone.append(conn)
+            paused = self._ports_busy()
+            for key, device in present.items():
+                if key not in auto and (not paused or key in conns):
+                    auto[key] = device
+            if auto == self._auto:
+                return
+            for conn in gone:
+                conn.link.vanished()  # vor dem stop in der Queue des Links: wird noch ausgeführt
+            self._auto = auto
+            self._sync_connections()
+
+    def _ports_busy(self) -> bool:
+        """Pause des Wächters: eine Verbindung ``released``/``flashing``/``identifying`` oder ein
+        laufender Daemon-Flash (auch ohne Verbindung am Port)."""
+        if self._flash.any_active():
+            return True
+        return any(c.link.status().state in _BUSY_STATES for c in self._connections.values())
 
     def announce_shutdown(self, reason: str) -> None:
         """Je Projekt (ohne ``Unknown``) die system-Zeile „Daemon shutting down (…)“."""
@@ -305,8 +430,38 @@ class ProjectManager:
         """Alle Verbindungen, nach Port sortiert."""
         return sorted(self._connections.values(), key=lambda c: c.key)
 
+    def project_connection(self, mon: Monitor) -> Connection | None:
+        """Verbindung des wirksamen Ports eines Projekts (spec_rest_geraete#Wirksamer Port eines
+        Projekts): mit festem Port dessen Verbindung (``None`` vor dem Start); sonst die zuletzt
+        diesem Projekt zugeordnete, sonst eine Freigabe, die das Projekt angefordert hat und die
+        noch läuft (die Zuordnung kann dabei enden, wenn sich natives USB neu anmeldet)."""
+        if mon.port is not None:
+            return self.connection(mon.port)
+        if mon.system:
+            return None
+        pid = mon.project_id
+        best: Connection | None = None
+        for conn in self._connections.values():
+            if conn.assigned == pid and (best is None or conn.assigned_seq > best.assigned_seq):
+                best = conn
+        if best is not None:
+            return best
+        for key, owner in self._lease_owner.items():
+            if owner == pid:
+                conn = self._connections.get(key)
+                if conn is not None and conn.link.status().state == RELEASED:
+                    return conn
+        return None
+
+    def effective_port(self, mon: Monitor) -> str | None:
+        """Wirksamer Port eines Projekts (``Project.port``), ``None`` ohne."""
+        if mon.port is not None:
+            return mon.port
+        conn = self.project_connection(mon)
+        return conn.port if conn is not None else None
+
     def projects_on_port(self, port: str) -> list[Monitor]:
-        """Projekte, die den Port eintragen, nach ``created``."""
+        """Projekte, die den Port festlegen, nach ``created``."""
         key = _key(port)
         return [m for m in self.monitors if m.port is not None and _key(m.port) == key]
 
@@ -340,10 +495,10 @@ class ProjectManager:
     # ------------------------------------------------------------------ Ereignisse
 
     def connection_changed(self, conn: Connection, extra: Iterable[str] = ()) -> None:
-        """``status`` an alle Projekte, die eine Verbindung betrifft (eingetragen, zugeordnet,
-        ``extra``) — aus beliebigem Thread, ohne Sperre."""
+        """``status`` an alle Projekte, die eine Verbindung betrifft (festgelegt, zugeordnet,
+        Freigabe angefordert, ``extra``) — aus beliebigem Thread, ohne Sperre."""
         ids = {m.project_id for m in self.projects_on_port(conn.port)}
-        ids.update(p for p in (conn.assigned, *extra) if p is not None)
+        ids.update(p for p in (conn.assigned, self._lease_owner.get(conn.key), *extra) if p is not None)
         for mon in self.monitors:
             if mon.project_id in ids:
                 mon.publish_status()
@@ -511,10 +666,11 @@ class ProjectManager:
         with self._lock:
             mon = self.get(project) if project else None
             if mon is not None and port is None:
-                port = mon.port
+                port = self.effective_port(mon)
                 if port is None:
                     raise ProjectError(
-                        "no_port_configured", f"Project {mon.name} has no port — nothing to release"
+                        "no_port_configured",
+                        f"Project {mon.name} has no fixed port and no board connected — nothing to release",
                     )
             if port is None:
                 raise ProjectError("invalid_param", "project (query) or port (body) is missing")
@@ -523,14 +679,23 @@ class ProjectManager:
                 return self._release_unprotected(port, timeout_s)
         return self._release_protected(mon.project_id, port, timeout_s, force_flash)
 
+    def _set_lease_owner(self, conn: Connection, project_id: str | None) -> None:
+        """Projekt, das die Freigabe des Ports angefordert hat (unter ``_lock``; ``None``: keins)."""
+        owners = {k: v for k, v in self._lease_owner.items() if k != conn.key}
+        if project_id is not None:
+            owners[conn.key] = project_id
+        self._lease_owner = owners
+
     def _release_unprotected(self, port: str, timeout_s: float) -> dict[str, Any]:
-        """Freigabe nur per Port (unter ``_lock``): keine Zuordnung, kein Schutz."""
+        """Freigabe nur per Port (unter ``_lock``): keine Zuordnung, kein Schutz — auch für eine
+        automatische Verbindung. Projekt der Antwort: ``port_owner``, sonst ``Unknown``."""
         conn = self.connection(port)
         if conn is None:
             return dict(_NOT_RELEASED)
         mac = conn.mac if conn.identity == ID_KNOWN else None
         conn.link.release(timeout_s).result(COMMAND_TIMEOUT_S)
-        affected = self.port_owner(conn)
+        self._set_lease_owner(conn, None)
+        affected = self.port_owner(conn) or self.monitor(UNKNOWN_ID)
         assert affected is not None
         return {
             "released": True, "project": affected.project_id, "port": conn.port, "mac": mac,
@@ -564,6 +729,7 @@ class ProjectManager:
             result = conn.release_for_flash(project_id, force_flash, timeout_s, final=final)
             if result is None:
                 return None
+            self._set_lease_owner(conn, project_id)
             mac, forced = result
             return {
                 "released": True, "project": mon.project_id, "port": conn.port, "mac": mac,
@@ -599,27 +765,31 @@ class ProjectManager:
     def acquire(self, project: str | None, port: str | None) -> dict[str, Any]:
         """``POST /api/port/acquire``: Freigabe beenden; Ergebnis ``Project``.
 
-        Mit Port (Body) gilt dieser Port — auch wenn zusätzlich ``project`` angegeben ist; das
-        Ergebnis ist dann das angegebene Projekt, sonst das Projekt der Verbindung
-        (``port_owner``). Nur mit ``project``: dessen eingetragener Port.
+        Mit Port (Body) gilt dieser Port — auch wenn zusätzlich ``project`` angegeben ist, und
+        auch für eine automatische Verbindung; das Ergebnis ist dann das angegebene Projekt,
+        sonst das Projekt der Verbindung (``port_owner``, sonst ``Unknown``). Nur mit
+        ``project``: dessen wirksamer Port.
         """
         with self._lock:
             mon: Monitor | None = self.get(project) if project else None
             if port:
                 conn = self.connection(port)
                 if conn is None:
-                    raise ProjectError("not_found", f"No project has port {port}")
+                    raise ProjectError("not_found", f"There is no connection for port {port}")
                 if mon is None:
-                    mon = self.port_owner(conn)
+                    mon = self.port_owner(conn) or self.monitor(UNKNOWN_ID)
             elif mon is not None:
-                if mon.port is None:
-                    raise ProjectError("no_port_configured", f"Project {mon.name} has no port")
-                conn = self.connection(mon.port)
+                conn = self.project_connection(mon)
+                if conn is None and mon.port is None:
+                    raise ProjectError(
+                        "no_port_configured", f"Project {mon.name} has no fixed port and no board connected"
+                    )
             else:
                 raise ProjectError("invalid_param", "project (query) or port (body) is missing")
             if conn is not None:
                 self._refuse_flashing(conn.port)
                 conn.link.acquire().result(COMMAND_TIMEOUT_S)
+                self._set_lease_owner(conn, None)
                 self.sync_baud(conn)
             assert mon is not None
             return mon.status()
@@ -655,7 +825,7 @@ class ProjectManager:
     def flash_job_of(self, project: str) -> dict[str, Any] | None:
         """``GET /api/flash?project=``: laufender Job des Projekts, sonst sein letzter."""
         mon = self.get(project)
-        job = self._flash.for_project(mon.project_id, mon.port)
+        job = self._flash.for_project(mon.project_id, self.effective_port(mon))
         return job.to_dict() if job is not None else None
 
     def flash(self, project: str | None, body: Any) -> dict[str, Any]:
@@ -675,10 +845,11 @@ class ProjectManager:
         with self._lock:
             mon = self.get(project) if project else None
             if mon is not None and port is None:
-                port = mon.port
+                port = self.effective_port(mon)
                 if port is None:
                     raise ProjectError(
-                        "no_port_configured", f"Project {mon.name} has no port — nothing to flash"
+                        "no_port_configured",
+                        f"Project {mon.name} has no fixed port and no board connected — nothing to flash",
                     )
             if port is None:
                 raise ProjectError("invalid_param", "project (query) or port (body) is missing")
@@ -1011,7 +1182,7 @@ class ProjectManager:
         with self._lock:
             mon = self.get(ref)
             _check_not_system(mon)
-            self._refuse_flashing(mon.port)  # sein Port wird gerade geflasht
+            self._refuse_flashing(self.effective_port(mon))  # sein Port wird gerade geflasht
             pid = mon.project_id
             with self._all_connections_locked() as conns:
                 affected = [c for c in conns if c.assigned == pid]
@@ -1070,21 +1241,24 @@ class ProjectManager:
             yield conns
 
     def _sync_connections(self) -> None:
-        """Je eingetragenem Port eine laufende Verbindung; überzählige schließen (unter ``_lock``)."""
+        """Je festem und je automatischem Port eine laufende Verbindung; überzählige schließen
+        (unter ``_lock``). Projekte, denen eine geschlossene Verbindung zugeordnet war, melden
+        danach ihren Status (ihr wirksamer Port ist weg)."""
         if not self._started:
             return
-        wanted: dict[str, Monitor] = {}
+        wanted: dict[str, tuple[str, Monitor | None]] = {}
         for mon in self.monitors:
             if mon.port is not None:
-                wanted.setdefault(_key(mon.port), mon)
+                wanted.setdefault(_key(mon.port), (mon.port, mon))
+        for key, device in self._auto.items():
+            wanted.setdefault(key, (device, None))
         current = dict(self._connections)
         removed = [conn for key, conn in current.items() if key not in wanted]
         added: list[Connection] = []
-        for key, mon in wanted.items():
+        for key, (port, mon) in wanted.items():
             if key not in current:
-                assert mon.port is not None
                 conn = Connection(
-                    self, mon.port, self._initial_baud(key, mon), self._factory, self._retry_interval,
+                    self, port, self._initial_baud(key, mon), self._factory, self._retry_interval,
                     self._clock, self._port_lister, self._mac_reader,
                     self._buffer_seconds, self._buffer_lines,
                 )
@@ -1093,14 +1267,23 @@ class ProjectManager:
         for conn in removed:
             del current[conn.key]
         self._connections = current
+        if removed:
+            gone = {conn.key for conn in removed}
+            self._lease_owner = {k: v for k, v in self._lease_owner.items() if k not in gone}
         for conn in removed:
             conn.stop()
+        for pid in dict.fromkeys(c.assigned for c in removed if c.assigned is not None):
+            mon = self.monitor(pid)
+            if mon is not None and mon.port is None:  # mit festem Port meldet die Port-Änderung
+                mon.publish_status()
         for conn in added:
             conn.start()
 
-    def _initial_baud(self, key: str, fallback: Monitor) -> int:
+    def _initial_baud(self, key: str, fallback: Monitor | None) -> int:
+        """Baudrate einer neuen Verbindung: Baudrate-Regel ohne Zuordnung, ohne festlegendes
+        Projekt (automatischer Port) ``DEFAULT_BAUD``."""
         mon = self.monitor(self._baud_source.get(key)) or fallback
-        return mon.baud
+        return mon.baud if mon is not None else DEFAULT_BAUD
 
     def _make_monitor(self, project: dict[str, Any]) -> Monitor:
         mon = Monitor(self.store, project, self)

@@ -20,10 +20,10 @@ und [[spec_rest_geraete]].
 
 `dbgmon release` gibt die Verbindung eines Ports frei (Endpunkt
 `POST /api/port/release` in [[spec_rest_port]]). Ohne `--port` schickt es
-Projekt und eingetragenen Port; mit `--port` und bekanntem Projekt (`-p`,
-`DBGMON_PROJECT` oder Projekt-Datei) **ebenfalls Projekt und Port**, damit der
+nur das Projekt (der Daemon nimmt dessen wirksamen Port); mit `--port` und bekanntem Projekt (`-p`,
+`DBGMON_PROJECT` oder Projekt-Datei) **Projekt und Port**, damit der
 Flash-Schutz greift; ohne bekanntes Projekt nur den Port (kein Schutz). Es
-meldet bei `released: false` (kein Projekt hat diesen Port) einen Hinweis und
+meldet bei `released: false` (der Port hat keine Verbindung) einen Hinweis und
 endet mit Exit 0. Das Lese-Timeout beträgt 45 s. Antwortet der Daemon mit 409
 `device_owned`, endet `release` mit Exit 5 ([[#Board eines anderen Projekts]]).
 Antwortet er mit 404 `not_found` auf das Projekt und ist ein Port bekannt
@@ -38,9 +38,9 @@ Projekt wirksam); wurde dadurch ein Board zusätzlich eingetragen
 ## Flashen (flash)
 
 `dbgmon flash` folgt dem Flash-Hook-Vertrag. Der Flash-Port ist `--port`;
-fehlt er, ist es der eingetragene Port des Projekts aus der Projektauswahl
+fehlt er, ist es der wirksame Port des Projekts aus der Projektauswahl
 (`-p`, `DBGMON_PROJECT`, Projekt-Datei; das Projekt wird per
-`GET /api/projects/{p}` gelesen, hat es keinen Port, läuft COMMAND ohne
+`GET /api/projects/{p}` gelesen, hat es keinen wirksamen Port, läuft COMMAND ohne
 Monitor weiter). Wie bei `release` schickt `flash` Projekt und Port, sobald
 das Projekt bekannt ist, sonst nur den Port. Fehlen beide, endet
 `flash` mit Exit 4. Das Lese-Timeout von `release` beträgt 45 s. Den Port holt
@@ -150,7 +150,7 @@ dürfen in jedem dort erlaubten Format stehen.
   Projekt. Text: `Device <mac> removed from project <name>` bzw.
   `Device <mac> released` (die MAC normalisiert), `--json` die API-Antwort.
 - `dbgmon identify [--port COMn]` ermittelt die MAC des Boards am Port
-  (`POST /api/connections/identify`). Ohne `--port` ist es der eingetragene
+  (`POST /api/connections/identify`). Ohne `--port` ist es der wirksame
   Port des Projekts aus der Projektauswahl (`GET /api/projects/{p}`); hat das
   Projekt keinen, ist es ein Parameterfehler (Exit 4). Text:
   `Board <mac> (<chip>) on <port>: project <name>` bzw. `… : unknown board`
@@ -189,6 +189,6 @@ entscheidet, ob die Firmware zum Board passt. Das Lese-Timeout von `release`,
 
 `send` und `reset` an ein Projekt im Zustand `standby` (die Verbindung ist
 einem anderen Projekt zugeordnet bzw. keinem, während mehrere Projekte den
-Port eintragen, [[spec_rest#Port-Zustände]]) sind 409 `port_not_connected`
-und enden mit Exit 4. Trägt nur ein Projekt den Port ein, gehen sie auch ohne
+Port festlegen, [[spec_rest#Port-Zustände]]) sind 409 `port_not_connected`
+und enden mit Exit 4. Legt nur ein Projekt den Port fest, gehen sie auch ohne
 Zuordnung.

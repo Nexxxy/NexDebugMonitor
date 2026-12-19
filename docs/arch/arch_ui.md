@@ -65,7 +65,11 @@ hält die UI höchstens 20000 Zeilen; ältere werden entfernt.
   cyanfarbenen Punkt, `standby` das Symbol ◎ und einen
   grauen, hohlen Punkt; ein
   Projekt im Zustand `no_port` bekommt ein helleres Grau, das Abzeichen
-  lautet „no port“ und die Portanzeige „no port configured“).
+  lautet „no port“ und die Portanzeige „auto – no board connected“ bzw. — nur
+  mit einem älteren Daemon ohne `port_pinned` — „no port configured“). Die
+  Kopfzeile, der Tooltip der Projektliste und die Projektauswahl zeigen den
+  **wirksamen** Port (`Project.port`); ohne feste Port-Einstellung
+  (`port_pinned: false`) mit dem Zusatz „(auto)“ (`portLabel`).
   Daneben stehen Knöpfe zum Anlegen, Ändern und Löschen. Das System-Projekt
   `Unknown` steht zuerst, mit „⚙“ und dem Zusatz „(system)“ ([[#Unknown]]).
 - **Welches Projekt:** Reihenfolge ist das bereits gewählte, dann der URL-Hash
@@ -79,15 +83,21 @@ hält die UI höchstens 20000 Zeilen; ältere werden entfernt.
   WebSocket, Cursor, Zeilen, Sitzungsliste, Ansicht — und lädt neu. Eine
   Generationszahl verwirft Antworten, die noch zum alten Projekt gehören.
 - **Dialog:** Anlegen und Ändern teilen sich einen `<dialog>` mit Name, Port
-  (freie Eingabe mit Vorschlägen aus `/api/ports`, jeweils mit Board (MAC)
-  und Projekt der Verbindung), Baudrate und ID. Anlegen sendet `POST /api/projects` und wählt
+  („Port (optional, otherwise automatic)“; freie Eingabe mit Vorschlägen aus
+  `/api/ports`, jeweils mit „auto“, Board (MAC) und Projekt der Verbindung),
+  Baudrate und ID. Anlegen sendet `POST /api/projects` und wählt
   das neue Projekt; Ändern sendet nur die geänderten Felder per `PATCH` (ein
   leeres Port-Feld heißt „empty = unchanged“). Fehler wie `name_taken` oder
   `port_released` erscheinen im Dialog.
-- **Port entfernen:** Beim Ändern eines Projekts mit Port zeigt der Dialog die
-  Checkbox „no port (remove port)“. Ist sie angehakt, sendet die UI
-  `"port": null` (sonst wird `port` nur bei Änderung geschickt) und das
-  Port-Feld zählt nicht.
+- **Nur der feste Port:** Das Port-Feld des Dialogs und die Port-Auswahl der
+  Konfigurationsleiste zeigen ausschließlich den **festen** Port (`pinnedPort`:
+  `port` nur bei `port_pinned`); ein automatisch gefundener Port steht dort nicht,
+  damit „Save“ und „Apply“ ihn nicht versehentlich festlegen. Ohne feste Port-Einstellung
+  ist das Feld leer (Platzhalter „empty = find the board automatically“).
+- **Festlegung entfernen:** Beim Ändern eines Projekts mit festem Port zeigt der
+  Dialog die Checkbox „no fixed port (find the board automatically)“. Ist sie
+  angehakt, sendet die UI `"port": null` (sonst wird `port` nur bei Änderung
+  geschickt) und das Port-Feld zählt nicht.
 - **ID:** Beim Anlegen ist das Feld „ID (optional, UUID)“ frei; die UI prüft
   die kanonische UUID-Form vor dem Senden (leer: der Daemon erzeugt eine) und
   schickt sie kleingeschrieben als `id`. Antwortet `POST` mit 200, gab es das
@@ -161,10 +171,10 @@ Unter der Steuerleiste zeigt eine Leiste das Board des gewählten Projekts aus
 
 | Anzeige | Bedeutung |
 |---|---|
-| `own board <mac>` | die Verbindung am eingetragenen Port gehört dem Projekt |
+| `own board <mac>` | die Verbindung am wirksamen Port gehört dem Projekt |
 | `board of project X` | das Board am Port ist einem anderen Projekt zugeordnet; dieses Projekt steht im Zustand `standby` |
 | `unknown board …` | nicht in einem Projekt (mit MAC), „no ESP32 ID“ oder „not identified“ |
-| `none (no port)` | das Projekt hat keinen Port |
+| `none (no port)` | das Projekt hat keinen wirksamen Port (kein fester Port, kein Board verbunden) |
 
 Daneben listet sie die Geräte des Projekts (`GET /api/devices?project=<id>`,
 geladen bei geänderter Geräteliste) mit MAC, Label, Port und Chip. Ist ein
@@ -257,10 +267,10 @@ Status:
 
 | Knopf | Aktiv, wenn | Aufruf |
 |---|---|---|
-| Release | ein Port konfiguriert ist (nicht im Zustand `no_port`) | `POST /api/port/release?project=<id>` mit dem Timeout-Feld (1–3600 s); Lese-Timeout 45 s, weil der Daemon zuerst das Board identifizieren kann; merkt sich den `port` der Antwort |
+| Release | ein wirksamer Port da ist (nicht im Zustand `no_port`) | `POST /api/port/release?project=<id>` mit dem Timeout-Feld (1–3600 s); Lese-Timeout 45 s, weil der Daemon zuerst das Board identifizieren kann; merkt sich den `port` der Antwort |
 | Acquire | Zustand `released` | `POST /api/port/acquire?project=<id>`; nach der eigenen Freigabe mit dem Body `{"port": …}` |
 | Reset | Zustand `connected` (mit Rückfrage) | `POST /api/reset?project=<id>` |
-| Apply | ein Projekt gewählt ist | `PATCH /api/projects/<id>` mit gewähltem Port und Baudrate (nur gesetzte Felder) |
+| Apply | ein Projekt gewählt ist | `PATCH /api/projects/<id>` mit gewähltem (festem) Port und Baudrate (nur gesetzte Felder) |
 | Clear | ein Projekt gewählt ist (mit Rückfrage) | `POST /api/projects/<id>/clear` |
 | Create / Edit / Delete project (Symbolknöpfe) | anlegen immer, die anderen mit gewähltem Projekt (Löschen mit Rückfrage) | `POST`, `PATCH`, `DELETE /api/projects` |
 | Stop daemon | solange der Daemon nicht beendet ist (mit Rückfrage) | `POST /api/shutdown` mit Anlass `web UI` |
@@ -270,7 +280,8 @@ Reset und Senden sind beim System-Projekt gesperrt ([[#Unknown]]); im Zustand
 `flashing` sperrt die UI Release, Acquire, Reset, Senden, Port, Baudrate und
 Apply ([[#Flash-Fortschritt]]).
 
-Die Portliste kommt von `/api/ports`, nennt zu jedem Port Board (MAC) und
+Die Portliste kommt von `/api/ports`, nennt zu jedem Port, ob der Daemon ihn
+automatisch öffnet („auto“), Board (MAC) und
 Projekt der Verbindung und lässt sich neu laden. Im Zustand
 `released` zeigt die Kopfzeile einen Countdown bis zum Ende der Freigabe;
 der letzte Fehler und der Verbindungszustand zum Daemon stehen daneben. Fehler
