@@ -26,7 +26,9 @@
  * Port: Project.port ist der wirksame Port, port_pinned sagt, ob er fest ist. Dialog und
  * Port-Auswahl zeigen nur den festen Port (pinnedPort) – leer heißt „automatisch“, die
  * Checkbox „no fixed port“ entfernt die Festlegung; Kopfzeile und Projektliste zeigen den
- * wirksamen Port, ohne Festlegung mit „auto“ (portLabel).
+ * wirksamen Port, ohne Festlegung mit „auto“ (portLabel). Der Leer-Eintrag der Port-Auswahl
+ * (Wert '') nennt ohne Festlegung den automatisch gefundenen Port („– auto: COM4 –“,
+ * autoPortText) – nur als Text, „Apply“ legt damit weiterhin nichts fest.
  *
  * Verbindungen und Geräte: Die 3-s-Abfrage holt /api/status (Projekte und connections).
  * Hat eine Verbindung needs_assignment, öffnet die UI das Popup „Running ESP32 detected“
@@ -1099,6 +1101,7 @@
     S.leaseDeadline = null;
     tickLease();
     S.configDirty = false;
+    syncEmptyPortOption(); // ohne Status kein „auto: …“ eines anderen Projekts
     S.sessions = new Map();
     S.view = 'live';
     dom.banner.hidden = true;
@@ -1969,8 +1972,29 @@
     }
   }
 
+  /**
+   * Text des Leer-Eintrags der Port-Auswahl: ohne Festlegung der automatisch gefundene Port
+   * (bzw. „no board connected“), sonst „select port“ – auch beim System-Projekt und bei
+   * einem Daemon ohne port_pinned.
+   */
+  function autoPortText(st) {
+    if (!st || st.system || st.port_pinned !== false) return '– select port –';
+    return st.port ? `– auto: ${st.port} –` : '– auto: no board connected –';
+  }
+
+  /** Leer-Eintrag (Wert '') anlegen bzw. seinen Text auffrischen – die Auswahl bleibt, wie sie ist. */
+  function syncEmptyPortOption() {
+    let o = [...dom.portSel.options].find((x) => x.value === '');
+    if (!o) {
+      o = option('', '');
+      dom.portSel.prepend(o);
+    }
+    o.textContent = autoPortText(S.status);
+  }
+
   function syncConfigInputs() {
     const st = S.status;
+    syncEmptyPortOption(); // auch bei configDirty: nur der Text, nie der gewählte Wert
     if (!st || S.configDirty) return;
     // nur ein fester Port steht in der Auswahl: „Apply“ legt sonst nichts versehentlich fest
     const pinned = pinnedPort(st);
@@ -1983,7 +2007,7 @@
     const data = await run(() => api('GET', '/api/ports'));
     if (!data) return;
     const keep = S.configDirty ? dom.portSel.value : pinnedPort(S.status);
-    dom.portSel.replaceChildren(option('', '– select port –'));
+    dom.portSel.replaceChildren(option('', autoPortText(S.status)));
     for (const p of data.ports) {
       let label = p.port;
       if (p.description && p.description !== 'n/a' && p.description !== p.port) label += ` – ${p.description}`;

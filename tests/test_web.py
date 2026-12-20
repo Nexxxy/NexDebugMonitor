@@ -8,6 +8,7 @@ macht, gegen den Daemon so funktionieren.
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -300,6 +301,70 @@ def test_app_js_auto_port(client: TestClient) -> None:
     header = "dom.portInfo.textContent = st.port ? `${portLabel(st)} @ ${st.baud} baud` : portLabel(st);"
     assert header in source
     assert "if (p.auto) parts.push('auto');" in source
+
+
+def _auto_port_text_fn() -> str:
+    """Quelltext von ``autoPortText`` aus app.js (bis zur schließenden Klammer der Funktion)."""
+    m = re.search(r"\n  function autoPortText\(st\) \{\n.*?\n  \}\n", _app_js_code(), flags=re.S)
+    assert m, "autoPortText fehlt"
+    return m.group(0)
+
+
+def test_app_js_port_select_shows_auto_port() -> None:
+    """Ohne Festlegung nennt der Leer-Eintrag der Port-Auswahl den automatisch gefundenen Port –
+    nur als Text: der Wert bleibt '', Apply legt nichts fest. Der Text folgt jedem Status
+    (syncConfigInputs, auch bei configDirty) und entsteht auch ohne geladene Portliste."""
+    source = _app_js_code()
+    fn = _auto_port_text_fn()
+    assert "st.port_pinned !== false" in fn and "st.system" in fn
+    assert "`– auto: ${st.port} –`" in fn and "'– auto: no board connected –'" in fn
+    assert "'– select port –'" in fn
+    # Leer-Eintrag: Wert '' – beim Neuaufbau und beim Auffrischen (fehlt er, wird er angelegt)
+    assert "dom.portSel.replaceChildren(option('', autoPortText(S.status)));" in source
+    assert "option('', '– select port –')" not in source
+    sync = re.search(r"function syncEmptyPortOption\(\) \{.*?\n  \}\n", source, flags=re.S)
+    assert sync, "syncEmptyPortOption fehlt"
+    body = sync.group(0)
+    assert "x.value === ''" in body and "option('', '')" in body and "dom.portSel.prepend(o);" in body
+    assert "o.textContent = autoPortText(S.status);" in body
+    assert "dom.portSel.value" not in body  # nie die Auswahl ändern
+    # vor der configDirty-Sperre: der Text folgt dem Status auch bei ungespeicherter Auswahl
+    cfg = re.search(r"function syncConfigInputs\(\) \{.*?\n  \}\n", source, flags=re.S)
+    assert cfg
+    cfg_body = cfg.group(0)
+    assert cfg_body.index("syncEmptyPortOption();") < cfg_body.index("if (!st || S.configDirty) return;")
+    # Apply und der feste Port bleiben unverändert
+    assert "if (dom.portSel.value) body.port = dom.portSel.value;" in source
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node nicht installiert")
+def test_app_js_auto_port_text_runs() -> None:
+    """``autoPortText`` real ausgeführt (node): auto mit/ohne Board, fest, System, Altdaemon."""
+    node = shutil.which("node")
+    assert node is not None
+    script = _auto_port_text_fn() + """
+const cases = [
+  null,
+  { port: 'COM4', port_pinned: false },
+  { port: null, port_pinned: false },
+  { port: 'COM4', port_pinned: true },
+  { port: 'COM4' },
+  { port: null, port_pinned: false, system: true },
+];
+console.log(JSON.stringify(cases.map(autoPortText)));
+"""
+    result = subprocess.run(
+        [node, "-e", script], capture_output=True, text=True, timeout=30, encoding="utf-8"
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [
+        "– select port –",
+        "– auto: COM4 –",
+        "– auto: no board connected –",
+        "– select port –",
+        "– select port –",
+        "– select port –",
+    ]
 
 
 def test_ui_auto_port_fields_against_daemon(two) -> None:

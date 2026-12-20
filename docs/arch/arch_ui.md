@@ -91,9 +91,16 @@ hält die UI höchstens 20000 Zeilen; ältere werden entfernt.
   `port_released` erscheinen im Dialog.
 - **Nur der feste Port:** Das Port-Feld des Dialogs und die Port-Auswahl der
   Konfigurationsleiste zeigen ausschließlich den **festen** Port (`pinnedPort`:
-  `port` nur bei `port_pinned`); ein automatisch gefundener Port steht dort nicht,
-  damit „Save“ und „Apply“ ihn nicht versehentlich festlegen. Ohne feste Port-Einstellung
+  `port` nur bei `port_pinned`); ein automatisch gefundener Port ist dort nie der
+  gewählte Wert, damit „Save“ und „Apply“ ihn nicht versehentlich festlegen. Ohne feste Port-Einstellung
   ist das Feld leer (Platzhalter „empty = find the board automatically“).
+- **Leer-Eintrag der Port-Auswahl:** Der Eintrag mit dem Wert `''` legt nie etwas
+  fest („Apply“ ändert damit den Port nicht), benennt aber den Auto-Port
+  (`autoPortText`, `syncEmptyPortOption`): bei `port_pinned: false` und
+  wirksamem Port „– auto: COM4 –“, ohne Port „– auto: no board connected –“;
+  sonst — fester Port, System-Projekt `Unknown`, Daemon ohne `port_pinned`,
+  noch kein Status — „– select port –“. Der Text folgt jedem Statuswechsel,
+  auch bei ungespeicherter Auswahl, und fällt beim Projektwechsel zurück.
 - **Festlegung entfernen:** Beim Ändern eines Projekts mit festem Port zeigt der
   Dialog die Checkbox „no fixed port (find the board automatically)“. Ist sie
   angehakt, sendet die UI `"port": null` (sonst wird `port` nur bei Änderung
