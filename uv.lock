@@ -237,7 +237,7 @@ wheels = [
 
 [[package]]
 name = "dbgmon"
-version = "0.6.3"
+version = "0.6.4"
 source = { editable = "." }
 dependencies = [
     { name = "esptool" },
